@@ -1,0 +1,35 @@
+"""JLCEDA Pro / EasyEDA Pro CLI bridge package."""
+
+from .client import EdaClient, parse_cli_json_envelope, resolve_project_index
+from .detector import check_path_safety, detect_eda_cli, parse_version_tuple
+from .models import (
+    DeviceRecord,
+    DrcReport,
+    DrcViolation,
+    EdaCliError,
+    EdaCliInfo,
+    FormatValidationReport,
+    OverlapReport,
+    PinGeometry,
+    ProjectIdentity,
+    SessionHandle,
+)
+
+__all__ = [
+    "DeviceRecord",
+    "DrcReport",
+    "DrcViolation",
+    "EdaCliError",
+    "EdaCliInfo",
+    "EdaClient",
+    "FormatValidationReport",
+    "OverlapReport",
+    "PinGeometry",
+    "ProjectIdentity",
+    "SessionHandle",
+    "check_path_safety",
+    "detect_eda_cli",
+    "parse_cli_json_envelope",
+    "parse_version_tuple",
+    "resolve_project_index",
+]

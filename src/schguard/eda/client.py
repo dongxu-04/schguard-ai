@@ -1,0 +1,628 @@
+"""High-level JLCEDA Pro / EasyEDA Pro CLI client with dual wait barriers."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from .detector import detect_eda_cli
+from .models import (
+    DeviceRecord,
+    DrcReport,
+    DrcViolation,
+    EdaCliError,
+    FormatValidationReport,
+    OverlapReport,
+    PinGeometry,
+    ProjectIdentity,
+    SessionHandle,
+)
+
+
+def resolve_project_index(path: Path) -> Path:
+    """Resolve either an .eprj3 index file or its containing project directory."""
+    resolved = path.resolve()
+    if resolved.is_file() and resolved.suffix.lower() == ".eprj3":
+        return resolved
+    if resolved.is_dir():
+        candidates = sorted(resolved.glob("*.eprj3"))
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            same_name = resolved / f"{resolved.name}.eprj3"
+            if same_name.is_file():
+                return same_name
+            return candidates[0]
+    raise EdaCliError(f"未在指定路径找到 .eprj3 工程索引文件: {path}", code="PROJECT_NOT_FOUND")
+
+
+def parse_cli_json_envelope(stdout: str, stderr: str = "", returncode: int = 0) -> dict[str, Any]:
+    """Extract the JSON envelope emitted by lceda-pro CLI, ignoring stray log lines."""
+    text = stdout.strip()
+    if not text:
+        raise EdaCliError(
+            f"lceda-pro 未输出有效 JSON（returncode={returncode}）: {stderr.strip()[:300]}",
+            code="EMPTY_STDOUT",
+        )
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            candidate = line.strip()
+            if candidate.startswith("{") and candidate.endswith("}"):
+                try:
+                    return json.loads(candidate)
+                except json.JSONDecodeError:
+                    continue
+        raise EdaCliError(
+            f"无法解析 lceda-pro 输出 JSON: {text[:400]}",
+            code="INVALID_JSON",
+        )
+
+
+def _normalize_device_record(raw: dict[str, Any]) -> DeviceRecord:
+    props = raw.get("otherProperty") or raw.get("attributes") or {}
+    if not isinstance(props, dict):
+        props = {}
+    return DeviceRecord(
+        uuid=str(raw.get("uuid") or ""),
+        library_uuid=str(raw.get("libraryUuid") or ""),
+        name=str(raw.get("name") or raw.get("title") or raw.get("displayTitle") or ""),
+        lcsc_id=str(props.get("Supplier Part") or props.get("supplierId") or ""),
+        manufacturer=str(props.get("Manufacturer") or ""),
+        mpn=str(props.get("Manufacturer Part") or raw.get("name") or ""),
+        footprint=str(props.get("Supplier Footprint") or props.get("Footprint") or ""),
+        jlc_part_class=str(props.get("JLCPCB Part Class") or "Unknown"),
+        value=str(props.get("Value") or ""),
+        tolerance=str(props.get("Tolerance") or ""),
+        power=str(props.get("Power(Watts)") or ""),
+        max_voltage=str(props.get("Overload Voltage (Max)") or props.get("Voltage Rated") or ""),
+        datasheet_url=str(props.get("Datasheet") or ""),
+        description=str(raw.get("description") or ""),
+        raw_properties=props,
+    )
+
+
+class EdaClient:
+    """Deterministic Python bridge over `lceda-pro` / `easyeda-pro` CLI."""
+
+    def __init__(self, executable: str | None = None, default_timeout: int = 90) -> None:
+        if executable:
+            self.executable = executable
+        else:
+            info = detect_eda_cli()
+            if not info.ok:
+                raise EdaCliError("; ".join(info.warnings) or "未检测到 EDA CLI", code="CLI_NOT_FOUND")
+            self.executable = info.executable
+        self.default_timeout = default_timeout
+
+    def _run_cli(
+        self,
+        args: list[str],
+        stdin_text: str | None = None,
+        timeout: int | None = None,
+    ) -> dict[str, Any]:
+        proc = subprocess.run(
+            [self.executable, *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout or self.default_timeout,
+        )
+        return parse_cli_json_envelope(proc.stdout, proc.stderr, proc.returncode)
+
+    def invoke_js(
+        self,
+        session_id: str,
+        code: str,
+        args: dict[str, Any] | None = None,
+        timeout_ms: int = 60000,
+    ) -> Any:
+        """Execute an async JS body inside the editor session via stdin `--code-file -`."""
+        cli_args = [
+            "invoke",
+            "--session",
+            str(session_id),
+            "--code-file",
+            "-",
+            "--timeout",
+            str(timeout_ms),
+        ]
+        if args is not None:
+            cli_args.extend(["--args", json.dumps(args, ensure_ascii=False)])
+
+        res = self._run_cli(cli_args, stdin_text=code, timeout=max(30, timeout_ms // 1000 + 20))
+        if not res.get("ok"):
+            err = res.get("error") or {}
+            raise EdaCliError(
+                str(err.get("message") or "invoke 执行失败"),
+                code=str(err.get("code") or "INVOKE_FAILED"),
+                details=err,
+            )
+        return res.get("value")
+
+    def open_project(
+        self,
+        project_path: Path,
+        headless: bool = True,
+        ready_timeout_s: float = 25.0,
+    ) -> SessionHandle:
+        """Open a local .eprj3 folder project, wait for its schematic tree, and activate page 0."""
+        idx_path = resolve_project_index(project_path)
+        res = self._run_cli(
+            ["open", "--path", str(idx_path), "--headless", "true" if headless else "false"],
+            timeout=90,
+        )
+        if not res.get("ok") or not isinstance(res.get("value"), dict):
+            err = res.get("error") or {}
+            raise EdaCliError(
+                f"打开工程失败: {err.get('message') or res}",
+                code=str(err.get("code") or "OPEN_FAILED"),
+                details=err,
+            )
+
+        session_id = str(res["value"]["sessionId"])
+        # Give Electron renderer a moment to begin hydrating project tree
+        time.sleep(1.2)
+
+        try:
+            init_js = r"""
+const maxPolls = Number(__CLI__.args.maxPolls || 40);
+let pinfo = null;
+let schs = [];
+for (let i = 0; i < maxPolls; i++) {
+  try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
+  try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
+  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && Array.isArray(schs[0].page) && schs[0].page.length > 0) {
+    break;
+  }
+  await new Promise(r => setTimeout(r, 500));
+}
+if (!pinfo || !pinfo.uuid || !Array.isArray(schs) || !schs.length || !schs[0].page?.length) {
+  throw new Error('PROJECT_TREE_TIMEOUT: schematic pages not ready');
+}
+const sch = schs[0];
+const page = sch.page[0];
+const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (tabId) {
+  await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+}
+return {
+  projectId: pinfo.uuid,
+  schematicUuid: sch.uuid,
+  schematicName: sch.name,
+  pageUuid: page.uuid,
+  pageName: page.name,
+};
+"""
+            meta = self.invoke_js(
+                session_id,
+                init_js,
+                args={"maxPolls": max(10, int(ready_timeout_s * 2))},
+                timeout_ms=int(ready_timeout_s * 1000) + 30000,
+            )
+            return SessionHandle(
+                session_id=session_id,
+                project_index=idx_path,
+                project_dir=idx_path.parent,
+                headless=headless,
+                identity=ProjectIdentity(
+                    project_id=meta["projectId"],
+                    schematic_uuid=meta["schematicUuid"],
+                    schematic_name=meta["schematicName"],
+                    page_uuid=meta["pageUuid"],
+                    page_name=meta["pageName"],
+                ),
+            )
+        except Exception:
+            self.close_session(session_id, destroy=True)
+            raise
+
+    def close_session(self, session_id: str, destroy: bool = True) -> None:
+        """Always destroy CLI-created sessions cleanly so windows do not accumulate."""
+        args = ["session", "close", "--session", str(session_id)]
+        if destroy:
+            args.extend(["--destroy", "true"])
+        try:
+            self._run_cli(args, timeout=30)
+        except Exception:
+            pass
+
+    @contextmanager
+    def session(self, project_path: Path, headless: bool = True) -> Iterator[SessionHandle]:
+        """Context manager ensuring session cleanup even on exception."""
+        handle = self.open_project(project_path, headless=headless)
+        try:
+            yield handle
+        finally:
+            self.close_session(handle.session_id, destroy=True)
+
+    # ------------------------------------------------------------------
+    # Read / Inspect APIs
+    # ------------------------------------------------------------------
+
+    def get_netlist(self, handle: SessionHandle) -> dict[str, Any]:
+        """Fetch JLCEDA JSON netlist for the active schematic."""
+        text = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_Netlist.getNetlist('JLCEDA');",
+            timeout_ms=30000,
+        )
+        if not text:
+            return {}
+        return json.loads(text) if isinstance(text, str) else text
+
+    def run_drc(self, handle: SessionHandle) -> DrcReport:
+        """Run verbose schematic DRC check after ensuring canvas consistency."""
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+return await eda.sch_Drc.check(true, false, true);
+""",
+            timeout_ms=60000,
+        )
+        violations: list[DrcViolation] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    violations.append(
+                        DrcViolation(
+                            type=str(item.get("type") or "warn"),
+                            rule=str(item.get("rule") or ""),
+                            message=str(item.get("message") or ""),
+                            primitives=item.get("primitives") or [],
+                        )
+                    )
+                else:
+                    violations.append(DrcViolation(type="warn", message=str(item)))
+        return DrcReport(violations=violations)
+
+    def check_overlaps(self, handle: SessionHandle) -> OverlapReport:
+        """Check for overlapping schematic components on the active sheet."""
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+return await eda.sch_Document.checkComponentOverlaps();
+""",
+            timeout_ms=45000,
+        )
+        if not isinstance(raw, dict):
+            return OverlapReport()
+        return OverlapReport(
+            page_uuid=str(raw.get("pageUuid") or ""),
+            checked_count=int(raw.get("checkedCount") or 0),
+            overlaps=raw.get("overlaps") or [],
+            unchecked_components=raw.get("uncheckedComponents") or [],
+        )
+
+    def collect_baseline(self, handle: SessionHandle) -> tuple[dict[str, Any], DrcReport, OverlapReport]:
+        """Collect netlist, verbose DRC, and overlap report in a single batched CLI invocation."""
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
+const drc = await eda.sch_Drc.check(true, false, true);
+const overlaps = await eda.sch_Document.checkComponentOverlaps();
+return { netlist, drc, overlaps };
+""",
+            timeout_ms=60000,
+        )
+        nl_raw = raw.get("netlist")
+        netlist = json.loads(nl_raw) if isinstance(nl_raw, str) and nl_raw else (nl_raw or {})
+        violations: list[DrcViolation] = []
+        for item in raw.get("drc") or []:
+            if isinstance(item, dict):
+                violations.append(
+                    DrcViolation(
+                        type=str(item.get("type") or "warn"),
+                        rule=str(item.get("rule") or ""),
+                        message=str(item.get("message") or ""),
+                        primitives=item.get("primitives") or [],
+                    )
+                )
+            else:
+                violations.append(DrcViolation(type="warn", message=str(item)))
+        ov = raw.get("overlaps") or {}
+        overlaps = OverlapReport(
+            page_uuid=str(ov.get("pageUuid") or ""),
+            checked_count=int(ov.get("checkedCount") or 0),
+            overlaps=ov.get("overlaps") or [],
+            unchecked_components=ov.get("uncheckedComponents") or [],
+        )
+        return netlist, DrcReport(violations=violations), overlaps
+
+    def get_component(
+        self,
+        handle: SessionHandle,
+        *,
+        primitive_id: str | None = None,
+        designator: str | None = None,
+    ) -> dict[str, Any]:
+        """Read full Source API properties of a schematic component."""
+        if bool(primitive_id) == bool(designator):
+            raise ValueError("Specify exactly one of primitive_id or designator")
+        payload: dict[str, Any] = {
+            "projectId": handle.identity.project_id,
+            "schematicName": handle.identity.schematic_name,
+            "pageName": handle.identity.page_name,
+        }
+        if primitive_id:
+            payload["primitiveId"] = primitive_id
+        else:
+            payload["designator"] = designator
+
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveComponent.get(__CLI__.args);",
+            args=payload,
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"读取器件失败: {res}", code="COMPONENT_GET_FAILED", details=res)
+        return res["value"]
+
+    def get_pin_geometry(self, handle: SessionHandle, primitive_id: str) -> list[PinGeometry]:
+        """Read absolute pin coordinates & orientation for a component."""
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePin.getGeometry(__CLI__.args);",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": handle.identity.schematic_name,
+                "pageName": handle.identity.page_name,
+                "primitiveId": primitive_id,
+            },
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"读取引脚几何失败: {res}", code="PIN_GEOM_FAILED", details=res)
+        pins: list[PinGeometry] = []
+        for item in res.get("value") or []:
+            pins.append(
+                PinGeometry(
+                    pin_number=str(item.get("pinNumber") or item.get("number") or ""),
+                    pin_name=str(item.get("pinName") or item.get("name") or ""),
+                    x=float(item["x"]),
+                    y=float(item["y"]),
+                    side=str(item.get("side") or ""),
+                    length=float(item.get("length") or 0.0),
+                    direction=str(item.get("direction") or ""),
+                )
+            )
+        return pins
+
+    # ------------------------------------------------------------------
+    # Library APIs
+    # ------------------------------------------------------------------
+
+    def get_device_by_lcsc(self, handle: SessionHandle, lcsc_id: str) -> DeviceRecord:
+        """Fetch full LCSC device properties (including JLCPCB Basic/Extended Part class)."""
+        raw = self.invoke_js(
+            handle.session_id,
+            "return await eda.lib_Device.getByLcscIds(__CLI__.args.lcscId);",
+            args={"lcscId": lcsc_id},
+            timeout_ms=30000,
+        )
+        if not isinstance(raw, dict) or not raw.get("uuid"):
+            raise EdaCliError(f"未查到立创器件 {lcsc_id}", code="DEVICE_NOT_FOUND", details=raw)
+        return _normalize_device_record(raw)
+
+    def batch_search_devices(
+        self,
+        handle: SessionHandle,
+        queries: list[dict[str, Any]],
+        retries: int = 2,
+    ) -> dict[str, list[DeviceRecord]]:
+        """Search LCSC system library with single-query padding and transient retry."""
+        if not queries:
+            return {}
+        # Workaround for observed backend quirk when queries length == 1
+        effective_queries = list(queries)
+        padded = False
+        if len(effective_queries) == 1:
+            effective_queries.append({"wd": "10k 0603 basic", "limit": 1})
+            padded = True
+
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                raw_groups = self.invoke_js(
+                    handle.session_id,
+                    """
+const sysLibUuid = await eda.lib_LibrariesList.getSystemLibraryUuid();
+const groups = await eda.lib_Device.batchSearchDevices({ queries: __CLI__.args.queries });
+return { sysLibUuid, groups };
+""",
+                    args={"queries": effective_queries},
+                    timeout_ms=45000,
+                )
+                sys_lib = raw_groups.get("sysLibUuid", "")
+                out: dict[str, list[DeviceRecord]] = {}
+                groups = raw_groups.get("groups") or []
+                target_wds = {q["wd"] for q in queries}
+                for grp in groups:
+                    wd = grp.get("wd", "")
+                    if padded and wd not in target_wds:
+                        continue
+                    devs = []
+                    for d in grp.get("devices") or []:
+                        d_copy = dict(d)
+                        d_copy.setdefault("libraryUuid", sys_lib)
+                        devs.append(_normalize_device_record(d_copy))
+                    out[wd] = devs
+                return out
+            except EdaCliError as exc:
+                last_err = exc
+                if attempt < retries:
+                    time.sleep(0.8 * (attempt + 1))
+        raise last_err or EdaCliError("batchSearchDevices 失败", code="BATCH_SEARCH_FAILED")
+
+    # ------------------------------------------------------------------
+    # Source Write & Dual Barrier APIs
+    # ------------------------------------------------------------------
+
+    def add_component(
+        self,
+        handle: SessionHandle,
+        *,
+        library_uuid: str,
+        name: str,
+        x: float,
+        y: float,
+        designator: str,
+        rotation: int = 0,
+        mirror: bool = False,
+    ) -> dict[str, Any]:
+        """Place a component via SCH_SourcePrimitiveComponent.add."""
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveComponent.add(__CLI__.args);",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": handle.identity.schematic_name,
+                "pageName": handle.identity.page_name,
+                "libraryUuid": library_uuid,
+                "name": name,
+                "x": x,
+                "y": y,
+                "designator": designator,
+                "rotation": rotation,
+                "mirror": mirror,
+            },
+            timeout_ms=45000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"放置器件失败: {res}", code="COMPONENT_ADD_FAILED", details=res)
+        return res["value"]
+
+    def replace_component(
+        self,
+        handle: SessionHandle,
+        *,
+        primitive_id: str,
+        library_uuid: str,
+        name: str,
+    ) -> dict[str, Any]:
+        """In-place replace component while preserving Unique ID, designator, and wiring."""
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveComponent.replace(__CLI__.args);",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": handle.identity.schematic_name,
+                "pageName": handle.identity.page_name,
+                "primitiveId": primitive_id,
+                "libraryUuid": library_uuid,
+                "name": name,
+            },
+            timeout_ms=45000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"原地替换器件失败: {res}", code="COMPONENT_REPLACE_FAILED", details=res)
+        return res["value"]
+
+    def add_wire(
+        self,
+        handle: SessionHandle,
+        *,
+        points: list[list[float]],
+        net: str | None = None,
+    ) -> dict[str, Any]:
+        """Draw orthogonal schematic wire via SCH_SourcePrimitiveWire.add."""
+        payload: dict[str, Any] = {
+            "projectId": handle.identity.project_id,
+            "schematicName": handle.identity.schematic_name,
+            "pageName": handle.identity.page_name,
+            "line": points,
+        }
+        if net:
+            payload["net"] = net
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveWire.add(__CLI__.args);",
+            args=payload,
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"创建导线失败: {res}", code="WIRE_ADD_FAILED", details=res)
+        return res["value"]
+
+    def add_net_label(
+        self,
+        handle: SessionHandle,
+        *,
+        x: float,
+        y: float,
+        net: str,
+        rotation: int = 0,
+    ) -> dict[str, Any]:
+        """Attach a schematic net label at exact wire endpoint coordinates."""
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveAttribute.addNetLabel(__CLI__.args);",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": handle.identity.schematic_name,
+                "pageName": handle.identity.page_name,
+                "x": x,
+                "y": y,
+                "net": net,
+                "rotation": rotation,
+            },
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"创建网络标签失败: {res}", code="NETLABEL_ADD_FAILED", details=res)
+        return res["value"]
+
+    def wait_dual_barriers(self, handle: SessionHandle, timeout_ms: int = 45000) -> dict[str, Any]:
+        """Await both canvas consistency (for DRC/Netlist) and disk persistence (for eprj3)."""
+        res = self.invoke_js(
+            handle.session_id,
+            """
+const consistent = await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: __CLI__.args.timeoutMs });
+const persist = await eda.sch_SourceDocument.waitForPersistReady({
+  projectId: __CLI__.args.projectId,
+  timeoutMs: __CLI__.args.timeoutMs,
+});
+if (!consistent || !consistent.ok) {
+  throw new Error('CANVAS_BARRIER_FAILED: ' + JSON.stringify(consistent));
+}
+if (!persist || !persist.ok) {
+  throw new Error('PERSIST_BARRIER_FAILED: ' + JSON.stringify(persist));
+}
+return { consistent, persist };
+""",
+            args={"projectId": handle.identity.project_id, "timeoutMs": timeout_ms},
+            timeout_ms=timeout_ms * 2 + 10000,
+        )
+        return res
+
+    def format_validate(self, file_path: Path, lenient: bool = False) -> FormatValidationReport:
+        """Run official `lceda-pro format validate --file <path>` static verifier."""
+        args = ["format", "validate", "--file", str(file_path.resolve())]
+        if lenient:
+            args.extend(["--lenient", "true"])
+        res = self._run_cli(args, timeout=30)
+        val = res.get("value") or {}
+        problems = val.get("problems") or []
+        summary = val.get("summary") or {}
+        err_count = int(summary.get("errors") or sum(1 for p in problems if str(p.get("severity", "")).upper() == "ERROR"))
+        warn_count = int(summary.get("warnings") or sum(1 for p in problems if str(p.get("severity", "")).upper() == "WARNING"))
+        return FormatValidationReport(
+            ok=bool(res.get("ok") and val.get("ok", False)),
+            file_path=str(file_path.resolve()),
+            record_count=int((val.get("input") or {}).get("records") or 0),
+            error_count=err_count,
+            warn_count=warn_count,
+            problems=problems,
+        )
