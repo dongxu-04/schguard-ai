@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schguard-ai"
+version = "0.1.0"
+description = "基于嘉立创 EDA .eprj3 与 CLI Source API 的原理图深度体检与可回滚自动 ECO 改版 AI Agent"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+  { name = "Dongxu" }
+]
+keywords = ["easyeda", "lceda", "eprj3", "hardware", "eda", "ai-agent", "eco", "schematic"]
+dependencies = [
+  "pydantic>=2.7.0",
+  "httpx>=0.27.0",
+  "typer>=0.12.0",
+  "rich>=13.7.0",
+  "pyyaml>=6.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+schguard = "schguard.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "eda: requires local JLCEDA Pro / EasyEDA Pro desktop client >= 4.1.118",
+]

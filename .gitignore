@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets & provider keys
+.env
+.env.*
+bench/providers.local.yaml
+
+# Temporary runtime outputs & snapshots
+.schguard_snapshots/
+tmp/
+out/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
