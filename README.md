@@ -53,7 +53,19 @@ schguard fix examples/case01_usbc_i2c_sensor
 # 异常与原子回滚演示（故障注入触发 G2_OVERLAP 失败并 100% 还原 SHA-256）：
 schguard fix examples/case04_conflict_and_rollback --simulate-fault
 
-# 5. 运行实机端到端集成测试（覆盖全部 4 块真实 .eprj3 工程，需安装嘉立创 EDA 专业版 >= 4.1.118）
+# 5. 查看支持的全球主流模型厂商与本机 API Key 就绪状态
+schguard providers
+
+# 6. 运行自然语言多模型 AI Agent（意图与锁定约束抽取 -> 确定性体检与审批 -> 事务级 ECO 与中文汇报）
+schguard agent examples/case03_esp32_minsys_review \
+  --vendor deepseek --model deepseek-chat \
+  --prompt "请审查并修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。"
+
+# 7. 同版本同样例多厂商兼容性矩阵实测（自动输出 docs/model-compatibility-report.md）
+#    先将 bench/providers.example.yaml 复制为 bench/providers.local.yaml 并在 .env 中配置 API Key
+schguard bench --config bench/providers.local.yaml --out docs/model-compatibility-report.md
+
+# 8. 运行实机端到端集成测试（覆盖全部 4 块真实 .eprj3 工程，需安装嘉立创 EDA 专业版 >= 4.1.118）
 pytest tests/integration -v --run-eda
 ```
 
@@ -83,7 +95,7 @@ schguard-ai/
 | 6 大电路与 BOM 规则引擎 | 覆盖 USB-C / I2C&UART / 电源分压与去耦 / 跨压域 / 基础库替换 / MCU 复位 | 已验证（41 项离线单测 + 4 块真板全检出） |
 | 事务级可回滚 ECO 闭环 | 改后新增 DRC=0、重叠=0、锁定网表 0 变更；异常自动回滚 SHA-256 一致 | 已验证（`case01`–`case04` 实机全绿，含前后 PNG 报告与故障原子回滚） |
 | ≥ 3 个可复现测试工程 | 提供 4 个标准 `.eprj3` 测试工程与一键复现命令 | 已交付（`examples/case01`–`case04` 全部实机通过 `format validate` 0 ERROR） |
-| 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | 下一阶段（第 5–7 周核心任务） |
+| 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | 适配层与矩阵评测器已完成（47 项单测通过），待填入 API Key 运行实测归档 |
 
 ## 开源协议
 

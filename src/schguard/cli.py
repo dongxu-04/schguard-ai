@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
 from schguard import __version__
+from schguard.agent import PROVIDER_PRESETS, build_provider_config, run_agent
+from schguard.bench import (
+    DEFAULT_BENCH_CASES,
+    load_providers_from_yaml,
+    render_compatibility_markdown,
+    run_benchmark_matrix,
+)
 from schguard.core import (
     AuditReport,
     Severity,
@@ -20,6 +29,22 @@ from schguard.core import (
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
 from schguard.eco import EcoExecutionReport, execute_eco_transaction, write_eco_reports
 from schguard.eda import EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
+
+
+def _load_dotenv_if_present() -> None:
+    """Lightweight .env loader (zero extra deps) so local API keys work out of the box."""
+    for env_path in (Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and val:
+                os.environ.setdefault(key, val)
 
 app = typer.Typer(
     name="schguard",
@@ -353,6 +378,160 @@ def fix(
 
     if result.status == "ROLLED_BACK" and not simulate_fault:
         raise typer.Exit(2)
+
+
+@app.command()
+def providers() -> None:
+    """查看内置支持的全球主流模型厂商预置与本机 API Key 就绪状态。"""
+    _load_dotenv_if_present()
+    table = Table(title="SchGuard-AI 支持的模型厂商预置清单")
+    table.add_column("Vendor ID", style="cyan")
+    table.add_column("厂商名称", style="white")
+    table.add_column("协议", style="magenta")
+    table.add_column("默认模型")
+    table.add_column("环境变量")
+    table.add_column("本机状态", no_wrap=True)
+
+    for key, p in PROVIDER_PRESETS.items():
+        env_name = p.get("api_key_env", "")
+        if key == "ollama":
+            state = "[cyan]本地免Key[/cyan]"
+        elif env_name and os.environ.get(env_name, "").strip():
+            state = "[green]已配置[/green]"
+        else:
+            state = "[dim]未配置[/dim]"
+        table.add_row(
+            key,
+            str(p.get("display_name", key)),
+            str(p.get("protocol", "")),
+            str(p.get("default_model", "")),
+            env_name or "-",
+            state,
+        )
+    console.print(table)
+
+
+@app.command()
+def agent(
+    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
+    prompt: str = typer.Option(
+        "请全面检查这块原理图，自动修复所有安全可修复的电路与基础库 BOM 问题，并对高风险冲突给出工程权衡建议。",
+        "--prompt",
+        "-p",
+        help="自然语言工程任务指令（可直接在句中指定锁定器件或网络）",
+    ),
+    vendor: str = typer.Option("deepseek", "--vendor", "-v", help="模型厂商 ID（运行 `schguard providers` 查看）"),
+    model: str | None = typer.Option(None, "--model", "-m", help="覆盖该厂商默认模型名称"),
+    base_url: str | None = typer.Option(None, "--base-url", help="自定义 OpenAI-compatible 网关 URL"),
+    api_key: str | None = typer.Option(None, "--api-key", help="显式传入 API Key（默认读取对应环境变量或 .env）"),
+    lock_component: list[str] = typer.Option([], "--lock-component", help="额外显式锁定的器件位号"),
+    lock_net: list[str] = typer.Option([], "--lock-net", help="额外显式锁定的网络名称"),
+    report_dir: Path | None = typer.Option(None, "--report-dir", help="轨迹与 ECO 报告输出目录"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅体检与 LLM 规划决策，不修改原工程"),
+    headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式执行"),
+    screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="是否导出前后 PNG 截图"),
+    simulate_fault: bool = typer.Option(False, "--simulate-fault", help="注入重叠故障验证自动回滚"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出完整运行结果"),
+) -> None:
+    """运行多模型 AI Agent：自然语言意图解析 -> 确定性体检与审批 -> 事务级 ECO 与中文交付汇报。"""
+    _load_dotenv_if_present()
+    cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key=api_key)
+    res = run_agent(
+        project_path,
+        prompt,
+        cfg,
+        locked_components=lock_component,
+        locked_nets=lock_net,
+        headless=headless,
+        export_screenshots=screenshots,
+        report_dir=report_dir,
+        simulate_fault=simulate_fault,
+        dry_run_override=dry_run,
+    )
+    if as_json:
+        typer.echo(res.model_dump_json(indent=2))
+        return
+
+    console.print(
+        Panel(
+            res.final_summary,
+            title=f"SchGuard-AI Agent 交付总结 · {res.vendor_label} ({res.model_reported})",
+            border_style="green" if (not res.eco_report or res.eco_report.status != "ROLLED_BACK") else "red",
+        )
+    )
+    console.print(
+        f"[dim]锁定约束: 器件={res.intent.locked_components or '-'} | 网络={res.intent.locked_nets or '-'} | "
+        f"Tokens={res.total_prompt_tokens + res.total_completion_tokens} | 耗时={res.total_latency_ms / 1000:.1f}s[/dim]"
+    )
+    console.print(f"[dim]轨迹日志: {res.trace_file}[/dim]")
+    if res.report_markdown:
+        console.print(f"[dim]ECO 报告: {res.report_markdown} | {res.report_html}[/dim]")
+
+
+@app.command()
+def bench(
+    config: Path = typer.Option(
+        Path("bench/providers.local.yaml"),
+        "--config",
+        "-c",
+        exists=True,
+        help="多厂商配置文件路径（可复制 bench/providers.example.yaml 修改）",
+    ),
+    examples_dir: Path = typer.Option(Path("examples"), "--examples", exists=True, help="统一测试工程样例目录"),
+    out: Path = typer.Option(
+        Path("docs/model-compatibility-report.md"),
+        "--out",
+        "-o",
+        help="输出的 Markdown 兼容性实测报告路径",
+    ),
+    artifacts_dir: Path = typer.Option(Path("bench/results"), "--artifacts-dir", help="原始轨迹与单案例报告归档目录"),
+    only_vendor: list[str] = typer.Option([], "--vendor", help="仅评测指定厂商 ID（可多次传入）"),
+    only_case: list[str] = typer.Option([], "--case", help="仅评测指定样例 ID（可多次传入）"),
+    skip_missing_keys: bool = typer.Option(
+        True,
+        "--skip-missing-keys/--fail-missing-keys",
+        help="跳过未配置环境变量 API Key 的厂商",
+    ),
+    screenshots: bool = typer.Option(False, "--screenshots/--no-screenshots", help="矩阵评测时是否导出前后 PNG 截图"),
+) -> None:
+    """使用同一代码版本与同一组测试样例，批量实测多厂商模型兼容性并生成赛事标准报告。"""
+    _load_dotenv_if_present()
+    provider_list = load_providers_from_yaml(config)
+    if only_vendor:
+        wanted = {v.strip().lower() for v in only_vendor}
+        provider_list = [p for p in provider_list if p.vendor.lower() in wanted]
+
+    cases = list(DEFAULT_BENCH_CASES)
+    if only_case:
+        wanted_c = {c.strip() for c in only_case}
+        cases = [c for c in cases if c.case_id in wanted_c]
+
+    matrix = run_benchmark_matrix(
+        provider_list,
+        examples_dir,
+        artifacts_dir=artifacts_dir,
+        cases=cases,
+        skip_missing_keys=skip_missing_keys,
+        export_screenshots=screenshots,
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_compatibility_markdown(matrix, cases=cases), encoding="utf-8")
+    (artifacts_dir / "bench_matrix.json").write_text(matrix.model_dump_json(indent=2), encoding="utf-8")
+
+    table = Table(title=f"多厂商兼容性矩阵实测汇总 · 通过 {matrix.verified_vendor_count} 家真实厂商")
+    table.add_column("厂商", style="cyan")
+    table.add_column("模型及版本")
+    table.add_column("通过样例", justify="center")
+    table.add_column("结论", no_wrap=True)
+    for v in matrix.vendors:
+        st = (
+            "[bold green]PASS[/bold green]"
+            if v.status == "PASSED"
+            else ("[yellow]SKIPPED[/yellow]" if v.status == "SKIPPED" else "[bold red]FAIL[/bold red]")
+        )
+        table.add_row(v.display_name, v.model_reported or v.model_requested, f"{v.cases_passed}/{v.cases_total}", st)
+    console.print(table)
+    console.print(f"[green]✓ 兼容性实测报告已写入：{out}[/green]")
 
 
 if __name__ == "__main__":

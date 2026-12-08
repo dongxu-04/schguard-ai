@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from schguard.agent import build_provider_config
+from schguard.bench import DEFAULT_BENCH_CASES, render_compatibility_markdown, run_benchmark_matrix
 from schguard.eco import compute_manifest, execute_eco_transaction, manifest_digest, write_eco_reports
 
 EXAMPLES_ROOT = Path(__file__).resolve().parent.parent.parent / "examples"
@@ -133,3 +135,28 @@ def test_live_eco_case04_precision_protection_and_atomic_rollback(tmp_path: Path
     assert g2.passed is False
     assert res_rb.final_digest == res_rb.baseline_digest == initial_digest
     assert manifest_digest(compute_manifest(board)) == initial_digest
+
+
+@pytest.mark.eda
+def test_live_bench_matrix_pipeline_case03_natural_language_locks(tmp_path: Path) -> None:
+    """Verify full Agent + Bench sandbox pipeline on live case03 using offline mock provider."""
+    case03 = [c for c in DEFAULT_BENCH_CASES if c.case_id == "case03_esp32_minsys_review"]
+    mock_cfg = build_provider_config("mock")
+    matrix = run_benchmark_matrix(
+        [mock_cfg],
+        EXAMPLES_ROOT,
+        artifacts_dir=tmp_path / "bench_artifacts",
+        cases=case03,
+        headless=True,
+        export_screenshots=False,
+    )
+    assert len(matrix.vendors) == 1
+    v = matrix.vendors[0]
+    assert v.status == "PASSED", f"Bench failed: {v.case_outcomes}"
+    assert v.cases_passed == 1
+    # Mock vendor must NOT be counted as a real vendor in verified_vendor_count
+    assert matrix.verified_vendor_count == 0
+    md = render_compatibility_markdown(matrix, cases=case03)
+    assert "case03_esp32_minsys_review" in md
+    assert "PASS" in md
+

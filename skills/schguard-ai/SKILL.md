@@ -5,7 +5,7 @@ description: >-
   and BOM defects (USB-C CC pull-downs, I2C pull-ups, DCDC divider math,
   voltage-domain conflicts, JLCPCB Basic Part cost optimization, MCU reset/boot)
   and execute transactional, auto-verified, rollback-safe ECO revisions via
-  the lceda-pro CLI Source API.
+  the lceda-pro CLI Source API and multi-vendor AI Agent orchestration.
 ---
 
 # SchGuard-AI Skill
@@ -21,28 +21,30 @@ revisions.
 
 ## Standard Workflow
 
-1. **Check local EDA environment**:
+1. **Check local EDA environment & model providers**:
    ```bash
    schguard doctor
+   schguard providers
    ```
-   Verify `ok: true` and `version >= 4.1.118`. Never proceed on broken paths
-   containing unsupported characters or missing CLI binaries.
+   Verify `ok: true` and `version >= 4.1.118`.
 
-2. **Inspect schematic & run deterministic rules** (read-only):
+2. **Inspect schematic & run R1–R6 deterministic rules** (read-only):
    ```bash
-   schguard inspect <path/to/project.eprj3> --json
+   schguard check <path/to/project.eprj3> --json
    ```
 
-3. **Run transactional ECO revision with guardrails**:
+3. **Run multi-vendor AI Agent end-to-end (natural language -> review -> transactional ECO)**:
    ```bash
-   schguard fix <path/to/project.eprj3> --goal "<engineering goal>" \
-     --lock-component "<R_PREC>" --lock-net "<LOCKED_NET>"
+   schguard agent <path/to/project.eprj3> \
+     --vendor deepseek --model deepseek-chat \
+     --prompt "请修复电源与接口缺陷并替换为嘉立创基础库，但锁定 R10 与 LED_NET 禁止修改"
    ```
-   Every write is protected by a directory snapshot and four verification gates:
+   Every write is protected by a SHA-256 directory snapshot and four verification gates:
    `waitForAllDocsConsistent()` -> `sch_Drc.check()` -> `checkComponentOverlaps()`
-   -> non-target netlist invariance diff -> `waitForPersistReady()` ->
+   -> locked & non-target netlist invariance diff -> `waitForPersistReady()` ->
    `lceda-pro format validate`. Any failure triggers an automatic atomic rollback.
 
-4. **Review report**:
-   Inspect the generated Markdown/HTML ECO diff report and before/after PNG
-   snapshots before handing off to manufacturing.
+4. **Run multi-vendor compatibility benchmark (same version, same test cases)**:
+   ```bash
+   schguard bench --config bench/providers.local.yaml --out docs/model-compatibility-report.md
+   ```
