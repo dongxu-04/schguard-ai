@@ -18,6 +18,7 @@ from schguard.core import (
     load_esch2_overlays,
 )
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
+from schguard.eco import EcoExecutionReport, execute_eco_transaction, write_eco_reports
 from schguard.eda import EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
 
 app = typer.Typer(
@@ -270,6 +271,88 @@ def check(
         typer.echo(report.model_dump_json(indent=2))
     else:
         _render_audit_table(report)
+
+
+def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path) -> None:
+    after = rep.audit_after or rep.audit_before
+    status_fmt = (
+        "[bold green]COMMITTED[/bold green]"
+        if rep.status == "COMMITTED"
+        else ("[bold red]ROLLED_BACK[/bold red]" if rep.status == "ROLLED_BACK" else "[cyan]NO_OP[/cyan]")
+    )
+    table = Table(title=f"SchGuard-AI 事务级 ECO 执行结果 · {rep.project_name}")
+    table.add_column("项目", style="cyan")
+    table.add_column("结果", style="white")
+    table.add_row("事务状态", status_fmt)
+    table.add_row("严重/错误缺陷", f"{rep.audit_before.critical_or_error_count} -> {after.critical_or_error_count}")
+    table.add_row("扩展库阻容种数", f"{rep.extended_parts_before} -> {rep.extended_parts_after}")
+    table.add_row("预估节省 SMT 费用", f"¥{rep.estimated_smt_fee_saved_cny}")
+    table.add_row("原生 DRC 错误 / 重叠", f"{rep.drc_errors_after} / {rep.overlaps_after}")
+    table.add_row("SHA-256 (前 / 后)", f"{rep.baseline_digest[:12]}... / {rep.final_digest[:12]}...")
+    if rep.rollback_reason:
+        table.add_row("回滚原因", f"[red]{rep.rollback_reason}[/red]")
+    table.add_row("报告输出", f"{md_path}\n{html_path}")
+    console.print(table)
+
+    if rep.gates:
+        gtable = Table(title="四重确定性质量闸门")
+        gtable.add_column("闸门", style="magenta")
+        gtable.add_column("状态", no_wrap=True)
+        gtable.add_column("详情")
+        for g in rep.gates:
+            gtable.add_row(g.gate_id, "[green]PASS[/green]" if g.passed else "[red]FAIL[/red]", g.detail)
+        console.print(gtable)
+
+
+@app.command()
+def fix(
+    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
+    lock_component: list[str] = typer.Option(
+        [],
+        "--lock-component",
+        help="锁定不可自动修改的器件位号（可多次传入）",
+    ),
+    lock_net: list[str] = typer.Option(
+        [],
+        "--lock-net",
+        help="锁定不可自动修改的网络名称（可多次传入）",
+    ),
+    report_dir: Path | None = typer.Option(
+        None,
+        "--report-dir",
+        help="对比报告与前后 PNG 截图输出目录（默认写入工程同级 .schguard_reports）",
+    ),
+    headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式执行（选 --gui 可实时观看改板）"),
+    screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="是否导出前后原理图 PNG 截图"),
+    simulate_fault: bool = typer.Option(
+        False,
+        "--simulate-fault",
+        help="故障注入开关：人为制造重叠违例以验证四重闸门拦截与 SHA-256 原子回滚",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """在快照保护与四重质量闸门下执行事务级自动 ECO 改版与复验。"""
+    idx = resolve_project_index(project_path)
+    out_dir = report_dir or (idx.parent.parent / f".schguard_reports_{idx.parent.name}")
+
+    result = execute_eco_transaction(
+        project_path,
+        locked_components=lock_component,
+        locked_nets=lock_net,
+        headless=headless,
+        export_screenshots=screenshots,
+        report_dir=out_dir,
+        simulate_fault=simulate_fault,
+    )
+    md_path, html_path, _ = write_eco_reports(result, out_dir)
+
+    if as_json:
+        typer.echo(result.model_dump_json(indent=2))
+    else:
+        _render_eco_summary(result, md_path, html_path)
+
+    if result.status == "ROLLED_BACK" and not simulate_fault:
+        raise typer.Exit(2)
 
 
 if __name__ == "__main__":

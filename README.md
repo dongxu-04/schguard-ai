@@ -46,10 +46,14 @@ pytest tests/unit -v
 
 # 3. 对 .eprj3 工程执行 R1–R6 深度电路与 BOM 体检（支持锁定约束）
 schguard check examples/case01_usbc_i2c_sensor
-# 也可附加锁定约束：
-schguard check examples/case01_usbc_i2c_sensor --lock-component R1 --lock-net I2C_SDA
+schguard check examples/case03_esp32_minsys_review --lock-component R10 --lock-net LED_NET
 
-# 4. 运行实机端到端集成测试（需要本地安装嘉立创 EDA 专业版 >= 4.1.118）
+# 4. 在快照保护与四重质量闸门下执行事务级自动 ECO 改版（产出 Markdown/HTML 对比报告与前后 PNG 截图）
+schguard fix examples/case01_usbc_i2c_sensor
+# 异常与原子回滚演示（故障注入触发 G2_OVERLAP 失败并 100% 还原 SHA-256）：
+schguard fix examples/case04_conflict_and_rollback --simulate-fault
+
+# 5. 运行实机端到端集成测试（覆盖全部 4 块真实 .eprj3 工程，需安装嘉立创 EDA 专业版 >= 4.1.118）
 pytest tests/integration -v --run-eda
 ```
 
@@ -76,10 +80,10 @@ schguard-ai/
 | 验收项 | 量化目标 | 状态 |
 | :--- | :--- | :--- |
 | EDA 深度接入与双屏障闭环 | 支持 `.eprj3` 无头打开、Source API 修改、双等待屏障与 `format validate` 校验 | 已验证（v4.1.126 实机闭环通过） |
-| 6 大电路与 BOM 规则引擎 | 覆盖 USB-C / I2C&UART / 电源分压与去耦 / 跨压域 / 基础库替换 / MCU 复位 | 已实现并完成 35 项离线单测与实机验证 |
-| 事务级可回滚 ECO 闭环 | 改后新增 DRC=0、重叠=0、锁定网表 0 变更；异常自动回滚 SHA-256 一致 | 原子快照与原地替换已验证，ECO 执行器排期中 |
-| ≥ 3 个可复现测试工程 | 提供 4 个标准 `.eprj3` 测试工程与一键复现命令 | 首个真实工程 `case01_usbc_i2c_sensor` 已就绪，其余 3 个第 3 周交付 |
-| 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | 第 5–7 周排期中 |
+| 6 大电路与 BOM 规则引擎 | 覆盖 USB-C / I2C&UART / 电源分压与去耦 / 跨压域 / 基础库替换 / MCU 复位 | 已验证（41 项离线单测 + 4 块真板全检出） |
+| 事务级可回滚 ECO 闭环 | 改后新增 DRC=0、重叠=0、锁定网表 0 变更；异常自动回滚 SHA-256 一致 | 已验证（`case01`–`case04` 实机全绿，含前后 PNG 报告与故障原子回滚） |
+| ≥ 3 个可复现测试工程 | 提供 4 个标准 `.eprj3` 测试工程与一键复现命令 | 已交付（`examples/case01`–`case04` 全部实机通过 `format validate` 0 ERROR） |
+| 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | 下一阶段（第 5–7 周核心任务） |
 
 ## 开源协议
 
