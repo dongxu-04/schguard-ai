@@ -1,0 +1,77 @@
+"""Unified deterministic rule engine with locked-constraint guardrails."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+
+from schguard.core.ir import AuditReport, Finding, SchematicIR
+
+from .r1_usbc import check_r1_usbc
+from .r2_bus import check_r2_bus
+from .r3_power import check_r3_power
+from .r4_voltage_domain import check_r4_voltage_domain
+from .r5_bom_jlc import check_r5_bom_jlc
+from .r6_mcu_minsys import check_r6_mcu_minsys
+
+RuleFn = Callable[[SchematicIR], list[Finding]]
+
+ALL_RULE_GROUPS: dict[str, RuleFn] = {
+    "R1_USBC": check_r1_usbc,
+    "R2_BUS": check_r2_bus,
+    "R3_POWER": check_r3_power,
+    "R4_VOLTAGE_DOMAIN": check_r4_voltage_domain,
+    "R5_BOM_JLC": check_r5_bom_jlc,
+    "R6_MCU": check_r6_mcu_minsys,
+}
+
+
+def run_audit(
+    ir: SchematicIR,
+    *,
+    enabled_groups: Iterable[str] | None = None,
+    locked_components: Iterable[str] = (),
+    locked_nets: Iterable[str] = (),
+    drc_errors: int = 0,
+    drc_warnings: int = 0,
+    overlap_count: int = 0,
+) -> AuditReport:
+    """Execute deterministic R1-R6 rules on SchematicIR and enforce locked-constraint guardrails."""
+    lock_comps = {c.strip().upper() for c in locked_components if c.strip()}
+    lock_nets = {n.strip().upper() for n in locked_nets if n.strip()}
+
+    groups = list(enabled_groups) if enabled_groups is not None else list(ALL_RULE_GROUPS.keys())
+    findings: list[Finding] = []
+    for grp in groups:
+        fn = ALL_RULE_GROUPS.get(grp)
+        if fn is None:
+            raise ValueError(f"Unknown rule group: {grp}")
+        findings.extend(fn(ir))
+
+    # Enforce locked-constraint guardrail: keep diagnostic visibility, block auto-mutation
+    for finding in findings:
+        hit_comps = [d for d in finding.component_designators if d.strip().upper() in lock_comps]
+        hit_nets = [n for n in finding.net_names if n.strip().upper() in lock_nets]
+        if hit_comps or hit_nets:
+            finding.locked = True
+            finding.auto_fixable = False
+            parts = []
+            if hit_comps:
+                parts.append(f"锁定器件({', '.join(hit_comps)})")
+            if hit_nets:
+                parts.append(f"锁定网络({', '.join(hit_nets)})")
+            finding.blocked_reason = f"命中用户{'与'.join(parts)}约束，保留诊断但禁止自动修改。"
+
+    return AuditReport(
+        project_id=ir.project_id,
+        project_name=ir.project_name,
+        schematic_name=ir.schematic_name,
+        page_name=ir.page_name,
+        component_count=len(ir.components),
+        net_count=len(ir.nets),
+        locked_components=sorted(lock_comps),
+        locked_nets=sorted(lock_nets),
+        drc_errors=drc_errors,
+        drc_warnings=drc_warnings,
+        overlap_count=overlap_count,
+        findings=findings,
+    )

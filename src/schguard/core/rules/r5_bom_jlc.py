@@ -1,0 +1,159 @@
+"""R5: JLCPCB SMT BOM cost optimization (Extended -> Basic Part) with precision-part protection gate."""
+
+from __future__ import annotations
+
+from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
+from schguard.core.units import format_ohms
+
+_COMMON_SMD_FOOTPRINTS = {"0402", "0603", "0805", "1206"}
+_SPECIALTY_KEYWORDS = (
+    "精密",
+    "低温漂",
+    "合金",
+    "采样",
+    "电流检测",
+    "车规",
+    "AEC-Q",
+    "高压",
+    "PRECISION",
+    "CURRENT SENSE",
+    "SHUNT",
+    "THIN FILM",
+    "薄膜",
+    "C0G",
+    "NP0",
+)
+
+
+def _precision_protection_reason(comp: ComponentIR) -> str | None:
+    """Return a non-empty protection reason if this component must NEVER be downgraded to a generic Basic Part."""
+    if comp.tolerance_pct is not None and comp.tolerance_pct <= 0.5:
+        return f"高精度容差约束 ({comp.tolerance or f'±{comp.tolerance_pct}%'} <= 0.5%)"
+    if comp.tempco_ppm is not None and comp.tempco_ppm <= 25.0:
+        return f"低温漂约束 ({comp.tempco or f'±{comp.tempco_ppm:g}ppm'} <= 25ppm/℃)"
+    text = f"{comp.name} {comp.mpn} {comp.description} {comp.value}".upper()
+    for kw in _SPECIALTY_KEYWORDS:
+        if kw.upper() in text:
+            return f"特种/精密规格关键字命中 ({kw})"
+    return None
+
+
+def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
+    """Scan BOM for missing LCSC IDs and replaceable JLCPCB Extended Parts while protecting precision specs."""
+    findings: list[Finding] = []
+    seen_extended_lcsc: set[str] = set()
+
+    for comp in ir.components:
+        if not comp.add_into_bom:
+            continue
+
+        if not comp.lcsc_id:
+            findings.append(
+                Finding(
+                    rule_id="R5_BOM_MISSING_LCSC",
+                    rule_group="R5_BOM_JLC",
+                    severity=Severity.WARNING,
+                    title=f"器件 {comp.designator} ({comp.name or comp.value}) 缺失立创商城编号 (LCSC Part)",
+                    description=(
+                        f"{comp.designator} 纳入了 BOM 但未填写 Supplier Part (C编号)，提交嘉立创 SMT 贴片时将无法自动匹配物料。"
+                    ),
+                    component_designators=[comp.designator],
+                    evidence={"designator": comp.designator, "name": comp.name, "footprint": comp.footprint},
+                    auto_fixable=False,
+                )
+            )
+            continue
+
+        if not comp.is_extended_part:
+            continue
+
+        if comp.category not in {"resistor", "capacitor"}:
+            continue
+
+        fp = comp.normalized_footprint
+        if fp not in _COMMON_SMD_FOOTPRINTS:
+            continue
+
+        prot_reason = _precision_protection_reason(comp)
+        if prot_reason:
+            findings.append(
+                Finding(
+                    rule_id="R5_BOM_PRECISION_PROTECTED",
+                    rule_group="R5_BOM_JLC",
+                    severity=Severity.INFO,
+                    title=f"精密/特种扩展库器件 {comp.designator} ({comp.lcsc_id}) 已触发保护禁止降级替换",
+                    description=(
+                        f"{comp.designator} 为嘉立创扩展库物料，但命中保护规则【{prot_reason}】，"
+                        "禁止自动降级替换为普通 1%/5% 基础库物料，以保障采样精度与温漂指标。"
+                    ),
+                    component_designators=[comp.designator],
+                    evidence={
+                        "designator": comp.designator,
+                        "lcsc_id": comp.lcsc_id,
+                        "tolerance_pct": comp.tolerance_pct,
+                        "tempco_ppm": comp.tempco_ppm,
+                        "protection_reason": prot_reason,
+                    },
+                    auto_fixable=False,
+                    blocked_reason=f"保护闸门拦截：{prot_reason}，严禁降级替换。",
+                    suggested_actions=[
+                        EcoActionHint(
+                            action_type="manual_tradeoff",
+                            target_designator=comp.designator,
+                            reason=f"保留原精密规格 {comp.lcsc_id}，或人工确认电路精度可放宽后再替换。",
+                        )
+                    ],
+                )
+            )
+            continue
+
+        est_fee_saved = 20 if comp.lcsc_id not in seen_extended_lcsc else 0
+        seen_extended_lcsc.add(comp.lcsc_id)
+
+        val_label = (
+            format_ohms(comp.resistance_ohms)
+            if comp.category == "resistor" and comp.resistance_ohms
+            else comp.value
+        )
+        search_wd = f"{val_label} {fp} basic".strip()
+        findings.append(
+            Finding(
+                rule_id="R5_BOM_EXTENDED_TO_BASIC",
+                rule_group="R5_BOM_JLC",
+                severity=Severity.WARNING,
+                title=f"通用扩展库物料 {comp.designator} ({comp.lcsc_id}, {val_label} {fp}) 可等效替换为嘉立创基础库",
+                description=(
+                    f"{comp.designator} 当前为常规封装 {fp} 的扩展库通用{'电阻' if comp.category == 'resistor' else '电容'}，"
+                    "在不降低阻容值、封装、精度与耐压规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。"
+                ),
+                component_designators=[comp.designator],
+                evidence={
+                    "designator": comp.designator,
+                    "lcsc_id": comp.lcsc_id,
+                    "category": comp.category,
+                    "value": val_label,
+                    "footprint": fp,
+                    "tolerance_pct": comp.tolerance_pct,
+                    "max_voltage": comp.max_voltage,
+                    "estimated_smt_fee_saved_cny": est_fee_saved,
+                },
+                auto_fixable=True,
+                suggested_actions=[
+                    EcoActionHint(
+                        action_type="replace_component",
+                        target_designator=comp.designator,
+                        params={
+                            "search_wd": search_wd,
+                            "category": comp.category,
+                            "footprint": fp,
+                            "ohms": comp.resistance_ohms,
+                            "farads": comp.capacitance_farads,
+                            "min_tolerance_pct": comp.tolerance_pct,
+                        },
+                        reason=f"检索 {search_wd} 电气不降级基础库物料并原地 replace {comp.designator}。",
+                    )
+                ],
+            )
+        )
+
+    return findings
