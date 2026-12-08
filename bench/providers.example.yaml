@@ -1,0 +1,86 @@
+# SchGuard-AI 多厂商模型兼容矩阵配置模板
+# 使用方式：
+#   1. 复制为 bench/providers.local.yaml（已被 .gitignore 忽略，防止密钥泄露）
+#   2. 在环境变量或 .env 中配置对应厂商的 API Key
+#   3. 运行：schguard bench --config bench/providers.local.yaml --out docs/model-compatibility-report.md
+
+providers:
+  # ---- 首批 6 家主力厂商（与立项书一致）----
+  - vendor: gemini
+    display_name: Google (Gemini)
+    protocol: gemini_native
+    model: gemini-2.5-flash
+    api_key_env: GEMINI_API_KEY
+    enabled: true
+
+  - vendor: openai
+    display_name: OpenAI (ChatGPT)
+    protocol: openai_compat
+    model: gpt-4o-mini
+    api_key_env: OPENAI_API_KEY
+    enabled: true
+
+  - vendor: deepseek
+    display_name: DeepSeek (深度求索)
+    protocol: openai_compat
+    model: deepseek-chat
+    api_key_env: DEEPSEEK_API_KEY
+    enabled: true
+
+  - vendor: zhipu
+    display_name: 智谱 AI (GLM)
+    protocol: openai_compat
+    model: glm-4-plus
+    api_key_env: ZHIPU_API_KEY
+    enabled: true
+
+  - vendor: stepfun
+    display_name: 阶跃星辰 (Step)
+    protocol: openai_compat
+    model: step-2-mini
+    api_key_env: STEPFUN_API_KEY
+    enabled: true
+
+  - vendor: qwen
+    display_name: 阿里云通义千问 (Qwen)
+    protocol: openai_compat
+    model: qwen-plus
+    api_key_env: DASHSCOPE_API_KEY
+    enabled: true
+
+  # ---- 进阶拓展厂商（按需开启冲刺 8–10+ 家兼容性加分）----
+  - vendor: moonshot
+    display_name: 月之暗面 (Kimi)
+    protocol: openai_compat
+    model: moonshot-v1-8k
+    api_key_env: MOONSHOT_API_KEY
+    enabled: false
+
+  - vendor: minimax
+    display_name: MiniMax
+    protocol: openai_compat
+    model: MiniMax-M1
+    api_key_env: MINIMAX_API_KEY
+    enabled: false
+
+  - vendor: doubao
+    display_name: 字节豆包 (火山方舟)
+    protocol: openai_compat
+    model: doubao-1-5-pro-32k-250115
+    api_key_env: ARK_API_KEY
+    enabled: false
+
+  - vendor: anthropic
+    display_name: Anthropic (Claude)
+    protocol: anthropic_native
+    model: claude-sonnet-4-20250514
+    api_key_env: ANTHROPIC_API_KEY
+    enabled: false
+
+  - vendor: ollama
+    display_name: Local Ollama (Llama/Qwen Open Weights)
+    protocol: openai_compat
+    model: qwen2.5:7b
+    base_url: http://127.0.0.1:11434/v1
+    api_key: ollama
+    enabled: false
