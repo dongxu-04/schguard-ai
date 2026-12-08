@@ -420,19 +420,18 @@ return { netlist, drc, overlaps };
         self,
         handle: SessionHandle,
         queries: list[dict[str, Any]],
-        retries: int = 2,
+        retries: int = 1,
     ) -> dict[str, list[DeviceRecord]]:
-        """Search LCSC system library with single-query padding and transient retry."""
+        """Search LCSC system library with automatic fallback to `lib_Device.search` in HALF_OFFLINE mode."""
         if not queries:
             return {}
-        # Workaround for observed backend quirk when queries length == 1
         effective_queries = list(queries)
         padded = False
         if len(effective_queries) == 1:
             effective_queries.append({"wd": "10k 0603 basic", "limit": 1})
             padded = True
 
-        last_err: Exception | None = None
+        target_wds = {q["wd"] for q in queries}
         for attempt in range(retries + 1):
             try:
                 raw_groups = self.invoke_js(
@@ -447,9 +446,7 @@ return { sysLibUuid, groups };
                 )
                 sys_lib = raw_groups.get("sysLibUuid", "")
                 out: dict[str, list[DeviceRecord]] = {}
-                groups = raw_groups.get("groups") or []
-                target_wds = {q["wd"] for q in queries}
-                for grp in groups:
+                for grp in raw_groups.get("groups") or []:
                     wd = grp.get("wd", "")
                     if padded and wd not in target_wds:
                         continue
@@ -460,11 +457,38 @@ return { sysLibUuid, groups };
                         devs.append(_normalize_device_record(d_copy))
                     out[wd] = devs
                 return out
-            except EdaCliError as exc:
-                last_err = exc
+            except EdaCliError:
                 if attempt < retries:
-                    time.sleep(0.8 * (attempt + 1))
-        raise last_err or EdaCliError("batchSearchDevices 失败", code="BATCH_SEARCH_FAILED")
+                    time.sleep(0.5)
+
+        # Fallback: `lib_Device.search` works reliably even when batchSearchDevices rejects HALF_OFFLINE responses
+        fallback_raw = self.invoke_js(
+            handle.session_id,
+            """
+const sysLibUuid = await eda.lib_LibrariesList.getSystemLibraryUuid();
+const out = {};
+for (const q of __CLI__.args.queries) {
+  const lim = Number(q.limit || 5);
+  const items = await eda.lib_Device.search(q.wd, sysLibUuid, undefined, undefined, lim, 1);
+  out[q.wd] = Array.isArray(items) ? items : [];
+}
+return { sysLibUuid, out };
+""",
+            args={"queries": queries},
+            timeout_ms=60000,
+        )
+        sys_lib = fallback_raw.get("sysLibUuid", "")
+        result: dict[str, list[DeviceRecord]] = {}
+        for wd, items in (fallback_raw.get("out") or {}).items():
+            recs: list[DeviceRecord] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_copy = dict(item)
+                item_copy.setdefault("libraryUuid", sys_lib)
+                recs.append(_normalize_device_record(item_copy))
+            result[wd] = recs
+        return result
 
     # ------------------------------------------------------------------
     # Source Write & Dual Barrier APIs

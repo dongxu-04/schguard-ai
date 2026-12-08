@@ -10,7 +10,15 @@ from rich.console import Console
 from rich.table import Table
 
 from schguard import __version__
-from schguard.eda import EdaClient, check_path_safety, detect_eda_cli
+from schguard.core import (
+    AuditReport,
+    Severity,
+    build_ir_from_eprj3_offline,
+    build_ir_from_netlist,
+    load_esch2_overlays,
+)
+from schguard.core.rules import ALL_RULE_GROUPS, run_audit
+from schguard.eda import EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
 
 app = typer.Typer(
     name="schguard",
@@ -18,6 +26,13 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+_SEVERITY_STYLE = {
+    Severity.CRITICAL: "[bold red]CRITICAL[/bold red]",
+    Severity.ERROR: "[red]ERROR[/red]",
+    Severity.WARNING: "[yellow]WARNING[/yellow]",
+    Severity.INFO: "[cyan]INFO[/cyan]",
+}
 
 
 @app.command()
@@ -118,6 +133,143 @@ def inspect(
         table.add_row("原生 DRC 错误 / 警告", f"{drc.error_count} / {drc.warn_count}")
         table.add_row("疑似重叠器件数", str(overlaps.overlap_count))
         console.print(table)
+
+
+def _render_audit_table(report: AuditReport) -> None:
+    summary = Table(title=f"SchGuard-AI 深度体检报告 · {report.project_name or 'Schematic'}")
+    summary.add_column("指标", style="cyan")
+    summary.add_column("结果", style="white")
+    summary.add_row("器件数 / 网络数", f"{report.component_count} / {report.net_count}")
+    summary.add_row("原生 DRC 错误 / 警告", f"{report.drc_errors} / {report.drc_warnings}")
+    summary.add_row("疑似重叠器件数", str(report.overlap_count))
+    summary.add_row(
+        "深度体检发现",
+        f"严重/错误 {report.critical_or_error_count} | 警告 {report.warning_count} | "
+        f"可自动 ECO {report.auto_fixable_count} | 总计 {len(report.findings)}",
+    )
+    if report.locked_components or report.locked_nets:
+        summary.add_row(
+            "锁定保护约束",
+            f"器件={report.locked_components or '-'} | 网络={report.locked_nets or '-'}",
+        )
+    console.print(summary)
+
+    if not report.findings:
+        console.print("[green]✓ 未发现 R1–R6 工程缺陷或降本可优化项。[/green]")
+        return
+
+    ftable = Table(title="问题与优化清单", show_lines=True, expand=True)
+    ftable.add_column("级别", no_wrap=True)
+    ftable.add_column("规则", style="magenta", overflow="fold")
+    ftable.add_column("对象", overflow="fold")
+    ftable.add_column("说明与建议", style="white", ratio=3, overflow="fold")
+    ftable.add_column("ECO", no_wrap=True)
+
+    for f in report.findings:
+        targets = ", ".join(f.component_designators + f.net_names) or "-"
+        eco_tag = (
+            "[yellow]已锁定[/yellow]"
+            if f.locked
+            else ("[green]自动[/green]" if f.auto_fixable else "[dim]权衡[/dim]")
+        )
+        detail = f"{f.title}\n[dim]{f.description}[/dim]"
+        if f.blocked_reason:
+            detail += f"\n[yellow]拦截：{f.blocked_reason}[/yellow]"
+        ftable.add_row(
+            _SEVERITY_STYLE.get(f.severity, str(f.severity)),
+            f.rule_id,
+            targets,
+            detail,
+            eco_tag,
+        )
+    console.print(ftable)
+
+
+@app.command()
+def check(
+    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录、索引文件或 JLCEDA 网表 JSON"),
+    netlist_file: Path | None = typer.Option(
+        None,
+        "--netlist",
+        exists=True,
+        help="离线模式指定已导出的 JLCEDA JSON 网表文件（不启动 EDA）",
+    ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="纯离线扫描 .esch2 源数据（不启动本地 EDA，仅做器件与 BOM 规则检查）",
+    ),
+    rules: list[str] | None = typer.Option(
+        None,
+        "--rule",
+        help=f"指定启用的规则组（可多次传入），可选：{', '.join(ALL_RULE_GROUPS)}",
+    ),
+    lock_component: list[str] = typer.Option(
+        [],
+        "--lock-component",
+        help="锁定不可自动修改的器件位号（可多次传入，例如 --lock-component R10）",
+    ),
+    lock_net: list[str] = typer.Option(
+        [],
+        "--lock-net",
+        help="锁定不可自动修改的网络名称（可多次传入，例如 --lock-net LED_NET）",
+    ),
+    headless: bool = typer.Option(True, "--headless/--gui", help="实机读取网表时是否使用无头模式"),
+    out_file: Path | None = typer.Option(None, "--out", help="将结构化 JSON 体检报告写入指定文件"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
+) -> None:
+    """执行 R1–R6 确定性电路与 BOM 深度体检（支持实机与离线模式）。"""
+    drc_err = 0
+    drc_warn = 0
+    overlaps_cnt = 0
+
+    if project_path.is_file() and project_path.suffix.lower() == ".json":
+        nl = json.loads(project_path.read_text(encoding="utf-8"))
+        ir = build_ir_from_netlist(nl, project_name=project_path.stem)
+    elif netlist_file is not None:
+        idx = resolve_project_index(project_path)
+        nl = json.loads(netlist_file.read_text(encoding="utf-8"))
+        overlays = load_esch2_overlays(idx.parent)
+        ir = build_ir_from_netlist(nl, project_name=idx.parent.name, esch2_overlays=overlays)
+    elif offline:
+        ir = build_ir_from_eprj3_offline(project_path)
+    else:
+        for w in check_path_safety(project_path):
+            if not as_json:
+                console.print(f"[yellow]⚠ {w}[/yellow]")
+        client = EdaClient()
+        with client.session(project_path, headless=headless) as handle:
+            netlist, drc, overlaps = client.collect_baseline(handle)
+            drc_err = drc.error_count
+            drc_warn = drc.warn_count
+            overlaps_cnt = overlaps.overlap_count
+            overlays = load_esch2_overlays(handle.project_dir)
+            ir = build_ir_from_netlist(
+                netlist,
+                project_name=handle.project_dir.name,
+                schematic_name=handle.identity.schematic_name,
+                page_name=handle.identity.page_name,
+                esch2_overlays=overlays,
+            )
+
+    report = run_audit(
+        ir,
+        enabled_groups=rules,
+        locked_components=lock_component,
+        locked_nets=lock_net,
+        drc_errors=drc_err,
+        drc_warnings=drc_warn,
+        overlap_count=overlaps_cnt,
+    )
+
+    if out_file is not None:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        _render_audit_table(report)
 
 
 if __name__ == "__main__":
