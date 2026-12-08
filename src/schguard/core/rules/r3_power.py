@@ -9,6 +9,7 @@ from schguard.core.units import format_ohms, is_ground_net, solve_feedback_divid
 KNOWN_DCDC_VREF: dict[str, float] = {
     "SY8089": 0.6,
     "SY8088": 0.6,
+    "SY8113": 0.6,
     "SY8120": 0.6,
     "MT3608": 0.6,
     "MT2492": 0.6,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 import time
@@ -650,3 +651,32 @@ return { consistent, persist };
             warn_count=warn_count,
             problems=problems,
         )
+
+    def export_png(self, handle: SessionHandle, out_path: Path, width: int = 1600) -> Path | None:
+        """Export active schematic page as a PNG image via `eda.sch_ManufactureData.getPngFile`."""
+        try:
+            raw = self.invoke_js(
+                handle.session_id,
+                """
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+const file = await eda.sch_ManufactureData.getPngFile('schematic.png', { width: Number(__CLI__.args.width || 1600) });
+if (!file) return { ok: false, reason: 'EMPTY_FILE' };
+const buf = await file.arrayBuffer();
+const bytes = new Uint8Array(buf);
+let binary = '';
+const chunkSize = 0x8000;
+for (let i = 0; i < bytes.length; i += chunkSize) {
+  binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+}
+return { ok: true, name: file.name || 'schematic.png', mime: file.type || 'image/png', b64: btoa(binary) };
+""",
+                args={"width": width},
+                timeout_ms=60000,
+            )
+            if not isinstance(raw, dict) or not raw.get("ok") or not raw.get("b64"):
+                return None
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(base64.b64decode(raw["b64"]))
+            return out_path
+        except Exception:
+            return None
