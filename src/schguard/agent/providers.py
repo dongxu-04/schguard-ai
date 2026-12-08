@@ -1,0 +1,511 @@
+"""Provider-agnostic multi-vendor LLM client with structured JSON recovery.
+
+Supports:
+- OpenAI-compatible Chat Completions (OpenAI, DeepSeek, Zhipu GLM, StepFun Step,
+  Alibaba Qwen, Moonshot Kimi, MiniMax, ByteDance Doubao, Ollama/vLLM)
+- Native Google Gemini generateContent API
+- Native Anthropic Messages API
+- Offline MockProvider for deterministic CI unit testing (excluded from real vendor counts)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Literal, TypeVar
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
+
+T = TypeVar("T", bound=BaseModel)
+
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+class ProviderError(RuntimeError):
+    """Raised when an LLM vendor API call or structured parsing fails."""
+
+    def __init__(self, message: str, vendor: str = "", status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.vendor = vendor
+        self.status_code = status_code
+
+
+class ProviderConfig(BaseModel):
+    """Declarative configuration for a single model vendor endpoint."""
+
+    vendor: str
+    display_name: str = ""
+    protocol: Literal["openai_compat", "gemini_native", "anthropic_native", "mock"] = "openai_compat"
+    model: str
+    model_version: str = ""
+    base_url: str = ""
+    api_key_env: str = ""
+    api_key: str = ""
+    temperature: float = 0.1
+    max_tokens: int = 2048
+    timeout_s: float = 90.0
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    def resolve_api_key(self) -> str:
+        if self.api_key:
+            return self.api_key
+        if self.api_key_env:
+            return os.environ.get(self.api_key_env, "").strip()
+        return ""
+
+    @property
+    def label(self) -> str:
+        return self.display_name or self.vendor
+
+    @property
+    def effective_model_version(self) -> str:
+        return self.model_version or self.model
+
+
+# Built-in presets for global & Chinese mainstream LLM vendors
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "openai": {
+        "display_name": "OpenAI (ChatGPT)",
+        "protocol": "openai_compat",
+        "base_url": "https://api.openai.com/v1",
+        "api_key_env": "OPENAI_API_KEY",
+        "default_model": "gpt-4o-mini",
+    },
+    "gemini": {
+        "display_name": "Google (Gemini)",
+        "protocol": "gemini_native",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "api_key_env": "GEMINI_API_KEY",
+        "default_model": "gemini-2.5-flash",
+    },
+    "deepseek": {
+        "display_name": "DeepSeek (深度求索)",
+        "protocol": "openai_compat",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "default_model": "deepseek-chat",
+    },
+    "zhipu": {
+        "display_name": "智谱 AI (GLM)",
+        "protocol": "openai_compat",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "api_key_env": "ZHIPU_API_KEY",
+        "default_model": "glm-4-plus",
+    },
+    "stepfun": {
+        "display_name": "阶跃星辰 (Step)",
+        "protocol": "openai_compat",
+        "base_url": "https://api.stepfun.com/v1",
+        "api_key_env": "STEPFUN_API_KEY",
+        "default_model": "step-2-mini",
+    },
+    "qwen": {
+        "display_name": "阿里云通义千问 (Qwen)",
+        "protocol": "openai_compat",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "api_key_env": "DASHSCOPE_API_KEY",
+        "default_model": "qwen-plus",
+    },
+    "anthropic": {
+        "display_name": "Anthropic (Claude)",
+        "protocol": "anthropic_native",
+        "base_url": "https://api.anthropic.com/v1",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "default_model": "claude-sonnet-4-20250514",
+    },
+    "moonshot": {
+        "display_name": "月之暗面 (Kimi)",
+        "protocol": "openai_compat",
+        "base_url": "https://api.moonshot.cn/v1",
+        "api_key_env": "MOONSHOT_API_KEY",
+        "default_model": "moonshot-v1-8k",
+    },
+    "minimax": {
+        "display_name": "MiniMax",
+        "protocol": "openai_compat",
+        "base_url": "https://api.minimax.chat/v1",
+        "api_key_env": "MINIMAX_API_KEY",
+        "default_model": "MiniMax-M1",
+    },
+    "doubao": {
+        "display_name": "字节豆包 (火山方舟)",
+        "protocol": "openai_compat",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "api_key_env": "ARK_API_KEY",
+        "default_model": "doubao-1-5-pro-32k-250115",
+    },
+    "ollama": {
+        "display_name": "Local Ollama (Open Weights)",
+        "protocol": "openai_compat",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "api_key_env": "",
+        "api_key": "ollama",
+        "default_model": "qwen2.5:7b",
+    },
+}
+
+
+def build_provider_config(
+    vendor: str,
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+    protocol: str | None = None,
+) -> ProviderConfig:
+    """Construct a ProviderConfig from a preset vendor key plus optional CLI/YAML overrides."""
+    key = vendor.strip().lower()
+    if key == "mock":
+        return ProviderConfig(
+            vendor="mock",
+            display_name="Offline Mock Provider",
+            protocol="mock",
+            model=model or "mock-deterministic-v1",
+        )
+    preset = PROVIDER_PRESETS.get(key)
+    if preset is None and not base_url:
+        raise ProviderError(
+            f"未知模型厂商 '{vendor}'；支持预置：{', '.join(sorted(PROVIDER_PRESETS))}，或显式传入 --base-url。",
+            vendor=vendor,
+        )
+    base = dict(preset or {})
+    return ProviderConfig(
+        vendor=key,
+        display_name=base.get("display_name", vendor),
+        protocol=protocol or base.get("protocol", "openai_compat"),  # type: ignore[arg-type]
+        model=model or base.get("default_model") or "",
+        base_url=(base_url or base.get("base_url") or "").rstrip("/"),
+        api_key_env=api_key_env if api_key_env is not None else base.get("api_key_env", ""),
+        api_key=api_key if api_key is not None else base.get("api_key", ""),
+    )
+
+
+@dataclass
+class LlmResponse:
+    """Normalized response from any model vendor."""
+
+    text: str
+    model_reported: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: int = 0
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Robustly extract a JSON object from LLM text (strips <think>, markdown fences, prose)."""
+    cleaned = _THINK_TAG_RE.sub("", raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("模型返回为空，无法提取 JSON。")
+
+    # 1. Direct JSON parse
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Markdown ```json ... ``` fence
+    for match in _CODE_FENCE_RE.finditer(cleaned):
+        candidate = match.group(1).strip()
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+
+    # 3. Balanced outer brace scan (tolerates leading/trailing natural language prose)
+    start = cleaned.find("{")
+    if start != -1:
+        depth = 0
+        in_str = False
+        escaped = False
+        for idx in range(start, len(cleaned)):
+            ch = cleaned[idx]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        snippet = cleaned[start : idx + 1]
+                        obj = json.loads(snippet)
+                        if isinstance(obj, dict):
+                            return obj
+                        break
+
+    raise ValueError(f"未在模型输出中找到合法 JSON 对象: {cleaned[:260]}")
+
+
+class LlmClient:
+    """Thin, zero-framework multi-vendor HTTP client with schema validation & repair retries."""
+
+    def __init__(self, config: ProviderConfig, http_client: httpx.Client | None = None) -> None:
+        self.config = config
+        self._external_client = http_client
+
+    def complete(self, messages: list[dict[str, str]], *, expect_json: bool = False) -> LlmResponse:
+        """Send chat messages to the configured vendor and return normalized text + usage."""
+        t0 = time.perf_counter()
+        proto = self.config.protocol
+
+        if proto == "mock":
+            return self._complete_mock(messages, t0)
+
+        api_key = self.config.resolve_api_key()
+        if not api_key and self.config.vendor != "ollama":
+            raise ProviderError(
+                f"厂商 {self.config.label} 缺少 API Key（请设置环境变量 {self.config.api_key_env} 或在配置中填写）。",
+                vendor=self.config.vendor,
+            )
+
+        if proto == "openai_compat":
+            return self._complete_openai_compat(messages, api_key, expect_json=expect_json, t0=t0)
+        if proto == "gemini_native":
+            return self._complete_gemini(messages, api_key, expect_json=expect_json, t0=t0)
+        if proto == "anthropic_native":
+            return self._complete_anthropic(messages, api_key, t0=t0)
+        raise ProviderError(f"不支持的协议类型: {proto}", vendor=self.config.vendor)
+
+    def complete_structured(
+        self,
+        messages: list[dict[str, str]],
+        schema_cls: type[T],
+        *,
+        max_retries: int = 2,
+    ) -> tuple[T, LlmResponse]:
+        """Request a Pydantic-validated JSON object, auto-repairing schema errors across retries."""
+        convo = list(messages)
+        last_err: Exception | None = None
+        last_resp: LlmResponse | None = None
+
+        for attempt in range(max_retries + 1):
+            resp = self.complete(convo, expect_json=True)
+            last_resp = resp
+            try:
+                data = extract_json_object(resp.text)
+                parsed = schema_cls.model_validate(data)
+                return parsed, resp
+            except (ValueError, ValidationError) as exc:
+                last_err = exc
+                if attempt >= max_retries:
+                    break
+                convo.append({"role": "assistant", "content": resp.text})
+                convo.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"上一次回复未通过 JSON Schema 校验：{exc}\n"
+                            "请严格仅输出一个合法的 JSON 对象，不要包含多余解释文字，且字段必须完整符合要求。"
+                        ),
+                    }
+                )
+
+        raise ProviderError(
+            f"模型 {self.config.label}/{self.config.model} 连续 {max_retries + 1} 次结构化输出校验失败: {last_err}",
+            vendor=self.config.vendor,
+        )
+
+    def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+        if self._external_client is not None:
+            r = self._external_client.post(url, headers=headers, json=payload, timeout=self.config.timeout_s)
+        else:
+            with httpx.Client(timeout=self.config.timeout_s) as client:
+                r = client.post(url, headers=headers, json=payload)
+
+        if r.status_code >= 400:
+            raise ProviderError(
+                f"HTTP {r.status_code} from {self.config.label}: {r.text[:400]}",
+                vendor=self.config.vendor,
+                status_code=r.status_code,
+            )
+        return r.json()
+
+    def _complete_openai_compat(
+        self,
+        messages: list[dict[str, str]],
+        api_key: str,
+        *,
+        expect_json: bool,
+        t0: float,
+    ) -> LlmResponse:
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            **self.config.extra_headers,
+        }
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+        }
+        # Only attach response_format for vendors known to accept json_object cleanly
+        if expect_json and self.config.vendor in {"openai", "deepseek", "qwen", "zhipu", "stepfun", "moonshot"}:
+            if "reasoner" not in self.config.model.lower() and not self.config.model.lower().startswith("o1"):
+                payload["response_format"] = {"type": "json_object"}
+
+        try:
+            body = self._post_json(url, headers, payload)
+        except ProviderError as exc:
+            # Graceful fallback if a specific endpoint rejects response_format
+            if expect_json and "response_format" in payload and exc.status_code == 400:
+                payload.pop("response_format", None)
+                body = self._post_json(url, headers, payload)
+            else:
+                raise
+
+        choices = body.get("choices") or []
+        if not choices:
+            raise ProviderError(f"Empty choices in response: {body}", vendor=self.config.vendor)
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        usage = body.get("usage") or {}
+        return LlmResponse(
+            text=str(content),
+            model_reported=str(body.get("model") or self.config.model),
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    def _complete_gemini(
+        self,
+        messages: list[dict[str, str]],
+        api_key: str,
+        *,
+        expect_json: bool,
+        t0: float,
+    ) -> LlmResponse:
+        base = self.config.base_url.rstrip("/")
+        url = f"{base}/models/{self.config.model}:generateContent?key={api_key}"
+        system_parts: list[str] = []
+        contents: list[dict[str, Any]] = []
+        for m in messages:
+            role = m.get("role", "user")
+            text = m.get("content", "")
+            if role == "system":
+                system_parts.append(text)
+            else:
+                g_role = "model" if role == "assistant" else "user"
+                contents.append({"role": g_role, "parts": [{"text": text}]})
+
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.config.temperature,
+            "maxOutputTokens": self.config.max_tokens,
+        }
+        if expect_json:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        payload: dict[str, Any] = {"contents": contents, "generationConfig": gen_cfg}
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+
+        body = self._post_json(url, {"Content-Type": "application/json", **self.config.extra_headers}, payload)
+        cands = body.get("candidates") or []
+        if not cands:
+            raise ProviderError(f"Empty Gemini candidates: {body}", vendor=self.config.vendor)
+        parts = (cands[0].get("content") or {}).get("parts") or []
+        text = "".join(str(p.get("text") or "") for p in parts)
+        usage = body.get("usageMetadata") or {}
+        return LlmResponse(
+            text=text,
+            model_reported=str(body.get("modelVersion") or self.config.model),
+            prompt_tokens=int(usage.get("promptTokenCount") or 0),
+            completion_tokens=int(usage.get("candidatesTokenCount") or 0),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    def _complete_anthropic(
+        self,
+        messages: list[dict[str, str]],
+        api_key: str,
+        *,
+        t0: float,
+    ) -> LlmResponse:
+        url = f"{self.config.base_url.rstrip('/')}/messages"
+        system_parts = [m["content"] for m in messages if m.get("role") == "system"]
+        chat_msgs = [
+            {"role": m["role"], "content": m["content"]}
+            for m in messages
+            if m.get("role") in {"user", "assistant"}
+        ]
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            **self.config.extra_headers,
+        }
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "max_tokens": self.config.max_tokens,
+            "temperature": self.config.temperature,
+            "messages": chat_msgs,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+
+        body = self._post_json(url, headers, payload)
+        blocks = body.get("content") or []
+        text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+        usage = body.get("usage") or {}
+        return LlmResponse(
+            text=text,
+            model_reported=str(body.get("model") or self.config.model),
+            prompt_tokens=int(usage.get("input_tokens") or 0),
+            completion_tokens=int(usage.get("output_tokens") or 0),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    def _complete_mock(self, messages: list[dict[str, str]], t0: float) -> LlmResponse:
+        """Deterministic rule-based mock response used strictly for offline unit tests."""
+        last_user = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
+        if "STAGE_INTENT" in last_user:
+            m_prompt = re.search(r'"""([\s\S]*?)"""', last_user)
+            user_only = m_prompt.group(1) if m_prompt else last_user
+            locks_c = sorted(set(re.findall(r"\b(R\d+|C\d+|U\d+|J\d+)\b", user_only))) if "锁定" in user_only else []
+            locks_n = sorted(set(re.findall(r"\b([A-Z][A-Z0-9_]*_NET|I2C_SDA|I2C_SCL)\b", user_only))) if "锁定" in user_only else []
+            payload = {
+                "objective": "执行原理图深度体检并安全修复可自动修复缺陷",
+                "locked_components": locks_c,
+                "locked_nets": locks_n,
+                "allow_electrical_fixes": True,
+                "allow_bom_optimization": "不优化BOM" not in user_only,
+                "dry_run": "仅体检" in user_only or "只检查" in user_only,
+            }
+            text = json.dumps(payload, ensure_ascii=False)
+        elif "STAGE_PLAN" in last_user:
+            op_ids = re.findall(r'"op_id":\s*"(ECO-\d+)"', last_user)
+            payload = {
+                "approved_op_ids": op_ids,
+                "rejected_ops": [],
+                "engineering_diagnosis": "已完成确定性规则证据复核，批准所有合规且未锁定的自动 ECO 变更。",
+                "manual_tradeoff_advice": ["对跨压域、LDO 压差及精密保护项均已拦截，建议按报告人工权衡。"],
+            }
+            text = json.dumps(payload, ensure_ascii=False)
+        else:
+            text = "已完成 SchGuard-AI 闭环审查与事务级 ECO 复验，详见量化对照报告。"
+        return LlmResponse(
+            text=text,
+            model_reported=self.config.model,
+            prompt_tokens=120,
+            completion_tokens=80,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
