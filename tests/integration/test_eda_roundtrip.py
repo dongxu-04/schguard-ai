@@ -7,10 +7,13 @@ from pathlib import Path
 
 import pytest
 
+from schguard.core import build_ir_from_netlist, load_esch2_overlays
+from schguard.core.rules import run_audit
 from schguard.eco import ProjectSnapshot
 from schguard.eda import EdaClient, detect_eda_cli
 
 FIXTURE_MINIMAL_BOARD = Path(__file__).resolve().parent.parent / "fixtures" / "minimal_board"
+EXAMPLE_CASE01 = Path(__file__).resolve().parent.parent.parent / "examples" / "case01_usbc_i2c_sensor"
 
 
 @pytest.mark.eda
@@ -93,3 +96,47 @@ def test_live_eprj3_add_replace_barrier_validate_and_rollback(tmp_path: Path) ->
         restored = snap.restore()
         assert restored == snap.baseline_digest
         assert snap.diff().is_clean is True
+
+
+@pytest.mark.eda
+def test_live_case01_audit_and_locked_constraints() -> None:
+    """Verify live headless audit on examples/case01_usbc_i2c_sensor catches all seeded defects and honors locks."""
+    client = EdaClient()
+    with client.session(EXAMPLE_CASE01, headless=True) as handle:
+        netlist, drc, overlaps = client.collect_baseline(handle)
+        overlays = load_esch2_overlays(handle.project_dir)
+        ir = build_ir_from_netlist(
+            netlist,
+            project_name=handle.project_dir.name,
+            schematic_name=handle.identity.schematic_name,
+            page_name=handle.identity.page_name,
+            esch2_overlays=overlays,
+        )
+
+    assert len(ir.components) == 5
+    assert drc.error_count == 0
+    assert overlaps.overlap_count == 0
+    # Every component must resolve a non-empty Source API primitive_id from .esch2 overlay
+    assert all(c.primitive_id for c in ir.components)
+
+    report = run_audit(
+        ir,
+        locked_components=["R1"],
+        locked_nets=["I2C_SDA"],
+        drc_errors=drc.error_count,
+        drc_warnings=drc.warn_count,
+        overlap_count=overlaps.overlap_count,
+    )
+    rule_ids = [f.rule_id for f in report.findings]
+    assert rule_ids.count("R1_USBC_CC_MISSING_PULLDOWN") == 2
+    assert rule_ids.count("R2_I2C_MISSING_PULLUP") == 2
+    assert rule_ids.count("R5_BOM_EXTENDED_TO_BASIC") == 3
+
+    r1_finding = next(f for f in report.findings if "R1" in f.component_designators)
+    assert r1_finding.locked is True
+    assert r1_finding.auto_fixable is False
+
+    sda_finding = next(f for f in report.findings if "I2C_SDA" in f.net_names)
+    assert sda_finding.locked is True
+    assert sda_finding.auto_fixable is False
+
