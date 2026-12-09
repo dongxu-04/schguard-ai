@@ -1,0 +1,72 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 625 >>
+stream
+BT
+/F1 11 Tf
+50 760 Td
+16 TL
+(Texas Instruments TPS54332 \(SLVS893B\) - Technical Datasheet Excerpt) Tj T*
+(3.5-V to 28-V Input, 3.5-A, 1-MHz Step-Down Eco-mode DC-DC Converter) Tj T*
+(Package: 8-Pin SO PowerPAD \(TPS54332DDAR, LCSC C41312\)) Tj T*
+() Tj T*
+(1. Features:) Tj T*
+(- Wide Input Supply Voltage Range: 3.5 V to 28 V) Tj T*
+(- 3.5-A Continuous Output Current, Integrated 80-mOhm High-Side MOSFET) Tj T*
+(- High Efficiency at Light Loads with Pulse Skipping Eco-mode) Tj T*
+(- Adjustable Output Voltage down to 0.8 V) Tj T*
+(- Pin 5 \(VSENSE\): Inverting input of the gm error amplifier \(Feedback pin\).) Tj T*
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 757 >>
+stream
+BT
+/F1 11 Tf
+50 760 Td
+16 TL
+(2. Electrical Characteristics \(TJ = -40 C to 125 C, VIN = 3.5 V to 28 V\):) Tj T*
+(- Operating Input Voltage Range \(VIN\): Min 3.5 V, Max 28.0 V) Tj T*
+(- VSENSE Reference Voltage \(VREF\): Typ 0.800 V \(Min 0.788 V, Max 0.812 V\)) Tj T*
+(- Switching Frequency: 1000 kHz typical) Tj T*
+() Tj T*
+(3. Typical Application - Adjusting Output Voltage:) Tj T*
+(The output voltage is set with a resistor divider from the output node to) Tj T*
+(the VSENSE pin \(Pin 5\). Use 1% tolerance resistors for accuracy.) Tj T*
+(Formula: VOUT = VREF * \(1 + R_top / R_bot\), where VREF = 0.800 V.) Tj T*
+(Example for 3.3V rail: with R_top = 47 kOhm and R_bot = 15 kOhm,) Tj T*
+(VOUT = 0.800 V * \(1 + 47 / 15\) = 3.307 V \(+0.20%\).) Tj T*
+ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000191 00000 n 
+0000000317 00000 n 
+0000000993 00000 n 
+0000001119 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1927
+%%EOF

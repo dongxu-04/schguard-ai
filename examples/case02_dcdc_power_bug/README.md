@@ -23,7 +23,7 @@ schguard fix examples/case02_dcdc_power_bug
 
 ## 预期验收结果
 
-- `R3_DCDC_FB_DIVIDER_ERROR`（`CRITICAL`）：自动将 `R1` 原地替换为 `47kΩ` 基础库电阻（`C25819`），输出由 `6.60V` 收敛至 `3.42V`（误差降至 `+3.6%`，满足 `±5%` 阈值）；
+- `R3_DCDC_FB_DIVIDER_ERROR`（`CRITICAL`）：智能对比单改上/下分压阻值后，保持 `R1=100kΩ` 不变，自动将下分压电阻 `R2` 原地替换为 `22kΩ` 基础库电阻（`C31850`），输出由 `6.60V` 收敛至 `3.327V`（误差降至 **`+0.83%`**，严格满足 `3.30V ± 1%` 精度目标）；
 - `R3_POWER_MISSING_DECOUPLING`（`WARNING`）：自动为 `3V3` 与 `3V3_AUX` 轨补充基础库滤波/去耦电容；
-- `R3_LDO_DROPOUT_INSUFFICIENT`（`CRITICAL`，`auto_fixable=false`）：安全拦截不盲改，保留工程权衡建议；
+- `R3_LDO_DROPOUT_INSUFFICIENT`（`CRITICAL`，`auto_fixable=false`）：由 L1 `.esch2` 立创属性直接解析 `Voltage Dropout=1.1V`，安全拦截不盲改并保留工程权衡建议；
 - 四重闸门全部 `PASS`，`status = COMMITTED`。

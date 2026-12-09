@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import typer
@@ -12,8 +13,15 @@ from rich.panel import Panel
 from rich.table import Table
 
 from schguard import __version__
-from schguard.agent import PROVIDER_PRESETS, build_provider_config, run_agent
+from schguard.agent import (
+    PROVIDER_PRESETS,
+    LlmClient,
+    build_provider_config,
+    learn_chip_spec_card,
+    run_agent,
+)
 from schguard.bench import (
+    CASE05_DATASHEET_BENCH_CASE,
     DEFAULT_BENCH_CASES,
     load_providers_from_yaml,
     render_compatibility_markdown,
@@ -21,13 +29,20 @@ from schguard.bench import (
 )
 from schguard.core import (
     AuditReport,
+    ChipKnowledgeStore,
+    ComponentIR,
     Severity,
     build_ir_from_eprj3_offline,
     build_ir_from_netlist,
     load_esch2_overlays,
 )
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
-from schguard.eco import EcoExecutionReport, execute_eco_transaction, write_eco_reports
+from schguard.eco import (
+    EcoExecutionReport,
+    compile_eco_plan,
+    execute_eco_transaction,
+    write_eco_reports,
+)
 from schguard.eda import EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
 
 
@@ -46,9 +61,34 @@ def _load_dotenv_if_present() -> None:
             if key and val:
                 os.environ.setdefault(key, val)
 
+
+def _prepare_target_project(project_path: Path, output_dir: Path | None) -> Path:
+    """Resolve source .eprj3 project, optionally cloning into output_dir to avoid in-place mutation."""
+    idx = resolve_project_index(project_path)
+    if output_dir is None:
+        return idx
+    dst = output_dir.resolve()
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(idx.parent, dst)
+    return resolve_project_index(dst)
+
+
+def _build_knowledge_store(project_dir: Path | None = None) -> ChipKnowledgeStore:
+    dirs: list[Path] = []
+    repo_kb = Path(__file__).resolve().parents[2] / "knowledge" / "chips"
+    if repo_kb.is_dir():
+        dirs.append(repo_kb)
+    if project_dir is not None:
+        proj_cache = project_dir / ".schguard_cache" / "chips"
+        if proj_cache.is_dir():
+            dirs.append(proj_cache)
+    return ChipKnowledgeStore(cache_dirs=dirs)
+
+
 app = typer.Typer(
     name="schguard",
-    help="SchGuard-AI: 嘉立创 EDA (.eprj3) 原理图深度体检与可回滚自动改版 AI Agent",
+    help="SchGuard-AI: 嘉立创 EDA (.eprj3) 原理图深度体检、数据手册学习与可回滚自动改版 AI Agent",
     no_args_is_help=True,
 )
 console = Console()
@@ -123,7 +163,7 @@ def inspect(
     headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式打开工程"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
 ) -> None:
-    """只读打开 .eprj3 工程并提取基础元信息、网表器件数、DRC 与重叠基线。"""
+    """只读打开 .eprj3 工程并提取基础元信息、多页列表、网表器件数、DRC 与重叠基线。"""
     for w in check_path_safety(project_path):
         if not as_json:
             console.print(f"[yellow]⚠ {w}[/yellow]")
@@ -137,6 +177,7 @@ def inspect(
         "project_id": handle.identity.project_id,
         "schematic_name": handle.identity.schematic_name,
         "page_name": handle.identity.page_name,
+        "pages": [p.page_name for p in handle.pages] or [handle.identity.page_name],
         "component_count": len(components),
         "drc": {
             "errors": drc.error_count,
@@ -154,7 +195,7 @@ def inspect(
         table = Table(title=f"工程体检基线 · {handle.project_dir.name}")
         table.add_column("指标", style="cyan")
         table.add_column("数值", style="white")
-        table.add_row("原理图 / 图页", f"{handle.identity.schematic_name} / {handle.identity.page_name}")
+        table.add_row("原理图 / 图页", f"{handle.identity.schematic_name} / {', '.join(payload['pages'])}")
         table.add_row("网表器件数", str(len(components)))
         table.add_row("原生 DRC 错误 / 警告", f"{drc.error_count} / {drc.warn_count}")
         table.add_row("疑似重叠器件数", str(overlaps.overlap_count))
@@ -241,6 +282,7 @@ def check(
         help="锁定不可自动修改的网络名称（可多次传入，例如 --lock-net LED_NET）",
     ),
     headless: bool = typer.Option(True, "--headless/--gui", help="实机读取网表时是否使用无头模式"),
+    with_plan: bool = typer.Option(False, "--with-plan", help="一并输出预编译候选 ECO 清单（含 ECO-01 等 op_id，供跨宿主 Skill 审批）"),
     out_file: Path | None = typer.Option(None, "--out", help="将结构化 JSON 体检报告写入指定文件"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
 ) -> None:
@@ -248,16 +290,19 @@ def check(
     drc_err = 0
     drc_warn = 0
     overlaps_cnt = 0
+    proj_dir: Path | None = None
 
     if project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
         ir = build_ir_from_netlist(nl, project_name=project_path.stem)
     elif netlist_file is not None:
         idx = resolve_project_index(project_path)
+        proj_dir = idx.parent
         nl = json.loads(netlist_file.read_text(encoding="utf-8"))
         overlays = load_esch2_overlays(idx.parent)
         ir = build_ir_from_netlist(nl, project_name=idx.parent.name, esch2_overlays=overlays)
     elif offline:
+        proj_dir = project_path.parent if project_path.is_file() else project_path
         ir = build_ir_from_eprj3_offline(project_path)
     else:
         for w in check_path_safety(project_path):
@@ -265,6 +310,7 @@ def check(
                 console.print(f"[yellow]⚠ {w}[/yellow]")
         client = EdaClient()
         with client.session(project_path, headless=headless) as handle:
+            proj_dir = handle.project_dir
             netlist, drc, overlaps = client.collect_baseline(handle)
             drc_err = drc.error_count
             drc_warn = drc.warn_count
@@ -278,24 +324,44 @@ def check(
                 esch2_overlays=overlays,
             )
 
+    store = _build_knowledge_store(proj_dir)
     report = run_audit(
         ir,
         enabled_groups=rules,
         locked_components=lock_component,
         locked_nets=lock_net,
+        knowledge_store=store,
         drc_errors=drc_err,
         drc_warnings=drc_warn,
         overlap_count=overlaps_cnt,
     )
+    compiled_ops = compile_eco_plan(report) if with_plan else None
 
     if out_file is not None:
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(report.model_dump_json(indent=2), encoding="utf-8")
 
     if as_json:
-        typer.echo(report.model_dump_json(indent=2))
+        if with_plan and compiled_ops is not None:
+            payload = {
+                "audit": report.model_dump(),
+                "candidate_eco_ops": [o.model_dump() for o in compiled_ops],
+            }
+            typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            typer.echo(report.model_dump_json(indent=2))
     else:
         _render_audit_table(report)
+        if with_plan and compiled_ops:
+            ptable = Table(title="预编译候选 ECO 清单（可用 `schguard fix --approve-op <ID>` 精确审批）")
+            ptable.add_column("op_id", style="cyan", no_wrap=True)
+            ptable.add_column("规则", style="magenta")
+            ptable.add_column("动作")
+            ptable.add_column("目标")
+            ptable.add_column("说明")
+            for op in compiled_ops:
+                ptable.add_row(op.op_id, op.rule_id, op.action_type, op.target_designator or op.target_net, op.reason)
+            console.print(ptable)
 
 
 def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path) -> None:
@@ -332,6 +398,17 @@ def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path)
 @app.command()
 def fix(
     project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        "-o",
+        help="将工程复制到指定目录再改版（不修改原始工程，强烈推荐在示例工程上试用时开启）",
+    ),
+    approve_op: list[str] = typer.Option(
+        [],
+        "--approve-op",
+        help="仅执行指定 op_id（如 --approve-op ECO-01，供宿主 Agent 精确审批；省略则执行全部合规候选）",
+    ),
     lock_component: list[str] = typer.Option(
         [],
         "--lock-component",
@@ -345,7 +422,7 @@ def fix(
     report_dir: Path | None = typer.Option(
         None,
         "--report-dir",
-        help="对比报告与前后 PNG 截图输出目录（默认写入工程同级 .schguard_reports）",
+        help="对比报告与前后 PNG 截图输出目录（默认写入工程外同级 .schguard_reports_<name>）",
     ),
     headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式执行（选 --gui 可实时观看改板）"),
     screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="是否导出前后原理图 PNG 截图"),
@@ -357,18 +434,60 @@ def fix(
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
 ) -> None:
     """在快照保护与四重质量闸门下执行事务级自动 ECO 改版与复验。"""
-    idx = resolve_project_index(project_path)
-    out_dir = report_dir or (idx.parent.parent / f".schguard_reports_{idx.parent.name}")
+    target_idx = _prepare_target_project(project_path, output_dir)
+    out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
+    store = _build_knowledge_store(target_idx.parent)
 
-    result = execute_eco_transaction(
-        project_path,
-        locked_components=lock_component,
-        locked_nets=lock_net,
-        headless=headless,
-        export_screenshots=screenshots,
-        report_dir=out_dir,
-        simulate_fault=simulate_fault,
-    )
+    if approve_op:
+        wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
+        eda = EdaClient()
+        with eda.session(target_idx, headless=headless) as handle:
+            nl, drc, ov = eda.collect_baseline(handle)
+            overlays = load_esch2_overlays(target_idx.parent)
+            ir = build_ir_from_netlist(
+                nl,
+                project_name=target_idx.parent.name,
+                schematic_name=handle.identity.schematic_name,
+                page_name=handle.identity.page_name,
+                esch2_overlays=overlays,
+            )
+            audit = run_audit(
+                ir,
+                locked_components=lock_component,
+                locked_nets=lock_net,
+                knowledge_store=store,
+                drc_errors=drc.error_count,
+                drc_warnings=drc.warn_count,
+                overlap_count=ov.overlap_count,
+            )
+            all_ops = compile_eco_plan(audit)
+            selected_ops = [op for op in all_ops if op.op_id.upper() in wanted_ids]
+            result = execute_eco_transaction(
+                target_idx,
+                operations=selected_ops,
+                locked_components=lock_component,
+                locked_nets=lock_net,
+                knowledge_store=store,
+                headless=headless,
+                export_screenshots=screenshots,
+                report_dir=out_dir,
+                simulate_fault=simulate_fault,
+                client=eda,
+                existing_handle=handle,
+                precomputed_baseline=(ir, audit, drc, ov),
+            )
+    else:
+        result = execute_eco_transaction(
+            target_idx,
+            locked_components=lock_component,
+            locked_nets=lock_net,
+            knowledge_store=store,
+            headless=headless,
+            export_screenshots=screenshots,
+            report_dir=out_dir,
+            simulate_fault=simulate_fault,
+        )
+
     md_path, html_path, _ = write_eco_reports(result, out_dir)
 
     if as_json:
@@ -378,6 +497,40 @@ def fix(
 
     if result.status == "ROLLED_BACK" and not simulate_fault:
         raise typer.Exit(2)
+
+
+@app.command()
+def learn(
+    datasheet_path: Path = typer.Argument(..., exists=True, help="芯片数据手册 PDF 或文本文件路径"),
+    mpn: str = typer.Option(..., "--mpn", help="芯片型号（如 TPS54332DDAR）"),
+    lcsc_id: str = typer.Option("", "--lcsc", help="可选立创商城编号（如 C41312）"),
+    vendor: str = typer.Option("deepseek", "--vendor", "-v", help="用于解析手册的模型厂商 ID"),
+    model: str | None = typer.Option(None, "--model", "-m", help="覆盖默认模型名"),
+    base_url: str | None = typer.Option(None, "--base-url", help="自定义网关 URL"),
+    api_key: str | None = typer.Option(None, "--api-key", help="显式 API Key"),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir", help="将抽取的芯片知识卡 JSON 缓存到指定目录"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """从芯片数据手册 PDF/文本按需抽取带原文引证的 ChipSpecCard 知识卡。"""
+    _load_dotenv_if_present()
+    cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key=api_key)
+    comp = ComponentIR(unique_id="learn_cli", designator="U1", name=mpn, mpn=mpn, lcsc_id=lcsc_id)
+    card, resp = learn_chip_spec_card(comp, datasheet_path, LlmClient(cfg), cache_dir=cache_dir)
+    if as_json:
+        typer.echo(card.model_dump_json(indent=2))
+        return
+    table = Table(title=f"ChipSpecCard 抽取结果 · {card.mpn} ({resp.model_reported})")
+    table.add_column("字段", style="cyan")
+    table.add_column("数值 / 证据")
+    table.add_row("基准电压 Vref", f"{card.vref_v} V" if card.vref_v is not None else "-")
+    table.add_row("反馈公式", card.vref_formula or "-")
+    table.add_row("供电范围", f"{card.vin_min_v}V ~ {card.vin_max_v}V" if card.vin_min_v or card.vin_max_v else "-")
+    table.add_row("最小压差 Dropout", f"{card.dropout_v} V" if card.dropout_v is not None else "-")
+    table.add_row("5V 耐压 IO", str(card.io_5v_tolerant) if card.io_5v_tolerant is not None else "-")
+    table.add_row("BOOT 引脚", ", ".join(card.boot_pins) or "-")
+    for idx, ev in enumerate(card.evidence, start=1):
+        table.add_row(f"原文引证 #{idx}", f"[Page {ev.page or '?'}] {ev.quote}")
+    console.print(table)
 
 
 @app.command()
@@ -414,6 +567,12 @@ def providers() -> None:
 @app.command()
 def agent(
     project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        "-o",
+        help="将工程复制到指定目录再执行改版（保护原始工程不被原地修改）",
+    ),
     prompt: str = typer.Option(
         "请全面检查这块原理图，自动修复所有安全可修复的电路与基础库 BOM 问题，并对高风险冲突给出工程权衡建议。",
         "--prompt",
@@ -426,6 +585,7 @@ def agent(
     api_key: str | None = typer.Option(None, "--api-key", help="显式传入 API Key（默认读取对应环境变量或 .env）"),
     lock_component: list[str] = typer.Option([], "--lock-component", help="额外显式锁定的器件位号"),
     lock_net: list[str] = typer.Option([], "--lock-net", help="额外显式锁定的网络名称"),
+    datasheet: list[Path] = typer.Option([], "--datasheet", help="额外指定的芯片数据手册 PDF/文本路径或目录"),
     report_dir: Path | None = typer.Option(None, "--report-dir", help="轨迹与 ECO 报告输出目录"),
     dry_run: bool = typer.Option(False, "--dry-run", help="仅体检与 LLM 规划决策，不修改原工程"),
     headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式执行"),
@@ -433,15 +593,17 @@ def agent(
     simulate_fault: bool = typer.Option(False, "--simulate-fault", help="注入重叠故障验证自动回滚"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出完整运行结果"),
 ) -> None:
-    """运行多模型 AI Agent：自然语言意图解析 -> 确定性体检与审批 -> 事务级 ECO 与中文交付汇报。"""
+    """运行多模型 AI Agent：意图解析 -> 单会话体检与按需学手册 -> 审批与事务级 ECO 交付。"""
     _load_dotenv_if_present()
+    target_idx = _prepare_target_project(project_path, output_dir)
     cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key=api_key)
     res = run_agent(
-        project_path,
+        target_idx,
         prompt,
         cfg,
         locked_components=lock_component,
         locked_nets=lock_net,
+        datasheet_paths=datasheet or None,
         headless=headless,
         export_screenshots=screenshots,
         report_dir=report_dir,
@@ -459,6 +621,9 @@ def agent(
             border_style="green" if (not res.eco_report or res.eco_report.status != "ROLLED_BACK") else "red",
         )
     )
+    if res.learned_specs:
+        learned_str = ", ".join(f"{c.mpn}(Vref={c.vref_v}V)" for c in res.learned_specs)
+        console.print(f"[cyan]📘 本次现场学习芯片数据手册: {learned_str}[/cyan]")
     console.print(
         f"[dim]锁定约束: 器件={res.intent.locked_components or '-'} | 网络={res.intent.locked_nets or '-'} | "
         f"Tokens={res.total_prompt_tokens + res.total_completion_tokens} | 耗时={res.total_latency_ms / 1000:.1f}s[/dim]"
@@ -487,6 +652,11 @@ def bench(
     artifacts_dir: Path = typer.Option(Path("bench/results"), "--artifacts-dir", help="原始轨迹与单案例报告归档目录"),
     only_vendor: list[str] = typer.Option([], "--vendor", help="仅评测指定厂商 ID（可多次传入）"),
     only_case: list[str] = typer.Option([], "--case", help="仅评测指定样例 ID（可多次传入）"),
+    include_datasheet_case: bool = typer.Option(
+        False,
+        "--include-datasheet-case",
+        help="额外纳入第 5 样例 case05_unknown_ic_datasheet（验证按需读手册 PDF 能力）",
+    ),
     skip_missing_keys: bool = typer.Option(
         True,
         "--skip-missing-keys/--fail-missing-keys",
@@ -502,9 +672,12 @@ def bench(
         provider_list = [p for p in provider_list if p.vendor.lower() in wanted]
 
     cases = list(DEFAULT_BENCH_CASES)
+    if include_datasheet_case:
+        cases.append(CASE05_DATASHEET_BENCH_CASE)
     if only_case:
         wanted_c = {c.strip() for c in only_case}
-        cases = [c for c in cases if c.case_id in wanted_c]
+        all_pool = [*DEFAULT_BENCH_CASES, CASE05_DATASHEET_BENCH_CASE]
+        cases = [c for c in all_pool if c.case_id in wanted_c]
 
     matrix = run_benchmark_matrix(
         provider_list,

@@ -1,6 +1,7 @@
 """Multi-vendor compatibility benchmark runner package."""
 
 from .matrix_runner import (
+    CASE05_DATASHEET_BENCH_CASE,
     DEFAULT_BENCH_CASES,
     BenchCaseSpec,
     BenchMatrixReport,
@@ -15,6 +16,7 @@ from .matrix_runner import (
 __all__ = [
     "BenchCaseSpec",
     "BenchMatrixReport",
+    "CASE05_DATASHEET_BENCH_CASE",
     "CaseEvalOutcome",
     "DEFAULT_BENCH_CASES",
     "VendorEvalSummary",

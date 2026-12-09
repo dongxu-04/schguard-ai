@@ -1,4 +1,4 @@
-"""Bounded 3-stage AI Agent orchestration loop over deterministic EDA/ECO tools."""
+"""Single-session bounded 3-stage AI Agent loop with on-demand datasheet learning & strict ECO guards."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from schguard.core import AuditReport, build_ir_from_netlist, load_esch2_overlays
+from schguard.core import (
+    AuditReport,
+    ChipKnowledgeStore,
+    ChipSpecCard,
+    build_ir_from_netlist,
+    load_esch2_overlays,
+)
 from schguard.core.rules import run_audit
 from schguard.eco import (
     EcoExecutionReport,
@@ -19,6 +25,7 @@ from schguard.eco import (
 )
 from schguard.eda import EdaClient, resolve_project_index
 
+from .datasheet import find_local_datasheet, learn_chip_spec_card
 from .prompts import build_intent_messages, build_plan_messages, build_summary_messages
 from .providers import LlmClient, ProviderConfig
 
@@ -48,6 +55,9 @@ class AgentEcoDecision(BaseModel):
     rejected_ops: list[RejectedOpNote] = Field(default_factory=list)
     engineering_diagnosis: str = ""
     manual_tradeoff_advice: list[str] = Field(default_factory=list)
+    # Audit metadata populated by the deterministic guard (never silently hides LLM hallucinations)
+    raw_approved_op_ids: list[str] = Field(default_factory=list)
+    hallucinated_op_ids: list[str] = Field(default_factory=list)
 
 
 class TraceStep(BaseModel):
@@ -72,6 +82,7 @@ class AgentRunResult(BaseModel):
     intent: AgentIntent
     decision: AgentEcoDecision
     audit_before: AuditReport
+    learned_specs: list[ChipSpecCard] = Field(default_factory=list)
     eco_report: EcoExecutionReport | None = None
     final_summary: str = ""
     total_prompt_tokens: int = 0
@@ -118,6 +129,7 @@ def _compact_ops_for_llm(ops: list[EcoOperation]) -> list[dict[str, Any]]:
             "action_type": o.action_type,
             "target_designator": o.target_designator,
             "target_net": o.target_net,
+            "connected_nets": o.params.get("connected_nets", []),
             "reason": o.reason,
         }
         for o in ops
@@ -143,6 +155,7 @@ def run_agent(
     *,
     locked_components: list[str] | None = None,
     locked_nets: list[str] | None = None,
+    datasheet_paths: list[Path] | None = None,
     headless: bool = True,
     export_screenshots: bool = True,
     report_dir: Path | None = None,
@@ -152,7 +165,7 @@ def run_agent(
     eda_client: EdaClient | None = None,
     precomputed_audit: AuditReport | None = None,
 ) -> AgentRunResult:
-    """Execute the full bounded 3-stage AI Agent loop on a local .eprj3 schematic project."""
+    """Execute the full single-session 3-stage AI Agent loop with on-demand datasheet learning."""
     t_start = time.perf_counter()
     llm = llm_client or LlmClient(provider_config)
     steps: list[TraceStep] = []
@@ -165,6 +178,12 @@ def run_agent(
     out_dir = report_dir or (proj_dir.parent / f".schguard_agent_{proj_dir.name}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Load L2 chip knowledge caches (project cache + repo knowledge/chips if present)
+    cache_dir = proj_dir / ".schguard_cache" / "chips"
+    repo_knowledge = Path(__file__).resolve().parents[3] / "knowledge" / "chips"
+    store = ChipKnowledgeStore(cache_dirs=[repo_knowledge, cache_dir])
+    learned_specs: list[ChipSpecCard] = []
+
     # ------------------------------------------------------------------
     # Stage 1: Parse natural language intent & extract locked constraints
     # ------------------------------------------------------------------
@@ -173,7 +192,6 @@ def run_agent(
     total_in += resp1.prompt_tokens
     total_out += resp1.completion_tokens
 
-    # Union explicit CLI locks with natural-language extracted locks (never loosen locks)
     merged_lock_comps = sorted(
         {c.strip().upper() for c in (locked_components or []) if c.strip()}
         | {c.strip().upper() for c in intent.locked_components if c.strip()}
@@ -198,14 +216,68 @@ def run_agent(
     )
 
     # ------------------------------------------------------------------
-    # Stage 2: Deterministic EDA Inspection + LLM ECO Review & Approval
+    # Stage 2 + Stage 3 ECO inside ONE reused EDA session (2x faster, seamless --gui)
     # ------------------------------------------------------------------
-    t_insp = time.perf_counter()
+    eco_report: EcoExecutionReport | None = None
+    md_path_str = ""
+    html_path_str = ""
+    decision: AgentEcoDecision
+
     if precomputed_audit is not None:
         audit_before = precomputed_audit
+        steps.append(
+            TraceStep(
+                stage="TOOL_INSPECT_SCHEMATIC",
+                latency_ms=0,
+                detail={
+                    "components": audit_before.component_count,
+                    "nets": audit_before.net_count,
+                    "findings": len(audit_before.findings),
+                    "auto_fixable": audit_before.auto_fixable_count,
+                },
+            )
+        )
+        all_candidates = _filter_candidates_by_intent(compile_eco_plan(audit_before), intent)
+        allowed_map = {op.op_id: op for op in all_candidates}
+
+        decision, resp2 = llm.complete_structured(
+            build_plan_messages(
+                user_prompt,
+                intent.model_dump(),
+                _compact_audit_for_llm(audit_before),
+                _compact_ops_for_llm(all_candidates),
+            ),
+            AgentEcoDecision,
+        )
+        reported_model = resp2.model_reported or reported_model
+        total_in += resp2.prompt_tokens
+        total_out += resp2.completion_tokens
+
+        raw_ids = list(decision.approved_op_ids)
+        hallucinated = [oid for oid in raw_ids if oid not in allowed_map]
+        approved_ops: list[EcoOperation] = []
+        seen_approved: set[str] = set()
+        for oid in raw_ids:
+            if oid in allowed_map and oid not in seen_approved:
+                seen_approved.add(oid)
+                approved_ops.append(allowed_map[oid])
+        decision.raw_approved_op_ids = raw_ids
+        decision.hallucinated_op_ids = hallucinated
+        decision.approved_op_ids = [o.op_id for o in approved_ops]
+
+        steps.append(
+            TraceStep(
+                stage="STAGE_2_PLAN_APPROVAL",
+                latency_ms=resp2.latency_ms,
+                prompt_tokens=resp2.prompt_tokens,
+                completion_tokens=resp2.completion_tokens,
+                detail=decision.model_dump(),
+            )
+        )
     else:
         eda = eda_client or EdaClient()
         with eda.session(idx_path, headless=headless) as handle:
+            t_insp = time.perf_counter()
             nl, drc, ov = eda.collect_baseline(handle)
             overlays = load_esch2_overlays(proj_dir)
             ir = build_ir_from_netlist(
@@ -219,96 +291,158 @@ def run_agent(
                 ir,
                 locked_components=merged_lock_comps,
                 locked_nets=merged_lock_nets,
+                knowledge_store=store,
                 drc_errors=drc.error_count,
                 drc_warnings=drc.warn_count,
                 overlap_count=ov.overlap_count,
             )
-
-    steps.append(
-        TraceStep(
-            stage="TOOL_INSPECT_SCHEMATIC",
-            latency_ms=int((time.perf_counter() - t_insp) * 1000),
-            detail={
-                "components": audit_before.component_count,
-                "nets": audit_before.net_count,
-                "findings": len(audit_before.findings),
-                "auto_fixable": audit_before.auto_fixable_count,
-            },
-        )
-    )
-
-    all_candidates = _filter_candidates_by_intent(compile_eco_plan(audit_before), intent)
-    allowed_map = {op.op_id: op for op in all_candidates}
-
-    decision, resp2 = llm.complete_structured(
-        build_plan_messages(
-            user_prompt,
-            intent.model_dump(),
-            _compact_audit_for_llm(audit_before),
-            _compact_ops_for_llm(all_candidates),
-        ),
-        AgentEcoDecision,
-    )
-    reported_model = resp2.model_reported or reported_model
-    total_in += resp2.prompt_tokens
-    total_out += resp2.completion_tokens
-
-    # Defense-in-depth whitelist enforcement: LLM can NEVER approve non-whitelisted/locked ops
-    approved_ops: list[EcoOperation] = []
-    seen_approved: set[str] = set()
-    for oid in decision.approved_op_ids:
-        if oid in allowed_map and oid not in seen_approved:
-            seen_approved.add(oid)
-            approved_ops.append(allowed_map[oid])
-    decision.approved_op_ids = [o.op_id for o in approved_ops]
-
-    steps.append(
-        TraceStep(
-            stage="STAGE_2_PLAN_APPROVAL",
-            latency_ms=resp2.latency_ms,
-            prompt_tokens=resp2.prompt_tokens,
-            completion_tokens=resp2.completion_tokens,
-            detail=decision.model_dump(),
-        )
-    )
-
-    # ------------------------------------------------------------------
-    # Stage 3: Transactional ECO Execution (with 4 Gates) + Final Summary
-    # ------------------------------------------------------------------
-    eco_report: EcoExecutionReport | None = None
-    md_path_str = ""
-    html_path_str = ""
-
-    if not intent.dry_run and precomputed_audit is None:
-        t_eco = time.perf_counter()
-        eco_report = execute_eco_transaction(
-            idx_path,
-            operations=approved_ops,
-            locked_components=merged_lock_comps,
-            locked_nets=merged_lock_nets,
-            headless=headless,
-            export_screenshots=export_screenshots,
-            report_dir=out_dir,
-            simulate_fault=simulate_fault,
-            client=eda_client,
-        )
-        md_p, html_p, _ = write_eco_reports(eco_report, out_dir)
-        md_path_str = str(md_p)
-        html_path_str = str(html_p)
-        steps.append(
-            TraceStep(
-                stage="TOOL_EXECUTE_ECO",
-                latency_ms=int((time.perf_counter() - t_eco) * 1000),
-                detail={
-                    "status": eco_report.status,
-                    "applied_ops": sum(1 for o in eco_report.operations if o.status == "APPLIED"),
-                    "gates_passed": all(g.passed for g in eco_report.gates),
-                    "estimated_smt_fee_saved_cny": eco_report.estimated_smt_fee_saved_cny,
-                    "rollback_reason": eco_report.rollback_reason,
-                },
+            steps.append(
+                TraceStep(
+                    stage="TOOL_INSPECT_SCHEMATIC",
+                    latency_ms=int((time.perf_counter() - t_insp) * 1000),
+                    detail={
+                        "components": audit_before.component_count,
+                        "nets": audit_before.net_count,
+                        "findings": len(audit_before.findings),
+                        "auto_fixable": audit_before.auto_fixable_count,
+                        "pages": len(handle.pages) or 1,
+                    },
+                )
             )
-        )
 
+            # L3 On-demand Datasheet Learning when unknown critical ICs exist and local datasheet is available
+            unknown_ics = [
+                f.evidence.get("regulator") or (f.component_designators[0] if f.component_designators else "")
+                for f in audit_before.findings
+                if f.evidence.get("needs_datasheet")
+            ]
+            learned_any = False
+            for des in dict.fromkeys(d for d in unknown_ics if d):
+                comp = ir.component_by_designator(str(des))
+                if comp is None:
+                    continue
+                ds_path = find_local_datasheet(proj_dir, comp, extra_paths=datasheet_paths)
+                if ds_path is None:
+                    continue
+                try:
+                    t_ds = time.perf_counter()
+                    card, resp_ds = learn_chip_spec_card(comp, ds_path, llm, cache_dir=cache_dir)
+                    store.register_card(card)
+                    learned_specs.append(card)
+                    learned_any = True
+                    reported_model = resp_ds.model_reported or reported_model
+                    total_in += resp_ds.prompt_tokens
+                    total_out += resp_ds.completion_tokens
+                    steps.append(
+                        TraceStep(
+                            stage="TOOL_LEARN_DATASHEET",
+                            latency_ms=int((time.perf_counter() - t_ds) * 1000),
+                            prompt_tokens=resp_ds.prompt_tokens,
+                            completion_tokens=resp_ds.completion_tokens,
+                            detail={
+                                "designator": comp.designator,
+                                "mpn": card.mpn,
+                                "datasheet": ds_path.name,
+                                "vref_v": card.vref_v,
+                                "evidence": [e.model_dump() for e in card.evidence],
+                            },
+                        )
+                    )
+                except Exception as exc:
+                    steps.append(
+                        TraceStep(
+                            stage="TOOL_LEARN_DATASHEET_FAILED",
+                            detail={"designator": comp.designator, "datasheet": ds_path.name, "error": str(exc)},
+                        )
+                    )
+
+            if learned_any:
+                audit_before = run_audit(
+                    ir,
+                    locked_components=merged_lock_comps,
+                    locked_nets=merged_lock_nets,
+                    knowledge_store=store,
+                    drc_errors=drc.error_count,
+                    drc_warnings=drc.warn_count,
+                    overlap_count=ov.overlap_count,
+                )
+
+            all_candidates = _filter_candidates_by_intent(compile_eco_plan(audit_before), intent)
+            allowed_map = {op.op_id: op for op in all_candidates}
+
+            decision, resp2 = llm.complete_structured(
+                build_plan_messages(
+                    user_prompt,
+                    intent.model_dump(),
+                    _compact_audit_for_llm(audit_before),
+                    _compact_ops_for_llm(all_candidates),
+                    learned_specs=[c.model_dump() for c in learned_specs] if learned_specs else None,
+                ),
+                AgentEcoDecision,
+            )
+            reported_model = resp2.model_reported or reported_model
+            total_in += resp2.prompt_tokens
+            total_out += resp2.completion_tokens
+
+            # Defense-in-depth whitelist enforcement while faithfully recording any LLM hallucinations
+            raw_ids = list(decision.approved_op_ids)
+            hallucinated = [oid for oid in raw_ids if oid not in allowed_map]
+            approved_ops = []
+            seen_approved = set()
+            for oid in raw_ids:
+                if oid in allowed_map and oid not in seen_approved:
+                    seen_approved.add(oid)
+                    approved_ops.append(allowed_map[oid])
+            decision.raw_approved_op_ids = raw_ids
+            decision.hallucinated_op_ids = hallucinated
+            decision.approved_op_ids = [o.op_id for o in approved_ops]
+
+            steps.append(
+                TraceStep(
+                    stage="STAGE_2_PLAN_APPROVAL",
+                    latency_ms=resp2.latency_ms,
+                    prompt_tokens=resp2.prompt_tokens,
+                    completion_tokens=resp2.completion_tokens,
+                    detail=decision.model_dump(),
+                )
+            )
+
+            if not intent.dry_run:
+                t_eco = time.perf_counter()
+                eco_report = execute_eco_transaction(
+                    idx_path,
+                    operations=approved_ops,
+                    locked_components=merged_lock_comps,
+                    locked_nets=merged_lock_nets,
+                    knowledge_store=store,
+                    headless=headless,
+                    export_screenshots=export_screenshots,
+                    report_dir=out_dir,
+                    simulate_fault=simulate_fault,
+                    client=eda,
+                    existing_handle=handle,
+                    precomputed_baseline=(ir, audit_before, drc, ov),
+                )
+                md_p, html_p, _ = write_eco_reports(eco_report, out_dir)
+                md_path_str = str(md_p)
+                html_path_str = str(html_p)
+                steps.append(
+                    TraceStep(
+                        stage="TOOL_EXECUTE_ECO",
+                        latency_ms=int((time.perf_counter() - t_eco) * 1000),
+                        detail={
+                            "status": eco_report.status,
+                            "applied_ops": sum(1 for o in eco_report.operations if o.status == "APPLIED"),
+                            "gates_passed": all(g.passed for g in eco_report.gates),
+                            "estimated_smt_fee_saved_cny": eco_report.estimated_smt_fee_saved_cny,
+                            "rollback_reason": eco_report.rollback_reason,
+                        },
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # Stage 3: Final Chinese engineering delivery summary
+    # ------------------------------------------------------------------
     eco_summary_payload: dict[str, Any]
     if eco_report is not None:
         after = eco_report.audit_after or eco_report.audit_before
@@ -316,6 +450,7 @@ def run_agent(
             "status": eco_report.status,
             "baseline_digest": eco_report.baseline_digest[:16],
             "final_digest": eco_report.final_digest[:16],
+            "learned_specs_count": len(learned_specs),
             "critical_or_error_before": eco_report.audit_before.critical_or_error_count,
             "critical_or_error_after": after.critical_or_error_count,
             "extended_parts_before": eco_report.extended_parts_before,
@@ -332,7 +467,8 @@ def run_agent(
         eco_summary_payload = {
             "status": "DRY_RUN",
             "findings_count": len(audit_before.findings),
-            "approved_candidate_count": len(approved_ops),
+            "approved_candidate_count": len(decision.approved_op_ids),
+            "learned_specs_count": len(learned_specs),
         }
 
     resp3 = llm.complete(
@@ -363,6 +499,7 @@ def run_agent(
         intent=intent,
         decision=decision,
         audit_before=audit_before,
+        learned_specs=learned_specs,
         eco_report=eco_report,
         final_summary=resp3.text.strip(),
         total_prompt_tokens=total_in,

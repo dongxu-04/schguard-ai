@@ -1,9 +1,9 @@
-"""Provider-agnostic multi-vendor LLM client with structured JSON recovery.
+"""Provider-agnostic multi-vendor LLM client with secure auth, reasoning-model support, and retries.
 
 Supports:
-- OpenAI-compatible Chat Completions (OpenAI, DeepSeek, Zhipu GLM, StepFun Step,
-  Alibaba Qwen, Moonshot Kimi, MiniMax, ByteDance Doubao, Ollama/vLLM)
-- Native Google Gemini generateContent API
+- OpenAI-compatible Chat Completions (OpenAI incl. o1/o3/o4/gpt-5, DeepSeek, Zhipu GLM,
+  StepFun Step, Alibaba Qwen, Moonshot Kimi, MiniMax, ByteDance Doubao, xAI, Ollama/vLLM)
+- Native Google Gemini generateContent API (via secure x-goog-api-key header)
 - Native Anthropic Messages API
 - Offline MockProvider for deterministic CI unit testing (excluded from real vendor counts)
 """
@@ -24,6 +24,9 @@ T = TypeVar("T", bound=BaseModel)
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5)(?:$|[\-_./])", re.IGNORECASE)
+_THINKING_MODEL_HINTS = ("reasoner", "-r1", "qwq", "glm-z1", "thinking")
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 class ProviderError(RuntimeError):
@@ -139,6 +142,13 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "api_key_env": "ARK_API_KEY",
         "default_model": "doubao-1-5-pro-32k-250115",
     },
+    "xai": {
+        "display_name": "xAI (Grok)",
+        "protocol": "openai_compat",
+        "base_url": "https://api.x.ai/v1",
+        "api_key_env": "XAI_API_KEY",
+        "default_model": "grok-3-mini",
+    },
     "ollama": {
         "display_name": "Local Ollama (Open Weights)",
         "protocol": "openai_compat",
@@ -198,7 +208,7 @@ class LlmResponse:
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Robustly extract a JSON object from LLM text (strips <think>, markdown fences, prose)."""
+    """Robustly extract a JSON object from LLM text (strips <think>, fences, scans all {...} blocks)."""
     cleaned = _THINK_TAG_RE.sub("", raw_text or "").strip()
     if not cleaned:
         raise ValueError("模型返回为空，无法提取 JSON。")
@@ -221,13 +231,18 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             continue
 
-    # 3. Balanced outer brace scan (tolerates leading/trailing natural language prose)
-    start = cleaned.find("{")
-    if start != -1:
+    # 3. Scan ALL balanced outer `{...}` blocks sequentially (tolerates prose like "已锁定 {R10}： {...}")
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        start = cleaned.find("{", pos)
+        if start == -1:
+            break
         depth = 0
         in_str = False
         escaped = False
-        for idx in range(start, len(cleaned)):
+        found_end = -1
+        for idx in range(start, n):
             ch = cleaned[idx]
             if in_str:
                 if escaped:
@@ -244,21 +259,47 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        snippet = cleaned[start : idx + 1]
-                        obj = json.loads(snippet)
-                        if isinstance(obj, dict):
-                            return obj
+                        found_end = idx
                         break
+        if found_end == -1:
+            break
+        snippet = cleaned[start : found_end + 1]
+        try:
+            obj = json.loads(snippet)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
 
     raise ValueError(f"未在模型输出中找到合法 JSON 对象: {cleaned[:260]}")
 
 
-class LlmClient:
-    """Thin, zero-framework multi-vendor HTTP client with schema validation & repair retries."""
+def _is_openai_reasoning_model(model: str) -> bool:
+    base = model.strip().split("/")[-1]
+    return bool(_OPENAI_REASONING_RE.match(base))
 
-    def __init__(self, config: ProviderConfig, http_client: httpx.Client | None = None) -> None:
+
+def _is_thinking_model(model: str) -> bool:
+    low = model.strip().lower()
+    return any(h in low for h in _THINKING_MODEL_HINTS)
+
+
+class LlmClient:
+    """Thin, zero-framework multi-vendor HTTP client with schema validation & resilient retries."""
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        http_client: httpx.Client | None = None,
+        *,
+        max_network_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+    ) -> None:
         self.config = config
         self._external_client = http_client
+        self.max_network_retries = max_network_retries
+        self.retry_backoff_s = retry_backoff_s
 
     def complete(self, messages: list[dict[str, str]], *, expect_json: bool = False) -> LlmResponse:
         """Send chat messages to the configured vendor and return normalized text + usage."""
@@ -293,11 +334,9 @@ class LlmClient:
         """Request a Pydantic-validated JSON object, auto-repairing schema errors across retries."""
         convo = list(messages)
         last_err: Exception | None = None
-        last_resp: LlmResponse | None = None
 
         for attempt in range(max_retries + 1):
             resp = self.complete(convo, expect_json=True)
-            last_resp = resp
             try:
                 data = extract_json_object(resp.text)
                 parsed = schema_cls.model_validate(data)
@@ -323,19 +362,42 @@ class LlmClient:
         )
 
     def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
-        if self._external_client is not None:
-            r = self._external_client.post(url, headers=headers, json=payload, timeout=self.config.timeout_s)
-        else:
-            with httpx.Client(timeout=self.config.timeout_s) as client:
-                r = client.post(url, headers=headers, json=payload)
+        last_exc: Exception | None = None
+        for attempt in range(self.max_network_retries + 1):
+            try:
+                if self._external_client is not None:
+                    r = self._external_client.post(url, headers=headers, json=payload, timeout=self.config.timeout_s)
+                else:
+                    with httpx.Client(timeout=self.config.timeout_s) as client:
+                        r = client.post(url, headers=headers, json=payload)
 
-        if r.status_code >= 400:
-            raise ProviderError(
-                f"HTTP {r.status_code} from {self.config.label}: {r.text[:400]}",
-                vendor=self.config.vendor,
-                status_code=r.status_code,
-            )
-        return r.json()
+                if r.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_network_retries:
+                    if self.retry_backoff_s > 0:
+                        time.sleep(self.retry_backoff_s * (2**attempt))
+                    continue
+
+                if r.status_code >= 400:
+                    raise ProviderError(
+                        f"HTTP {r.status_code} from {self.config.label}: {r.text[:400]}",
+                        vendor=self.config.vendor,
+                        status_code=r.status_code,
+                    )
+                return r.json()
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                last_exc = exc
+                if attempt < self.max_network_retries:
+                    if self.retry_backoff_s > 0:
+                        time.sleep(self.retry_backoff_s * (2**attempt))
+                    continue
+                raise ProviderError(
+                    f"网络请求失败 ({self.config.label}): {exc}",
+                    vendor=self.config.vendor,
+                ) from exc
+
+        raise ProviderError(
+            f"网络请求重试耗尽 ({self.config.label}): {last_exc}",
+            vendor=self.config.vendor,
+        )
 
     def _complete_openai_compat(
         self,
@@ -351,24 +413,32 @@ class LlmClient:
             "Content-Type": "application/json",
             **self.config.extra_headers,
         }
+        is_oai_reasoning = _is_openai_reasoning_model(self.config.model)
+        is_thinking = _is_thinking_model(self.config.model)
+        eff_max_tokens = max(self.config.max_tokens, 4096) if (is_oai_reasoning or is_thinking) else self.config.max_tokens
+
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
         }
-        # Only attach response_format for vendors known to accept json_object cleanly
-        if expect_json and self.config.vendor in {"openai", "deepseek", "qwen", "zhipu", "stepfun", "moonshot"}:
-            if "reasoner" not in self.config.model.lower() and not self.config.model.lower().startswith("o1"):
+        if is_oai_reasoning:
+            payload["max_completion_tokens"] = eff_max_tokens
+        else:
+            payload["temperature"] = self.config.temperature
+            payload["max_tokens"] = eff_max_tokens
+            if expect_json and not is_thinking:
                 payload["response_format"] = {"type": "json_object"}
 
         try:
             body = self._post_json(url, headers, payload)
         except ProviderError as exc:
-            # Graceful fallback if a specific endpoint rejects response_format
-            if expect_json and "response_format" in payload and exc.status_code == 400:
-                payload.pop("response_format", None)
-                body = self._post_json(url, headers, payload)
+            # Graceful fallback if a relay or model rejects response_format or temperature (400 / 422)
+            if exc.status_code in {400, 422} and ("response_format" in payload or "temperature" in payload):
+                retry_payload = dict(payload)
+                retry_payload.pop("response_format", None)
+                if "temperature" in str(exc).lower():
+                    retry_payload.pop("temperature", None)
+                body = self._post_json(url, headers, retry_payload)
             else:
                 raise
 
@@ -376,7 +446,7 @@ class LlmClient:
         if not choices:
             raise ProviderError(f"Empty choices in response: {body}", vendor=self.config.vendor)
         msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
+        content = msg.get("content") or msg.get("reasoning_content") or ""
         usage = body.get("usage") or {}
         return LlmResponse(
             text=str(content),
@@ -395,7 +465,8 @@ class LlmClient:
         t0: float,
     ) -> LlmResponse:
         base = self.config.base_url.rstrip("/")
-        url = f"{base}/models/{self.config.model}:generateContent?key={api_key}"
+        # Pass API key strictly in header (never in query URL) to avoid secret leakage in logs/errors
+        url = f"{base}/models/{self.config.model}:generateContent"
         system_parts: list[str] = []
         contents: list[dict[str, Any]] = []
         for m in messages:
@@ -418,7 +489,12 @@ class LlmClient:
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
 
-        body = self._post_json(url, {"Content-Type": "application/json", **self.config.extra_headers}, payload)
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+            **self.config.extra_headers,
+        }
+        body = self._post_json(url, headers, payload)
         cands = body.get("candidates") or []
         if not cands:
             raise ProviderError(f"Empty Gemini candidates: {body}", vendor=self.config.vendor)
@@ -475,9 +551,9 @@ class LlmClient:
         )
 
     def _complete_mock(self, messages: list[dict[str, str]], t0: float) -> LlmResponse:
-        """Deterministic rule-based mock response used strictly for offline unit tests."""
+        """Deterministic rule-based mock response used strictly for offline CI/unit tests."""
         last_user = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
-        if "STAGE_INTENT" in last_user:
+        if "[STAGE_INTENT]" in last_user:
             m_prompt = re.search(r'"""([\s\S]*?)"""', last_user)
             user_only = m_prompt.group(1) if m_prompt else last_user
             locks_c = sorted(set(re.findall(r"\b(R\d+|C\d+|U\d+|J\d+)\b", user_only))) if "锁定" in user_only else []
@@ -491,17 +567,44 @@ class LlmClient:
                 "dry_run": "仅体检" in user_only or "只检查" in user_only,
             }
             text = json.dumps(payload, ensure_ascii=False)
-        elif "STAGE_PLAN" in last_user:
+        elif "[STAGE_DATASHEET_LEARN]" in last_user:
+            m_excerpt = re.search(r'"""([\s\S]*?)"""', last_user)
+            body = m_excerpt.group(1) if m_excerpt else last_user
+            vref_val = None
+            quote_line = ""
+            for line in body.splitlines():
+                m_vref = re.search(r"(?:VREF|VFB|Reference Voltage|参考电压)[^0-9]{0,25}(\d+(?:\.\d+)?)\s*V", line, re.IGNORECASE)
+                if m_vref:
+                    vref_val = float(m_vref.group(1))
+                    quote_line = line.strip()[:160]
+                    break
+            m_vin = re.search(r"(\d+(?:\.\d+)?)\s*V?\s*(?:to|~|-)\s*(\d+(?:\.\d+)?)\s*V", body, re.IGNORECASE)
+            payload = {
+                "vref_v": vref_val,
+                "vref_formula": "VOUT = VREF * (1 + R_top / R_bot)" if vref_val else "",
+                "vin_min_v": float(m_vin.group(1)) if m_vin else None,
+                "vin_max_v": float(m_vin.group(2)) if m_vin else None,
+                "dropout_v": None,
+                "output_voltage_v": None,
+                "io_5v_tolerant": None,
+                "reset_pin": "",
+                "reset_needs_external_pullup": None,
+                "boot_pins": [],
+                "special_pin_notes": [],
+                "evidence": [{"source": "datasheet_pdf", "page": 1, "quote": quote_line}] if quote_line else [],
+            }
+            text = json.dumps(payload, ensure_ascii=False)
+        elif "[STAGE_PLAN]" in last_user:
             op_ids = re.findall(r'"op_id":\s*"(ECO-\d+)"', last_user)
             payload = {
                 "approved_op_ids": op_ids,
                 "rejected_ops": [],
-                "engineering_diagnosis": "已完成确定性规则证据复核，批准所有合规且未锁定的自动 ECO 变更。",
+                "engineering_diagnosis": "已完成确定性规则与规格书证据复核，批准所有合规且未锁定的自动 ECO 变更。",
                 "manual_tradeoff_advice": ["对跨压域、LDO 压差及精密保护项均已拦截，建议按报告人工权衡。"],
             }
             text = json.dumps(payload, ensure_ascii=False)
         else:
-            text = "已完成 SchGuard-AI 闭环审查与事务级 ECO 复验，详见量化对照报告。"
+            text = "已完成 SchGuard-AI 闭环审查、按需规格学习与事务级 ECO 复验，详见量化对照报告。"
         return LlmResponse(
             text=text,
             model_reported=self.config.model,

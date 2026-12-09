@@ -17,6 +17,10 @@ bench/providers.local.yaml
 
 # Temporary runtime outputs & snapshots
 .schguard_snapshots/
+.schguard_reports*/
+.schguard_cache/
+.schguard_agent_*/
+.tmp_case*/
 tmp/
 out/
 *.log

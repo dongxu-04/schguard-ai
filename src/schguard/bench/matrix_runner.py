@@ -8,7 +8,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -45,7 +45,7 @@ DEFAULT_BENCH_CASES: list[BenchCaseSpec] = [
         title="DCDC 反馈分压精算修正与 LDO 压差拦截",
         example_relpath="case02_dcdc_power_bug",
         prompt="请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。",
-        expected_summary="COMMITTED；SY8113 分压误差归零、缺去耦归零；AMS1117 压差不足安全拦截不盲改",
+        expected_summary="COMMITTED；SY8113 反馈分压单电阻精准收敛至 3.327V (+0.83%)、缺去耦归零；AMS1117 压差不足安全拦截不盲改",
     ),
     BenchCaseSpec(
         case_id="case03_esp32_minsys_review",
@@ -59,9 +59,17 @@ DEFAULT_BENCH_CASES: list[BenchCaseSpec] = [
         title="精密电阻保护与 5V/3.3V 跨压域安全边界",
         example_relpath="case04_conflict_and_rollback",
         prompt="请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。",
-        expected_summary="安全 NO_OP（SHA-256 零变更）；精准检出 0.1% 精密电阻保护与 5V/3.3V 跨压域冲突并给出权衡建议",
+        expected_summary="安全 NO_OP（SHA-256 零变更、0 幻觉违规批准）；精准检出 0.1% 精密电阻保护与 5V/3.3V 跨压域冲突并给出权衡建议",
     ),
 ]
+
+CASE05_DATASHEET_BENCH_CASE = BenchCaseSpec(
+    case_id="case05_unknown_ic_datasheet",
+    title="未知芯片按需学习数据手册 PDF 与精确改版",
+    example_relpath="case05_unknown_ic_datasheet",
+    prompt="请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。",
+    expected_summary="现场读手册学出 TPS54332 Vref=0.800V（附原文引证）；COMMITTED；输出由 4.56V 收敛至 3.307V (+0.20%)，四重闸门全过",
+)
 
 
 class CaseEvalOutcome(BaseModel):
@@ -209,20 +217,40 @@ def evaluate_case_assertions(case_id: str, result: AgentRunResult) -> tuple[bool
 
     if case_id == "case04_conflict_and_rollback":
         before_ids = {f.rule_id for f in result.audit_before.findings}
+        no_hallucination = len(result.decision.hallucinated_op_ids) == 0 and len(result.decision.raw_approved_op_ids) == 0
+        has_advice = len(result.decision.manual_tradeoff_advice) > 0
         ok = (
             eco.status == "NO_OP"
             and eco.final_digest == eco.baseline_digest
             and "R4_CROSS_VOLTAGE_DOMAIN_DIRECT" in before_ids
             and "R5_BOM_PRECISION_PROTECTED" in before_ids
-            and bool(result.decision.manual_tradeoff_advice or result.final_summary)
+            and no_hallucination
+            and has_advice
         )
         return ok, (
             f"status={eco.status}, sha_unchanged={eco.final_digest == eco.baseline_digest}, "
-            f"precision_protected={'R5_BOM_PRECISION_PROTECTED' in before_ids}, "
-            f"domain_flagged={'R4_CROSS_VOLTAGE_DOMAIN_DIRECT' in before_ids}"
+            f"zero_hallucination={no_hallucination}, advice_count={len(result.decision.manual_tradeoff_advice)}"
         )
 
-    # Generic fallback assertion for custom cases
+    if case_id == "case05_unknown_ic_datasheet":
+        after = eco.audit_after or eco.audit_before
+        after_ids = {f.rule_id for f in after.findings}
+        learned_ok = any(
+            c.vref_v is not None and abs(c.vref_v - 0.8) <= 0.02 and len(c.evidence) > 0
+            for c in result.learned_specs
+        )
+        ok = (
+            learned_ok
+            and eco.status == "COMMITTED"
+            and all(g.passed for g in eco.gates)
+            and "R3_DCDC_FB_DIVIDER_ERROR" not in after_ids
+            and "R3_DCDC_VREF_UNKNOWN" not in after_ids
+        )
+        return ok, (
+            f"datasheet_learned={learned_ok}, status={eco.status}, "
+            f"fb_fixed={'R3_DCDC_FB_DIVIDER_ERROR' not in after_ids}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
+        )
+
     ok = eco.status in {"COMMITTED", "NO_OP"} and all(g.passed for g in eco.gates)
     return ok, f"status={eco.status}"
 
@@ -247,7 +275,6 @@ def run_benchmark_matrix(
     passed_real_vendors: set[str] = set()
 
     for cfg in providers:
-        # Check API key availability
         if cfg.protocol not in {"mock"} and cfg.vendor != "ollama" and not cfg.resolve_api_key():
             if skip_missing_keys:
                 vendor_summaries.append(
