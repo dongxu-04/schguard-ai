@@ -2,21 +2,43 @@
 
 from __future__ import annotations
 
+import re
+
 from schguard.core.ir import EcoActionHint, Finding, SchematicIR, Severity
+from schguard.core.knowledge import ChipKnowledgeStore
 
-_LEVEL_SHIFTER_HINTS = ("TXS01", "TXB01", "74LVC", "SN74", "LEVEL", "SHIFTER", "PCA9306", "MAX3232", "CH340")
-_TOLERANT_HINTS = ("5V TOLERANT", "5V_TOLERANT", "5V耐压", "FT")
+# Specific translator/isolator families (deliberately excludes generic 'SN74' logic ICs!)
+_LEVEL_SHIFTER_HINTS = (
+    "TXS01",
+    "TXB01",
+    "SN74LVC1T45",
+    "SN74LVC2T45",
+    "SN74LVC8T245",
+    "SN74AXC",
+    "SN74AVC",
+    "74LVC245",
+    "PCA9306",
+    "NVT200",
+    "LEVEL SHIFTER",
+    "LEVEL_SHIFTER",
+    "电平转换",
+    "ADUM",
+    "ISO7",
+    "MAX3232",
+    "CH340",
+)
+_TOLERANT_RE = re.compile(r"(?:\b5V[\s_-]*TOLERANT\b|5V耐压|耐压5V)", re.IGNORECASE)
 
 
-def check_r4_voltage_domain(ir: SchematicIR) -> list[Finding]:
+def check_r4_voltage_domain(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
     """Detect direct signal connections between ICs in incompatible supply voltage domains."""
+    store = knowledge or ChipKnowledgeStore()
     findings: list[Finding] = []
 
     for net_name, net in sorted(ir.nets.items()):
         if net.is_ground or net.is_power:
             continue
 
-        # Collect distinct IC domains directly wired onto this signal net
         domain_entries: list[tuple[str, float, str]] = []
         has_level_shifter = False
         for pref in net.pins:
@@ -27,7 +49,8 @@ def check_r4_voltage_domain(ir: SchematicIR) -> list[Finding]:
             if any(h in text for h in _LEVEL_SHIFTER_HINTS):
                 has_level_shifter = True
                 break
-            if any(h in text for h in _TOLERANT_HINTS):
+            spec = store.resolve_spec(comp)
+            if spec.io_5v_tolerant is True or _TOLERANT_RE.search(text):
                 continue
             v_sup = ir.component_supply_voltage(comp)
             if v_sup is not None and v_sup > 0:
@@ -75,7 +98,7 @@ def check_r4_voltage_domain(ir: SchematicIR) -> list[Finding]:
                             params={
                                 "option_a": f"在 {net_name} 间插入双向电平转换器（如 TXS0102 / N-MOS 电路）",
                                 "option_b": f"将高压域器件更换为支持 {v_min:g}V 供电或开漏输出的等效型号",
-                                "option_c": f"单向高压→低压信号可评估串联电阻分压（仅限低速信号）",
+                                "option_c": "单向高压→低压信号可评估串联电阻分压（仅限低速信号）",
                             },
                             reason="需要工程师根据信号方向、速率与 BOM 成本在三种方案间做权衡决策。",
                         )

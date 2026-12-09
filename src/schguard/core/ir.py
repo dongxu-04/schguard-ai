@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Any, Literal
 
@@ -10,12 +11,27 @@ from pydantic import BaseModel, Field
 from .units import (
     infer_rail_voltage,
     is_ground_net,
+    is_signal_like_net,
     normalize_footprint,
     parse_capacitance_farads,
+    parse_dielectric_rank,
+    parse_power_watts,
     parse_resistance_ohms,
     parse_tempco_ppm,
     parse_tolerance_pct,
+    parse_voltage_range,
+    parse_voltage_volts,
 )
+
+_RES_DES_RE = re.compile(r"^R(?:\d+|_)")
+_CAP_DES_RE = re.compile(r"^C(?:\d+|_)")
+_IND_DES_RE = re.compile(r"^L(?:\d+|_)")
+_LED_DES_RE = re.compile(r"^(?:LED|DS)(?:\d+|_|$)")
+_CONN_DES_RE = re.compile(r"^(?:J|P|CN|CON|USB|TYPEC)(?:\d+|_)")
+_DIODE_DES_RE = re.compile(r"^(?:D|TVS|ESD|ZD|CR)(?:\d+|_)")
+_TRANSISTOR_DES_RE = re.compile(r"^(?:Q|M)(?:\d+|_)")
+_IC_DES_RE = re.compile(r"^(?:U|IC|REG|MCU)(?:\d+|_)")
+_NON_GENERIC_DES_RE = re.compile(r"^(?:RT|RV|RN|RY|RL|CLK|CP|LS|LCD|Y|X|SW|KEY|BT|BAT|F|FB)\d+")
 
 
 class Severity(str, Enum):
@@ -58,6 +74,7 @@ class ComponentIR(BaseModel):
     x: float | None = None
     y: float | None = None
     rotation: float = 0.0
+    bbox: tuple[float, float, float, float] | None = None
     page_name: str = "P1"
     pins: dict[str, PinConnection] = Field(default_factory=dict)
     raw_props: dict[str, Any] = Field(default_factory=dict)
@@ -75,12 +92,73 @@ class ComponentIR(BaseModel):
         return self.jlc_part_class.strip().lower() in {"extended part", "extended", "extend", "扩展库"}
 
     @property
+    def is_two_pin(self) -> bool:
+        """Return True if the component is a standard 2-pin device (or pins unknown in offline mode)."""
+        return len(self.pins) in {0, 2}
+
+    @property
     def tolerance_pct(self) -> float | None:
         return parse_tolerance_pct(self.tolerance) or parse_tolerance_pct(self.description)
 
     @property
     def tempco_ppm(self) -> float | None:
         return parse_tempco_ppm(self.tempco) or parse_tempco_ppm(self.description)
+
+    @property
+    def voltage_rating_v(self) -> float | None:
+        """Rated voltage for capacitors/resistors from LCSC attributes or description."""
+        for key in ("Voltage Rated", "Voltage-Supply(Max)", "Overload Voltage (Max)", "Voltage Rating"):
+            v = parse_voltage_volts(self.raw_props.get(key))
+            if v is not None:
+                return v
+        return parse_voltage_volts(self.max_voltage) or parse_voltage_volts(self.description)
+
+    @property
+    def power_rating_w(self) -> float | None:
+        """Rated power dissipation in Watts for resistors/passives."""
+        return (
+            parse_power_watts(self.power)
+            or parse_power_watts(self.raw_props.get("Power(Watts)"))
+            or parse_power_watts(self.description)
+        )
+
+    @property
+    def dielectric_rank(self) -> tuple[str, int] | None:
+        """Capacitor dielectric code & grade rank (e.g., ('X7R', 3))."""
+        for key in ("Temperature Coefficient", "Dielectric", "Material"):
+            res = parse_dielectric_rank(self.raw_props.get(key))
+            if res is not None:
+                return res
+        return parse_dielectric_rank(self.tempco) or parse_dielectric_rank(self.description)
+
+    @property
+    def supply_range_v(self) -> tuple[float, float] | None:
+        """L1 embedded LCSC IC operating supply range (vmin, vmax) from 'Voltage - Supply'."""
+        raw = self.raw_props.get("Voltage - Supply") or self.raw_props.get("Supply Voltage")
+        return parse_voltage_range(raw)
+
+    @property
+    def max_supply_v(self) -> float | None:
+        """Single max supply voltage when LCSC specifies e.g. 'Voltage - Supply': '15V'."""
+        rng = self.supply_range_v
+        if rng is not None:
+            return rng[1]
+        raw = self.raw_props.get("Voltage - Supply") or self.raw_props.get("Supply Voltage")
+        return parse_voltage_volts(raw)
+
+    @property
+    def dropout_v(self) -> float | None:
+        """L1 embedded LCSC LDO dropout voltage from 'Voltage Dropout' (e.g. '1.1V@(800mA)')."""
+        raw = self.raw_props.get("Voltage Dropout") or self.raw_props.get("Dropout Voltage")
+        return parse_voltage_volts(raw)
+
+    @property
+    def output_voltage_v(self) -> float | None:
+        """L1 embedded LCSC fixed regulator output voltage from 'Output Voltage'."""
+        raw = self.raw_props.get("Output Voltage")
+        if not raw or str(raw).strip() in {"-", "可调", "Adjustable"}:
+            return None
+        return parse_voltage_volts(raw)
 
     @property
     def resistance_ohms(self) -> float | None:
@@ -100,27 +178,32 @@ class ComponentIR(BaseModel):
     ) -> Literal["resistor", "capacitor", "inductor", "ic", "connector", "diode", "led", "transistor", "other"]:
         des = self.designator.strip().upper()
         desc_all = f"{self.name} {self.mpn} {self.description}".lower()
-        if des.startswith("RN") or (des.startswith("R") and not des.startswith("REG")):
+        # Reject specialty prefixes (thermistors RT, varistors RV, arrays RN, relays RL/RY, crystals Y/CLK, buzzers LS)
+        if _NON_GENERIC_DES_RE.match(des):
+            return "other"
+        if _RES_DES_RE.match(des):
             return "resistor"
-        if des.startswith("C") and not des.startswith(("CN", "CON")):
+        if _CAP_DES_RE.match(des):
             return "capacitor"
-        if des.startswith("LED"):
+        if _LED_DES_RE.match(des):
             return "led"
-        if des.startswith("L") and not des.startswith("LED"):
+        if _IND_DES_RE.match(des):
             return "inductor"
-        if des.startswith(("J", "P", "CN", "CON", "USB", "TYPEC")):
+        if _CONN_DES_RE.match(des):
             return "connector"
-        if des.startswith(("D", "TVS", "ESD", "ZD")):
+        if _DIODE_DES_RE.match(des):
             return "diode"
-        if des.startswith(("Q", "M")):
+        if _TRANSISTOR_DES_RE.match(des):
             return "transistor"
-        if des.startswith(("U", "IC", "REG", "MCU")):
+        if _IC_DES_RE.match(des):
             return "ic"
+        if "排阻" in desc_all or "resistor array" in desc_all or "热敏" in desc_all or "压敏" in desc_all:
+            return "other"
         if "电阻" in desc_all or "resistor" in desc_all:
             return "resistor"
         if "电容" in desc_all or "capacitor" in desc_all:
             return "capacitor"
-        if "type-c" in desc_all or "usb" in desc_all and "连接器" in desc_all:
+        if "type-c" in desc_all or ("usb" in desc_all and "连接器" in desc_all):
             return "connector"
         return "other"
 
@@ -128,7 +211,7 @@ class ComponentIR(BaseModel):
         return {p.net for p in self.pins.values() if p.net}
 
     def find_pins_matching(self, *keywords: str) -> list[PinConnection]:
-        """Return pins whose name or number matches any keyword (case-insensitive substring)."""
+        """Return pins whose name matches any keyword (case-insensitive substring)."""
         out: list[PinConnection] = []
         kws = [k.upper() for k in keywords]
         for pin in self.pins.values():
@@ -159,8 +242,9 @@ class NetIR(BaseModel):
     @classmethod
     def from_name(cls, name: str, pins: list[NetPinRef] | None = None) -> NetIR:
         gnd = is_ground_net(name)
+        sig = is_signal_like_net(name)
         v = infer_rail_voltage(name)
-        pwr = (not gnd) and (
+        pwr = (not gnd) and (not sig) and (
             v is not None
             or any(
                 k in name.upper()
@@ -209,11 +293,58 @@ class SchematicIR(BaseModel):
 
     def other_net_of_two_pin(self, comp: ComponentIR, known_net: str) -> str | None:
         """For a 2-pin passive (R/C/L), return the net connected to its opposite pin."""
+        if len(comp.pins) != 2:
+            return None
         nets = [p.net for p in comp.pins.values() if p.net]
         for n in nets:
             if n != known_net:
                 return n
         return None
+
+    def preferred_ground_net(self) -> str:
+        """Return the schematic's actual primary ground net name (e.g. 'GND', 'DGND')."""
+        gnd_nets = [n for n in self.nets.values() if n.is_ground]
+        if not gnd_nets:
+            return "GND"
+        for exact in ("GND", "DGND", "PGND", "AGND", "VSS"):
+            for n in gnd_nets:
+                if n.name.upper() == exact:
+                    return n.name
+        gnd_nets.sort(key=lambda n: len(n.pins), reverse=True)
+        return gnd_nets[0].name
+
+    def preferred_power_rail(
+        self,
+        comp: ComponentIR | None = None,
+        fallback_voltage: float = 3.3,
+    ) -> tuple[str, float | None]:
+        """Resolve an actual positive supply rail name in this schematic (never blind hardcoding)."""
+        if comp is not None:
+            power_pin_kws = ("VCC", "VDD", "VIN", "VSYS", "PVDD", "AVDD", "DVDD", "IOVDD", "3V3", "5V")
+            comp_rails: list[tuple[float, str]] = []
+            for pin in comp.pins.values():
+                if not pin.net:
+                    continue
+                net = self.nets.get(pin.net)
+                if not net or net.is_ground or not net.is_power:
+                    continue
+                pname = pin.name.upper()
+                if any(k in pname for k in power_pin_kws) or pname in {"IN", "V+", "PWR"}:
+                    comp_rails.append((net.inferred_voltage or fallback_voltage, net.name))
+            if comp_rails:
+                comp_rails.sort(key=lambda x: x[0])
+                return comp_rails[0][1], comp_rails[0][0]
+
+        # Fallback: closest real power net in schematic to fallback_voltage
+        board_rails = [
+            (abs((n.inferred_voltage or fallback_voltage) - fallback_voltage), n.name, n.inferred_voltage)
+            for n in self.nets.values()
+            if n.is_power and not n.is_ground and n.inferred_voltage is not None and n.inferred_voltage > 0
+        ]
+        if board_rails:
+            board_rails.sort(key=lambda x: x[0])
+            return board_rails[0][1], board_rails[0][2]
+        return ("5V", 5.0) if fallback_voltage >= 4.5 else ("3V3", 3.3)
 
     def component_supply_voltage(self, comp: ComponentIR) -> float | None:
         """Infer an IC's supply voltage from its VCC/VDD/VIN/3V3/5V power pins."""
@@ -224,7 +355,7 @@ class SchematicIR(BaseModel):
                 continue
             pname = pin.name.upper()
             net = self.nets.get(pin.net)
-            if not net or net.is_ground:
+            if not net or net.is_ground or not net.is_power:
                 continue
             if net.inferred_voltage is not None and (
                 any(k in pname for k in power_pin_kws) or pname in {"IN", "V+", "PWR"}
@@ -232,7 +363,6 @@ class SchematicIR(BaseModel):
                 voltages.append(net.inferred_voltage)
         if voltages:
             return max(voltages)
-        # Fallback: inspect any power rail attached to the IC
         for pin in comp.pins.values():
             net = self.nets.get(pin.net)
             if net and net.is_power and net.inferred_voltage is not None:

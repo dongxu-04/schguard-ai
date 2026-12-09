@@ -1,8 +1,9 @@
-"""Dual-source schematic parser fusing .esch2 source records and JLCEDA JSON netlists."""
+"""Dual-source schematic parser fusing .esch2 source records (attrs + symbol BBOX) and JLCEDA netlists."""
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -20,17 +21,38 @@ def _safe_json_loads(raw: Any) -> Any:
     return raw
 
 
+def _compute_world_bbox(
+    local_bbox: list[float] | tuple[float, float, float, float] | None,
+    x: float | None,
+    y: float | None,
+    rotation_deg: float = 0.0,
+) -> tuple[float, float, float, float] | None:
+    """Transform a symbol-local BBOX [minx, miny, maxx, maxy] into world-space AABB."""
+    if not local_bbox or len(local_bbox) != 4 or x is None or y is None:
+        return None
+    x0, y0, x1, y1 = [float(v) for v in local_bbox]
+    rad = math.radians(rotation_deg % 360.0)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    corners = [(x0, y0), (x0, y1), (x1, y0), (x1, y1)]
+    wx = [x + cx * cos_a - cy * sin_a for cx, cy in corners]
+    wy = [y + cx * sin_a + cy * cos_a for cx, cy in corners]
+    return (round(min(wx), 2), round(min(wy), 2), round(max(wx), 2), round(max(wy), 2))
+
+
 def parse_esch2_components(esch2_path: Path) -> list[dict[str, Any]]:
     """Parse live electrical COMPONENT records from a local .esch2 file.
 
     Handles:
     - Multi-document stream (`DOCHEAD` for `DEVICE`, `SYMBOL`, `FOOTPRINT`, `SCH_PAGE`)
+    - Extracting symbol `PART` `BBOX` geometry for exact world-space AABB collision checks
     - Inheriting default device attributes from embedded `DEVICE` documents when `SCH_PAGE`
       `ATTR` records have `value: null`
     - Applying tombstone deletions (records with empty body after `||`)
     - Filtering non-electrical drawing frames (e.g. `Drawing-Symbol_A4`)
     """
     device_metas: dict[str, dict[str, Any]] = {}
+    part_bboxes: dict[str, list[float]] = {}
     components: dict[str, dict[str, Any]] = {}
     attrs: dict[str, dict[str, Any]] = {}
 
@@ -78,7 +100,11 @@ def parse_esch2_components(esch2_path: Path) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
 
-        if cur_doc_type == "DEVICE" and rec_type == "META" and cur_doc_uuid:
+        if cur_doc_type == "SYMBOL" and rec_type == "PART" and rec_id:
+            bbox_raw = body.get("BBOX")
+            if isinstance(bbox_raw, list) and len(bbox_raw) == 4:
+                part_bboxes[str(rec_id)] = [float(v) for v in bbox_raw]
+        elif cur_doc_type == "DEVICE" and rec_type == "META" and cur_doc_uuid:
             device_metas[cur_doc_uuid] = body
         elif cur_doc_type == "SCH_PAGE":
             if rec_type == "META":
@@ -128,14 +154,21 @@ def parse_esch2_components(esch2_path: Path) -> list[dict[str, Any]]:
         if not designator and str(merged_props.get("Add into BOM", "")).lower() == "no":
             continue
 
+        cx = cbody.get("x")
+        cy = cbody.get("y")
+        rot = float(cbody.get("rotation") or 0.0)
+        part_id = str(cbody.get("partId") or "")
+        world_bbox = _compute_world_bbox(part_bboxes.get(part_id), cx, cy, rot)
+
         results.append(
             {
                 "primitive_id": comp_id,
                 "unique_id": str(merged_props.get("Unique ID") or ""),
                 "designator": designator,
-                "x": cbody.get("x"),
-                "y": cbody.get("y"),
-                "rotation": float(cbody.get("rotation") or 0.0),
+                "x": cx,
+                "y": cy,
+                "rotation": rot,
+                "bbox": world_bbox,
                 "page_name": page_title,
                 "props": merged_props,
             }
@@ -149,48 +182,56 @@ def _build_component_from_props(
     pins: dict[str, PinConnection],
     overlay: dict[str, Any] | None = None,
 ) -> ComponentIR:
-    des = str(props.get("Designator") or (overlay or {}).get("designator") or unique_id).strip()
+    # Merge overlay .esch2 DEVICE props beneath netlist props so rich LCSC attributes
+    # (e.g. Voltage - Supply, Voltage Dropout, Output Voltage) are never lost
+    merged_props: dict[str, Any] = {}
+    if overlay and isinstance(overlay.get("props"), dict):
+        merged_props.update(overlay["props"])
+    merged_props.update(props)
+
+    des = str(merged_props.get("Designator") or (overlay or {}).get("designator") or unique_id).strip()
     name = str(
-        props.get("DeviceName")
-        or props.get("Manufacturer Part")
-        or props.get("LCSC Part Name")
-        or props.get("Name")
+        merged_props.get("DeviceName")
+        or merged_props.get("Manufacturer Part")
+        or merged_props.get("LCSC Part Name")
+        or merged_props.get("Name")
         or ""
     ).strip()
-    val = str(props.get("Value") or "").strip()
-    if not val and props.get("Name") and not str(props.get("Name")).startswith("="):
-        val = str(props.get("Name")).strip()
+    val = str(merged_props.get("Value") or "").strip()
+    if not val and merged_props.get("Name") and not str(merged_props.get("Name")).startswith("="):
+        val = str(merged_props.get("Name")).strip()
 
-    add_bom_raw = str(props.get("Add into BOM", "yes")).strip().lower()
+    add_bom_raw = str(merged_props.get("Add into BOM", "yes")).strip().lower()
     return ComponentIR(
         unique_id=unique_id,
         primitive_id=str((overlay or {}).get("primitive_id") or ""),
         designator=des,
         name=name,
         value=val,
-        lcsc_id=str(props.get("Supplier Part") or props.get("supplierId") or "").strip(),
-        mpn=str(props.get("Manufacturer Part") or props.get("DeviceName") or "").strip(),
-        manufacturer=str(props.get("Manufacturer") or "").strip(),
-        footprint=str(props.get("Supplier Footprint") or props.get("FootprintName") or "").strip(),
-        jlc_part_class=str(props.get("JLCPCB Part Class") or "Unknown").strip(),
-        tolerance=str(props.get("Tolerance") or "").strip(),
-        tempco=str(props.get("Temperature Coefficient") or "").strip(),
-        power=str(props.get("Power(Watts)") or "").strip(),
+        lcsc_id=str(merged_props.get("Supplier Part") or merged_props.get("supplierId") or "").strip(),
+        mpn=str(merged_props.get("Manufacturer Part") or merged_props.get("DeviceName") or "").strip(),
+        manufacturer=str(merged_props.get("Manufacturer") or "").strip(),
+        footprint=str(merged_props.get("Supplier Footprint") or merged_props.get("FootprintName") or "").strip(),
+        jlc_part_class=str(merged_props.get("JLCPCB Part Class") or "Unknown").strip(),
+        tolerance=str(merged_props.get("Tolerance") or "").strip(),
+        tempco=str(merged_props.get("Temperature Coefficient") or "").strip(),
+        power=str(merged_props.get("Power(Watts)") or "").strip(),
         max_voltage=str(
-            props.get("Voltage-Supply(Max)")
-            or props.get("Overload Voltage (Max)")
-            or props.get("Voltage Rated")
+            merged_props.get("Voltage Rated")
+            or merged_props.get("Voltage-Supply(Max)")
+            or merged_props.get("Overload Voltage (Max)")
             or ""
         ).strip(),
-        description=str(props.get("Description") or "").strip(),
-        datasheet_url=str(props.get("Datasheet") or "").strip(),
+        description=str(merged_props.get("Description") or "").strip(),
+        datasheet_url=str(merged_props.get("Datasheet") or "").strip(),
         add_into_bom=add_bom_raw not in {"no", "false", "0"},
         x=(overlay or {}).get("x"),
         y=(overlay or {}).get("y"),
         rotation=float((overlay or {}).get("rotation") or 0.0),
+        bbox=(overlay or {}).get("bbox"),
         page_name=str((overlay or {}).get("page_name") or "P1"),
         pins=pins,
-        raw_props=dict(props),
+        raw_props=merged_props,
     )
 
 
@@ -260,7 +301,7 @@ def build_ir_from_netlist(
 
 
 def load_esch2_overlays(project_dir: Path) -> list[dict[str, Any]]:
-    """Scan all .esch2 files inside a local .eprj3 project folder for geometry & primitiveId overlays."""
+    """Scan all .esch2 files inside a local .eprj3 project folder for geometry, BBOX & attrs overlays."""
     overlays: list[dict[str, Any]] = []
     sch_root = project_dir / "sch"
     if not sch_root.is_dir():

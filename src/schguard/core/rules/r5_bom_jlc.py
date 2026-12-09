@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
+from schguard.core.knowledge import ChipKnowledgeStore
 from schguard.core.units import format_ohms
 
 _COMMON_SMD_FOOTPRINTS = {"0402", "0603", "0805", "1206"}
@@ -38,14 +39,17 @@ def _precision_protection_reason(comp: ComponentIR) -> str | None:
     return None
 
 
-def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
+def check_r5_bom_jlc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
     """Scan BOM for missing LCSC IDs and replaceable JLCPCB Extended Parts while protecting precision specs."""
+    del knowledge
     findings: list[Finding] = []
     seen_extended_lcsc: set[str] = set()
 
     for comp in ir.components:
         if not comp.add_into_bom:
             continue
+
+        comp_nets = sorted(comp.pin_nets())
 
         if not comp.lcsc_id:
             findings.append(
@@ -58,6 +62,7 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
                         f"{comp.designator} 纳入了 BOM 但未填写 Supplier Part (C编号)，提交嘉立创 SMT 贴片时将无法自动匹配物料。"
                     ),
                     component_designators=[comp.designator],
+                    net_names=comp_nets,
                     evidence={"designator": comp.designator, "name": comp.name, "footprint": comp.footprint},
                     auto_fixable=False,
                 )
@@ -67,7 +72,7 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
         if not comp.is_extended_part:
             continue
 
-        if comp.category not in {"resistor", "capacitor"}:
+        if comp.category not in {"resistor", "capacitor"} or not comp.is_two_pin:
             continue
 
         fp = comp.normalized_footprint
@@ -87,6 +92,7 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
                         "禁止自动降级替换为普通 1%/5% 基础库物料，以保障采样精度与温漂指标。"
                     ),
                     component_designators=[comp.designator],
+                    net_names=comp_nets,
                     evidence={
                         "designator": comp.designator,
                         "lcsc_id": comp.lcsc_id,
@@ -116,6 +122,7 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
             else comp.value
         )
         search_wd = f"{val_label} {fp} basic".strip()
+        diel = comp.dielectric_rank
         findings.append(
             Finding(
                 rule_id="R5_BOM_EXTENDED_TO_BASIC",
@@ -124,9 +131,10 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
                 title=f"通用扩展库物料 {comp.designator} ({comp.lcsc_id}, {val_label} {fp}) 可等效替换为嘉立创基础库",
                 description=(
                     f"{comp.designator} 当前为常规封装 {fp} 的扩展库通用{'电阻' if comp.category == 'resistor' else '电容'}，"
-                    "在不降低阻容值、封装、精度与耐压规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。"
+                    "在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。"
                 ),
                 component_designators=[comp.designator],
+                net_names=comp_nets,
                 evidence={
                     "designator": comp.designator,
                     "lcsc_id": comp.lcsc_id,
@@ -134,7 +142,10 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
                     "value": val_label,
                     "footprint": fp,
                     "tolerance_pct": comp.tolerance_pct,
-                    "max_voltage": comp.max_voltage,
+                    "voltage_rating_v": comp.voltage_rating_v,
+                    "power_rating_w": comp.power_rating_w,
+                    "dielectric": diel[0] if diel else "",
+                    "connected_nets": comp_nets,
                     "estimated_smt_fee_saved_cny": est_fee_saved,
                 },
                 auto_fixable=True,
@@ -149,6 +160,10 @@ def check_r5_bom_jlc(ir: SchematicIR) -> list[Finding]:
                             "ohms": comp.resistance_ohms,
                             "farads": comp.capacitance_farads,
                             "min_tolerance_pct": comp.tolerance_pct,
+                            "min_voltage_v": comp.voltage_rating_v,
+                            "min_power_w": comp.power_rating_w,
+                            "min_dielectric_rank": diel[1] if diel else None,
+                            "connected_nets": comp_nets,
                         },
                         reason=f"检索 {search_wd} 电气不降级基础库物料并原地 replace {comp.designator}。",
                     )

@@ -1,8 +1,9 @@
-"""R1: USB Type-C interface checks (CC1/CC2 5.1k pull-down, shared-CC anti-pattern, VBUS protection)."""
+"""R1: USB Type-C interface checks (CC1/CC2 5.1k pull-down, DFP skip, shared-CC, VBUS protection)."""
 
 from __future__ import annotations
 
 from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
+from schguard.core.knowledge import ChipKnowledgeStore
 from schguard.core.units import format_ohms, is_ground_net
 
 _PD_CONTROLLER_HINTS = ("CH224", "FUSB302", "TPS6598", "IP2721", "STUSB4500", "LDR6328", "CYPD", "TUSB320")
@@ -27,9 +28,26 @@ def _has_pd_controller_on_net(ir: SchematicIR, net_name: str) -> bool:
     return False
 
 
-def check_r1_usbc(ir: SchematicIR) -> list[Finding]:
+def _has_dfp_pullup_on_net(ir: SchematicIR, net_name: str) -> bool:
+    """Detect Host/DFP Rp pull-up resistor to positive power rail on CC pin."""
+    for peer in ir.components_on_net(net_name):
+        if peer.category != "resistor":
+            continue
+        other = ir.other_net_of_two_pin(peer, net_name)
+        if not other:
+            continue
+        other_net = ir.nets.get(other)
+        if other_net and other_net.is_power and not other_net.is_ground:
+            return True
+    return False
+
+
+def check_r1_usbc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
     """Audit USB Type-C connectors for missing/invalid 5.1k CC pull-downs and VBUS protection."""
+    del knowledge
     findings: list[Finding] = []
+    gnd_net = ir.preferred_ground_net()
+
     for comp in ir.components:
         if not _is_typec_connector(comp):
             continue
@@ -71,6 +89,7 @@ def check_r1_usbc(ir: SchematicIR) -> list[Finding]:
         # Check each CC pin independently
         for cc_label, cc_net in (("CC1", cc1_net), ("CC2", cc2_net)):
             if not cc_net:
+                target_net = f"USB_{cc_label}"
                 findings.append(
                     Finding(
                         rule_id="R1_USBC_CC_MISSING_PULLDOWN",
@@ -78,26 +97,27 @@ def check_r1_usbc(ir: SchematicIR) -> list[Finding]:
                         severity=Severity.CRITICAL,
                         title=f"{comp.designator} 的 {cc_label} 引脚悬空，缺失 5.1kΩ 下拉电阻",
                         description=(
-                            f"Type-C 器件 {comp.designator} 的 {cc_label} 引脚未连接 5.1kΩ 下拉电阻到 GND，"
+                            f"Type-C 器件 {comp.designator} 的 {cc_label} 引脚完全悬空未接 5.1kΩ 下拉电阻到 {gnd_net}，"
                             "使用双头 Type-C (C-to-C) 供电线时充电头无法识别受电设备（UFP），将完全无 5V VBUS 输出。"
                         ),
                         component_designators=[comp.designator],
-                        net_names=[f"USB_{cc_label}"],
-                        evidence={"connector": comp.designator, "pin": cc_label, "net": ""},
+                        net_names=[target_net],
+                        evidence={"connector": comp.designator, "pin": cc_label, "net": "", "pin_missing_net": True},
                         auto_fixable=True,
                         suggested_actions=[
                             EcoActionHint(
                                 action_type="add_pull_resistor",
                                 target_designator=comp.designator,
-                                target_net=f"USB_{cc_label}",
+                                target_net=target_net,
                                 params={
                                     "pin_name": cc_label,
+                                    "pin_missing_net": True,
                                     "ohms": 5100.0,
-                                    "rail": "GND",
+                                    "rail": gnd_net,
                                     "footprint": "0603",
                                     "preferred_lcsc": "C23186",
                                 },
-                                reason=f"为 {comp.designator}.{cc_label} 补全 5.1kΩ 基础库下拉电阻至 GND。",
+                                reason=f"从 {comp.designator}.{cc_label} 引出网络 {target_net} 并补全 5.1kΩ 基础库下拉电阻至 {gnd_net}。",
                             )
                         ],
                     )
@@ -107,7 +127,10 @@ def check_r1_usbc(ir: SchematicIR) -> list[Finding]:
             if _has_pd_controller_on_net(ir, cc_net):
                 continue
 
-            # Inspect resistors bridging cc_net <-> GND
+            # Skip UFP pull-down requirement if this port is configured as a DFP/Source with Rp pull-up
+            if _has_dfp_pullup_on_net(ir, cc_net):
+                continue
+
             gnd_resistors: list[ComponentIR] = []
             for peer in ir.components_on_net(cc_net):
                 if peer.category != "resistor":
@@ -124,7 +147,7 @@ def check_r1_usbc(ir: SchematicIR) -> list[Finding]:
                         severity=Severity.CRITICAL,
                         title=f"{comp.designator} 的 {cc_label} 网络 ({cc_net}) 缺失 5.1kΩ 下拉电阻",
                         description=(
-                            f"网络 {cc_net} 未检测到接至 GND 的 5.1kΩ 下拉电阻，使用 C-to-C 充电线将无法触发供电。"
+                            f"网络 {cc_net} 未检测到接至 {gnd_net} 的 5.1kΩ 下拉电阻，使用 C-to-C 充电线将无法触发供电。"
                         ),
                         component_designators=[comp.designator],
                         net_names=[cc_net],
@@ -137,12 +160,13 @@ def check_r1_usbc(ir: SchematicIR) -> list[Finding]:
                                 target_net=cc_net,
                                 params={
                                     "pin_name": cc_label,
+                                    "pin_missing_net": False,
                                     "ohms": 5100.0,
-                                    "rail": "GND",
+                                    "rail": gnd_net,
                                     "footprint": "0603",
                                     "preferred_lcsc": "C23186",
                                 },
-                                reason=f"在 {cc_net} 与 GND 间补全 5.1kΩ (C23186) 下拉电阻。",
+                                reason=f"在 {cc_net} 与 {gnd_net} 间补全 5.1kΩ (C23186) 下拉电阻。",
                             )
                         ],
                     )

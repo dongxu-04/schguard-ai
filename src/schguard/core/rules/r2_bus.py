@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from schguard.core.ir import ComponentIR, EcoActionHint, Finding, NetIR, SchematicIR, Severity
+from schguard.core.knowledge import ChipKnowledgeStore
 from schguard.core.units import format_ohms
 
 _I2C_NET_RE = re.compile(r"(?:^|[_\-/])(I2C\d*|IIC\d*|SDA\d*|SCL\d*)(?:$|[_\-/])", re.IGNORECASE)
@@ -37,15 +38,12 @@ def _pick_target_logic_rail(ir: SchematicIR, net: NetIR) -> tuple[str, float | N
     if candidates:
         candidates.sort(key=lambda x: x[0])
         return candidates[0][1], candidates[0][0]
-    # Fallback to common 3.3V rail in schematic
-    for nname, nobj in ir.nets.items():
-        if nobj.is_power and nobj.inferred_voltage is not None and 3.0 <= nobj.inferred_voltage <= 3.6:
-            return nname, nobj.inferred_voltage
-    return "3V3", 3.3
+    return ir.preferred_power_rail(fallback_voltage=3.3)
 
 
-def check_r2_bus(ir: SchematicIR) -> list[Finding]:
+def check_r2_bus(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
     """Audit I2C pull-up presence/range/domain and detect UART TX-TX / RX-RX direct miswires."""
+    del knowledge
     findings: list[Finding] = []
 
     for net_name, net in sorted(ir.nets.items()):
@@ -128,7 +126,6 @@ def check_r2_bus(ir: SchematicIR) -> list[Finding]:
                         )
                     )
 
-                # Check pull-up voltage domain vs attached IC supplies
                 if rail_net.inferred_voltage is not None and target_v is not None:
                     if rail_net.inferred_voltage > target_v + 0.4:
                         findings.append(
@@ -162,7 +159,7 @@ def check_r2_bus(ir: SchematicIR) -> list[Finding]:
                             )
                         )
 
-        # --- UART TX-TX / RX-RX miswire detection ---
+        # --- UART TX-TX / RX-RX miswire detection (honest manual tradeoff) ---
         if net.is_ground or net.is_power:
             continue
         tx_ics: list[str] = []
@@ -192,13 +189,14 @@ def check_r2_bus(ir: SchematicIR) -> list[Finding]:
                     component_designators=des_list,
                     net_names=[net_name],
                     evidence={"net": net_name, "tx_pins": tx_ics},
-                    auto_fixable=True,
+                    auto_fixable=False,
+                    blocked_reason="UART 交叉互换需工程师确认哪一端命名基准正确及对应 RX 网络位置，严禁盲目重命名网络。",
                     suggested_actions=[
                         EcoActionHint(
-                            action_type="swap_net_labels",
+                            action_type="manual_tradeoff",
                             target_net=net_name,
                             params={"pins": tx_ics},
-                            reason="将一端 UART TX 与对应 RX 网络标签交叉互换。",
+                            reason="核对芯片引脚定义，将一端 UART TX 与对应 RX 网络标签交叉互换。",
                         )
                     ],
                 )
@@ -217,13 +215,14 @@ def check_r2_bus(ir: SchematicIR) -> list[Finding]:
                     component_designators=des_list,
                     net_names=[net_name],
                     evidence={"net": net_name, "rx_pins": rx_ics},
-                    auto_fixable=True,
+                    auto_fixable=False,
+                    blocked_reason="UART 交叉互换需工程师确认哪一端命名基准正确及对应 TX 网络位置，严禁盲目重命名网络。",
                     suggested_actions=[
                         EcoActionHint(
-                            action_type="swap_net_labels",
+                            action_type="manual_tradeoff",
                             target_net=net_name,
                             params={"pins": rx_ics},
-                            reason="将一端 UART RX 与对应 TX 网络标签交叉互换。",
+                            reason="核对芯片引脚定义，将一端 UART RX 与对应 TX 网络标签交叉互换。",
                         )
                     ],
                 )

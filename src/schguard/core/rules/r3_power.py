@@ -1,83 +1,14 @@
-"""R3: Power-tree checks (DCDC FB divider math, LDO dropout margin, and decoupling capacitors)."""
+"""R3: Power-tree checks (datasheet/L1-grounded DCDC FB math, LDO dropout, IC supply range, decoupling)."""
 
 from __future__ import annotations
 
 from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
-from schguard.core.units import format_ohms, is_ground_net, solve_feedback_divider
+from schguard.core.knowledge import CURATED_DCDC_VREF, CURATED_LDO_DROPOUT, ChipKnowledgeStore
+from schguard.core.units import format_ohms, is_ground_net, solve_optimal_feedback_fix
 
-# Well-known regulator feedback reference voltages (Vref in Volts)
-KNOWN_DCDC_VREF: dict[str, float] = {
-    "SY8089": 0.6,
-    "SY8088": 0.6,
-    "SY8113": 0.6,
-    "SY8120": 0.6,
-    "MT3608": 0.6,
-    "MT2492": 0.6,
-    "TLV62569": 0.6,
-    "TPS54302": 0.6,
-    "RY8411": 0.6,
-    "ETA1471": 0.6,
-    "JW5026": 0.6,
-    "JW5068": 0.6,
-    "TPS562201": 0.768,
-    "TPS563201": 0.768,
-    "TPS563200": 0.765,
-    "MP2359": 0.81,
-    "MP1584": 0.8,
-    "MP2307": 0.925,
-    "MP2315": 0.8,
-    "MP1470": 0.8,
-    "TPS54331": 0.8,
-    "TPS5430": 1.221,
-    "LM2596": 1.23,
-    "LM2576": 1.23,
-    "XL1509": 1.23,
-    "XL4015": 1.25,
-    "AMS1117-ADJ": 1.25,
-    "LM317": 1.25,
-}
-
-# Minimum dropout voltage (Volts) for common linear regulators
-KNOWN_LDO_DROPOUT: dict[str, float] = {
-    "AMS1117": 1.1,
-    "LM1117": 1.1,
-    "7805": 2.0,
-    "LM7805": 2.0,
-    "L7805": 2.0,
-    "LM317": 1.7,
-    "ME6211": 0.3,
-    "XC6206": 0.35,
-    "RT9013": 0.3,
-    "AP2112": 0.3,
-    "TPS736": 0.2,
-}
-
-
-def _lookup_vref(comp: ComponentIR) -> float | None:
-    # Explicit override via component attribute if provided
-    for key in ("Vref", "VREF", "FB_Vref"):
-        raw = comp.raw_props.get(key)
-        if raw is not None:
-            try:
-                return float(str(raw).upper().replace("V", "").strip())
-            except ValueError:
-                pass
-    text = f"{comp.name} {comp.mpn} {comp.value} {comp.description}".upper()
-    for model, vref in KNOWN_DCDC_VREF.items():
-        if model in text:
-            return vref
-    # Generic fallback for adjustable switching regulators with FB pin
-    if any(k in text for k in ("BUCK", "DCDC", "DC-DC", "降压", "升压", "SWITCH")):
-        return 0.6
-    return None
-
-
-def _lookup_ldo_dropout(comp: ComponentIR) -> tuple[str, float] | None:
-    text = f"{comp.name} {comp.mpn} {comp.value} {comp.description}".upper()
-    for model, drop in KNOWN_LDO_DROPOUT.items():
-        if model in text:
-            return model, drop
-    return None
+# Backward-compatible aliases
+KNOWN_DCDC_VREF = {k: v[0] for k, v in CURATED_DCDC_VREF.items()}
+KNOWN_LDO_DROPOUT = dict(CURATED_LDO_DROPOUT)
 
 
 def _has_decoupling_cap(ir: SchematicIR, rail_net_name: str) -> bool:
@@ -90,20 +21,23 @@ def _has_decoupling_cap(ir: SchematicIR, rail_net_name: str) -> bool:
     return False
 
 
-def check_r3_power(ir: SchematicIR) -> list[Finding]:
-    """Audit DCDC FB feedback divider math, LDO dropout margin, and rail decoupling capacitors."""
+def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
+    """Audit DCDC FB divider math, LDO dropout margin, IC supply limits, and rail decoupling caps."""
+    store = knowledge or ChipKnowledgeStore()
     findings: list[Finding] = []
     checked_decouple_rails: set[str] = set()
+    gnd_net = ir.preferred_ground_net()
 
     for comp in ir.components:
         if comp.category != "ic":
             continue
 
-        # --- 1. DCDC / Regulator FB feedback divider math ---
-        fb_pins = [p for p in comp.pins.values() if p.name.upper() in {"FB", "VFB", "ADJ", "FEEDBACK"}]
+        spec = store.resolve_spec(comp)
+
+        # --- 1. DCDC / Regulator FB feedback divider math (zero blind Vref guessing) ---
+        fb_pins = [p for p in comp.pins.values() if p.name.upper() in {"FB", "VFB", "ADJ", "FEEDBACK", "VSENSE"}]
         if fb_pins and fb_pins[0].net:
             fb_net = fb_pins[0].net
-            vref = _lookup_vref(comp)
             r_top: ComponentIR | None = None
             r_bot: ComponentIR | None = None
             vout_net_name = ""
@@ -122,17 +56,72 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                         r_top = peer
                         vout_net_name = other
 
-            if vref and r_top and r_bot and r_top.resistance_ohms and r_bot.resistance_ohms and vout_net_name:
+            if r_top and r_bot and r_top.resistance_ohms and r_bot.resistance_ohms and vout_net_name:
                 vout_net = ir.nets.get(vout_net_name)
                 vtarget = vout_net.inferred_voltage if vout_net else None
-                if vtarget and vtarget > vref:
+
+                if spec.vref_v is None:
+                    # NEVER blindly guess Vref = 0.6V! Request datasheet learning or user confirmation.
+                    findings.append(
+                        Finding(
+                            rule_id="R3_DCDC_VREF_UNKNOWN",
+                            rule_group="R3_POWER",
+                            severity=Severity.INFO,
+                            title=(
+                                f"稳压器 {comp.designator} ({comp.mpn or comp.name}) 未收录基准电压 Vref，"
+                                "需学习芯片数据手册后核算分压"
+                            ),
+                            description=(
+                                f"检测到 {comp.designator} 存在反馈分压网络 ({r_top.designator}={format_ohms(r_top.resistance_ohms)}, "
+                                f"{r_bot.designator}={format_ohms(r_bot.resistance_ohms)}, 目标轨 {vout_net_name})，"
+                                "但内置知识库及 .esch2 属性均未收录其官方 Vref。为杜绝盲猜参数改坏电源，"
+                                "请将芯片数据手册 PDF/文本放入工程 datasheets/ 目录并运行 schguard agent 自动学习。"
+                            ),
+                            component_designators=[comp.designator, r_top.designator, r_bot.designator],
+                            net_names=[vout_net_name, fb_net],
+                            evidence={
+                                "regulator": comp.designator,
+                                "mpn": comp.mpn or comp.name,
+                                "lcsc_id": comp.lcsc_id,
+                                "datasheet_url": comp.datasheet_url,
+                                "r_top_designator": r_top.designator,
+                                "r_top_ohms": r_top.resistance_ohms,
+                                "r_bot_designator": r_bot.designator,
+                                "r_bot_ohms": r_bot.resistance_ohms,
+                                "vout_target": vtarget,
+                                "needs_datasheet": True,
+                            },
+                            auto_fixable=False,
+                            blocked_reason="缺失官方 Vref 基准参数，严禁盲猜自动改阻；提供数据手册后即可自动学习并精确修复。",
+                        )
+                    )
+                elif vtarget and vtarget > spec.vref_v:
+                    vref = spec.vref_v
                     vcalc = vref * (1.0 + r_top.resistance_ohms / r_bot.resistance_ohms)
                     rel_err = (vcalc - vtarget) / vtarget
                     if abs(rel_err) > 0.05:
-                        rec_rtop, rec_rbot, rec_vout = solve_feedback_divider(
-                            vref, vtarget, r_bot_fixed=r_bot.resistance_ohms
+                        fix_plan = solve_optimal_feedback_fix(
+                            vref,
+                            vtarget,
+                            r_top_cur=r_top.resistance_ohms,
+                            r_bot_cur=r_bot.resistance_ohms,
                         )
-                        rec_err_pct = round(((rec_vout - vtarget) / vtarget) * 100.0, 2)
+                        if fix_plan.target_role == "top":
+                            target_res = r_top
+                            target_ohms = fix_plan.r_top_ohms
+                            kept_desc = f"{r_bot.designator}={format_ohms(fix_plan.r_bot_ohms)}"
+                            role_cn = "上分压电阻"
+                        else:
+                            target_res = r_bot
+                            target_ohms = fix_plan.r_bot_ohms
+                            kept_desc = f"{r_top.designator}={format_ohms(fix_plan.r_top_ohms)}"
+                            role_cn = "下分压电阻"
+
+                        vref_ev = [
+                            {"source": e.source, "page": e.page, "quote": e.quote}
+                            for e in spec.evidence
+                            if e.quote
+                        ]
                         findings.append(
                             Finding(
                                 rule_id="R3_DCDC_FB_DIVIDER_ERROR",
@@ -144,7 +133,7 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                                 ),
                                 description=(
                                     f"根据 Vout = Vref × (1 + R_top / R_bot)，"
-                                    f"取 Vref={vref}V、{r_top.designator}={format_ohms(r_top.resistance_ohms)}、"
+                                    f"依据规格 Vref={vref}V、{r_top.designator}={format_ohms(r_top.resistance_ohms)}、"
                                     f"{r_bot.designator}={format_ohms(r_bot.resistance_ohms)}，"
                                     f"理论输出为 {vcalc:.3f}V，相对目标 {vtarget:.2f}V 偏差 {rel_err * 100:+.1f}%（超 ±5% 阈值），"
                                     f"将导致后级器件过压烧毁或欠压无法启动。"
@@ -154,6 +143,8 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                                 evidence={
                                     "regulator": comp.designator,
                                     "vref": vref,
+                                    "vref_source": spec.primary_source,
+                                    "vref_evidence": vref_ev[:2],
                                     "r_top_designator": r_top.designator,
                                     "r_top_ohms": r_top.resistance_ohms,
                                     "r_bot_designator": r_bot.designator,
@@ -161,70 +152,73 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                                     "vout_target": vtarget,
                                     "vout_calculated": round(vcalc, 4),
                                     "error_pct": round(rel_err * 100.0, 2),
-                                    "recommended_r_top_ohms": rec_rtop,
-                                    "recommended_vout": rec_vout,
-                                    "recommended_error_pct": rec_err_pct,
+                                    "recommended_target_role": fix_plan.target_role,
+                                    "recommended_target_designator": target_res.designator,
+                                    "recommended_target_ohms": target_ohms,
+                                    "recommended_r_top_ohms": fix_plan.r_top_ohms,
+                                    "recommended_r_bot_ohms": fix_plan.r_bot_ohms,
+                                    "recommended_vout": fix_plan.vout_calc,
+                                    "recommended_error_pct": fix_plan.rel_err_pct,
                                 },
                                 auto_fixable=True,
                                 suggested_actions=[
                                     EcoActionHint(
                                         action_type="update_resistor_value",
-                                        target_designator=r_top.designator,
+                                        target_designator=target_res.designator,
                                         target_net=fb_net,
                                         params={
-                                            "target_ohms": rec_rtop,
-                                            "footprint": r_top.normalized_footprint or "0603",
-                                            "expected_vout": rec_vout,
+                                            "target_ohms": target_ohms,
+                                            "footprint": target_res.normalized_footprint or "0603",
+                                            "expected_vout": fix_plan.vout_calc,
                                         },
                                         reason=(
-                                            f"保持 {r_bot.designator}={format_ohms(rec_rbot)} 不变，"
-                                            f"将上分压电阻 {r_top.designator} 修正为 {format_ohms(rec_rtop)}，"
-                                            f"输出收敛至 {rec_vout:.3f}V ({rec_err_pct:+.2f}%)。"
+                                            f"保持 {kept_desc} 不变，"
+                                            f"将{role_cn} {target_res.designator} 修正为 {format_ohms(target_ohms)}，"
+                                            f"输出收敛至 {fix_plan.vout_calc:.3f}V ({fix_plan.rel_err_pct:+.2f}%)。"
                                         ),
                                     )
                                 ],
                             )
                         )
 
-                    # Also verify output decoupling cap on this regulator rail
-                    if vout_net_name not in checked_decouple_rails:
-                        checked_decouple_rails.add(vout_net_name)
-                        if not _has_decoupling_cap(ir, vout_net_name):
-                            findings.append(
-                                Finding(
-                                    rule_id="R3_POWER_MISSING_DECOUPLING",
-                                    rule_group="R3_POWER",
-                                    severity=Severity.WARNING,
-                                    title=f"电源输出轨 {vout_net_name} 缺失输出滤波/去耦电容",
-                                    description=(
-                                        f"稳压器 {comp.designator} 输出网络 {vout_net_name} 未检测到对 GND 的滤波/去耦电容，"
-                                        "会导致开关纹波暴增或环路振荡不稳定。"
-                                    ),
-                                    component_designators=[comp.designator],
-                                    net_names=[vout_net_name, "GND"],
-                                    evidence={"regulator": comp.designator, "rail": vout_net_name},
-                                    auto_fixable=True,
-                                    suggested_actions=[
-                                        EcoActionHint(
-                                            action_type="add_decoupling_cap",
-                                            target_designator=comp.designator,
-                                            target_net=vout_net_name,
-                                            params={
-                                                "capacitance": "10uF",
-                                                "footprint": "0603",
-                                                "preferred_lcsc": "C19702",
-                                                "rail": vout_net_name,
-                                            },
-                                            reason=f"在 {vout_net_name} 与 GND 间补充基础库滤波电容。",
-                                        )
-                                    ],
-                                )
+                # Verify output decoupling cap on this regulator rail regardless of Vref lookup
+                if vout_net_name not in checked_decouple_rails:
+                    checked_decouple_rails.add(vout_net_name)
+                    if not _has_decoupling_cap(ir, vout_net_name):
+                        findings.append(
+                            Finding(
+                                rule_id="R3_POWER_MISSING_DECOUPLING",
+                                rule_group="R3_POWER",
+                                severity=Severity.WARNING,
+                                title=f"电源输出轨 {vout_net_name} 缺失输出滤波/去耦电容",
+                                description=(
+                                    f"稳压器 {comp.designator} 输出网络 {vout_net_name} 未检测到对 {gnd_net} 的滤波/去耦电容，"
+                                    "会导致开关纹波暴增或环路振荡不稳定。"
+                                ),
+                                component_designators=[comp.designator],
+                                net_names=[vout_net_name, gnd_net],
+                                evidence={"regulator": comp.designator, "rail": vout_net_name},
+                                auto_fixable=True,
+                                suggested_actions=[
+                                    EcoActionHint(
+                                        action_type="add_decoupling_cap",
+                                        target_designator=comp.designator,
+                                        target_net=vout_net_name,
+                                        params={
+                                            "capacitance": "10uF",
+                                            "footprint": "0603",
+                                            "preferred_lcsc": "C19702",
+                                            "rail": vout_net_name,
+                                            "ground_net": gnd_net,
+                                        },
+                                        reason=f"在 {vout_net_name} 与 {gnd_net} 间补充基础库滤波电容。",
+                                    )
+                                ],
                             )
+                        )
 
-        # --- 2. LDO dropout margin check ---
-        ldo_info = _lookup_ldo_dropout(comp)
-        if ldo_info:
-            ldo_model, min_drop = ldo_info
+        # --- 2. LDO dropout margin check (L1 .esch2 'Voltage Dropout' + L2/L3 spec + curated) ---
+        if spec.dropout_v is not None and spec.dropout_v > 0:
             in_pins = [p for p in comp.pins.values() if p.name.upper() in {"IN", "VIN", "VI", "INPUT"}]
             out_pins = [p for p in comp.pins.values() if p.name.upper() in {"OUT", "VOUT", "VO", "OUTPUT"}]
             if in_pins and out_pins and in_pins[0].net and out_pins[0].net:
@@ -236,6 +230,7 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                     and in_net.inferred_voltage is not None
                     and out_net.inferred_voltage is not None
                 ):
+                    min_drop = spec.dropout_v
                     headroom = round(in_net.inferred_voltage - out_net.inferred_voltage, 3)
                     if headroom < min_drop:
                         findings.append(
@@ -244,22 +239,23 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                                 rule_group="R3_POWER",
                                 severity=Severity.CRITICAL,
                                 title=(
-                                    f"LDO {comp.designator} ({ldo_model}) 压差裕量不足："
+                                    f"LDO {comp.designator} ({comp.mpn or comp.name}) 压差裕量不足："
                                     f"{in_net.name}({in_net.inferred_voltage}V) -> {out_net.name}({out_net.inferred_voltage}V)"
                                 ),
                                 description=(
-                                    f"{ldo_model} 典型最小压差约 {min_drop}V，当前输入输出压差仅 {headroom}V，"
-                                    "满载时输出电压将无法稳压而跌落。"
+                                    f"{comp.mpn or comp.name} 典型最小压差约 {min_drop}V（来源：{spec.primary_source}），"
+                                    f"当前输入输出压差仅 {headroom}V，满载时输出电压将无法稳压而跌落。"
                                 ),
                                 component_designators=[comp.designator],
                                 net_names=[in_net.name, out_net.name],
                                 evidence={
                                     "ldo": comp.designator,
-                                    "model": ldo_model,
+                                    "model": comp.mpn or comp.name,
                                     "vin": in_net.inferred_voltage,
                                     "vout": out_net.inferred_voltage,
                                     "headroom": headroom,
                                     "min_dropout": min_drop,
+                                    "source": spec.primary_source,
                                 },
                                 auto_fixable=False,
                                 blocked_reason="解决 LDO 压差不足需更换低压差型号（如 ME6211/AP2112，引脚可能不同）或提高输入电压。",
@@ -281,9 +277,9 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                                     rule_group="R3_POWER",
                                     severity=Severity.WARNING,
                                     title=f"LDO 输出轨 {out_net.name} 缺失去耦电容",
-                                    description=f"LDO {comp.designator} 输出 {out_net.name} 未检测到对 GND 的去耦电容。",
+                                    description=f"LDO {comp.designator} 输出 {out_net.name} 未检测到对 {gnd_net} 的去耦电容。",
                                     component_designators=[comp.designator],
-                                    net_names=[out_net.name, "GND"],
+                                    net_names=[out_net.name, gnd_net],
                                     evidence={"regulator": comp.designator, "rail": out_net.name},
                                     auto_fixable=True,
                                     suggested_actions=[
@@ -296,11 +292,77 @@ def check_r3_power(ir: SchematicIR) -> list[Finding]:
                                                 "footprint": "0603",
                                                 "preferred_lcsc": "C14663",
                                                 "rail": out_net.name,
+                                                "ground_net": gnd_net,
                                             },
-                                            reason=f"为 {out_net.name} 补充 100nF 基础库去耦电容。",
+                                            reason=f"为 {out_net.name} 补充 100nF 基础库去耦电容至 {gnd_net}。",
                                         )
                                     ],
                                 )
                             )
+
+        # --- 3. L1 IC Operating Supply Voltage Range check (uses embedded LCSC Voltage - Supply) ---
+        if spec.vin_min_v is not None or spec.vin_max_v is not None:
+            sup_pins = [
+                p
+                for p in comp.pins.values()
+                if p.net and (p.name.upper() in {"IN", "VIN", "VI", "VCC", "VDD", "VSYS", "VDD3P3", "V+"} or "VCC" in p.name.upper() or "VDD" in p.name.upper())
+            ]
+            for spin in sup_pins:
+                snet = ir.nets.get(spin.net)
+                if not snet or not snet.is_power or snet.inferred_voltage is None:
+                    continue
+                v_actual = snet.inferred_voltage
+                if spec.vin_max_v is not None and v_actual > spec.vin_max_v + 0.15:
+                    findings.append(
+                        Finding(
+                            rule_id="R3_IC_SUPPLY_OUT_OF_RANGE",
+                            rule_group="R3_POWER",
+                            severity=Severity.CRITICAL,
+                            title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电过压：{snet.name}({v_actual}V) > 上限 {spec.vin_max_v}V",
+                            description=(
+                                f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
+                                f"超过器件允许最大工作电压 {spec.vin_max_v}V（来源：{spec.primary_source}），上电将直接损坏芯片。"
+                            ),
+                            component_designators=[comp.designator],
+                            net_names=[snet.name],
+                            evidence={
+                                "ic": comp.designator,
+                                "pin": spin.name,
+                                "rail": snet.name,
+                                "actual_v": v_actual,
+                                "vin_min_v": spec.vin_min_v,
+                                "vin_max_v": spec.vin_max_v,
+                            },
+                            auto_fixable=False,
+                            blocked_reason="供电轨超压需调整供电树或更换耐压更高器件，已拦截自动修改。",
+                        )
+                    )
+                    break
+                if spec.vin_min_v is not None and v_actual < spec.vin_min_v - 0.15:
+                    findings.append(
+                        Finding(
+                            rule_id="R3_IC_SUPPLY_OUT_OF_RANGE",
+                            rule_group="R3_POWER",
+                            severity=Severity.ERROR,
+                            title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电欠压：{snet.name}({v_actual}V) < 下限 {spec.vin_min_v}V",
+                            description=(
+                                f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
+                                f"低于器件最低工作电压 {spec.vin_min_v}V（来源：{spec.primary_source}），芯片将无法启动。"
+                            ),
+                            component_designators=[comp.designator],
+                            net_names=[snet.name],
+                            evidence={
+                                "ic": comp.designator,
+                                "pin": spin.name,
+                                "rail": snet.name,
+                                "actual_v": v_actual,
+                                "vin_min_v": spec.vin_min_v,
+                                "vin_max_v": spec.vin_max_v,
+                            },
+                            auto_fixable=False,
+                            blocked_reason="供电轨欠压需调整上级电源或更换宽压器件，已拦截自动修改。",
+                        )
+                    )
+                    break
 
     return findings

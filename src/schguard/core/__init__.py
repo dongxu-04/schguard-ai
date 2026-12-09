@@ -1,4 +1,4 @@
-"""Core schematic intermediate representation, parser, and deterministic audit rules."""
+"""Core schematic intermediate representation, knowledge pyramid, parser, and deterministic audit rules."""
 
 from .ir import (
     AuditReport,
@@ -11,6 +11,7 @@ from .ir import (
     SchematicIR,
     Severity,
 )
+from .knowledge import ChipKnowledgeStore, ChipSpecCard, SpecEvidence
 from .parser import (
     build_ir_from_eprj3_offline,
     build_ir_from_netlist,
@@ -20,6 +21,8 @@ from .parser import (
 
 __all__ = [
     "AuditReport",
+    "ChipKnowledgeStore",
+    "ChipSpecCard",
     "ComponentIR",
     "EcoActionHint",
     "Finding",
@@ -28,6 +31,7 @@ __all__ = [
     "PinConnection",
     "SchematicIR",
     "Severity",
+    "SpecEvidence",
     "build_ir_from_eprj3_offline",
     "build_ir_from_netlist",
     "load_esch2_overlays",

@@ -1,10 +1,11 @@
-"""Unified deterministic rule engine with locked-constraint guardrails."""
+"""Unified deterministic rule engine with chip-knowledge injection & locked-constraint guardrails."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
 from schguard.core.ir import AuditReport, Finding, SchematicIR
+from schguard.core.knowledge import ChipKnowledgeStore
 
 from .r1_usbc import check_r1_usbc
 from .r2_bus import check_r2_bus
@@ -13,7 +14,7 @@ from .r4_voltage_domain import check_r4_voltage_domain
 from .r5_bom_jlc import check_r5_bom_jlc
 from .r6_mcu_minsys import check_r6_mcu_minsys
 
-RuleFn = Callable[[SchematicIR], list[Finding]]
+RuleFn = Callable[[SchematicIR, ChipKnowledgeStore | None], list[Finding]]
 
 ALL_RULE_GROUPS: dict[str, RuleFn] = {
     "R1_USBC": check_r1_usbc,
@@ -31,6 +32,7 @@ def run_audit(
     enabled_groups: Iterable[str] | None = None,
     locked_components: Iterable[str] = (),
     locked_nets: Iterable[str] = (),
+    knowledge_store: ChipKnowledgeStore | None = None,
     drc_errors: int = 0,
     drc_warnings: int = 0,
     overlap_count: int = 0,
@@ -38,6 +40,7 @@ def run_audit(
     """Execute deterministic R1-R6 rules on SchematicIR and enforce locked-constraint guardrails."""
     lock_comps = {c.strip().upper() for c in locked_components if c.strip()}
     lock_nets = {n.strip().upper() for n in locked_nets if n.strip()}
+    store = knowledge_store or ChipKnowledgeStore()
 
     groups = list(enabled_groups) if enabled_groups is not None else list(ALL_RULE_GROUPS.keys())
     findings: list[Finding] = []
@@ -45,12 +48,21 @@ def run_audit(
         fn = ALL_RULE_GROUPS.get(grp)
         if fn is None:
             raise ValueError(f"Unknown rule group: {grp}")
-        findings.extend(fn(ir))
+        findings.extend(fn(ir, store))
 
-    # Enforce locked-constraint guardrail: keep diagnostic visibility, block auto-mutation
+    # Enforce locked-constraint guardrail (with component->connected-net penetration for mutations)
     for finding in findings:
         hit_comps = [d for d in finding.component_designators if d.strip().upper() in lock_comps]
-        hit_nets = [n for n in finding.net_names if n.strip().upper() in lock_nets]
+        candidate_nets: list[str] = list(finding.net_names)
+        for hint in finding.suggested_actions:
+            if hint.target_net:
+                candidate_nets.append(hint.target_net)
+            if hint.action_type in {"replace_component", "update_resistor_value"} and hint.target_designator:
+                comp = ir.component_by_designator(hint.target_designator)
+                if comp is not None:
+                    candidate_nets.extend(comp.pin_nets())
+
+        hit_nets = sorted({n for n in candidate_nets if n.strip().upper() in lock_nets})
         if hit_comps or hit_nets:
             finding.locked = True
             finding.auto_fixable = False
