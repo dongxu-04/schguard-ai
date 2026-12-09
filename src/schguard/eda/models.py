@@ -32,6 +32,15 @@ class EdaCliInfo(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class PageIdentity(BaseModel):
+    """Identity of one schematic page inside an .eprj3 project."""
+
+    schematic_uuid: str = ""
+    schematic_name: str
+    page_uuid: str = ""
+    page_name: str
+
+
 class ProjectIdentity(BaseModel):
     """Unique addressing triple required by SCH_Source* APIs."""
 
@@ -50,6 +59,16 @@ class SessionHandle(BaseModel):
     project_dir: Path
     headless: bool = True
     identity: ProjectIdentity
+    pages: list[PageIdentity] = Field(default_factory=list)
+
+    def resolve_page(self, page_name: str | None = None) -> tuple[str, str, str]:
+        """Return (schematic_name, page_name, page_uuid) for the requested page or default."""
+        if not page_name or page_name == self.identity.page_name:
+            return self.identity.schematic_name, self.identity.page_name, self.identity.page_uuid
+        for p in self.pages:
+            if p.page_name == page_name or p.page_name.lower() == page_name.lower():
+                return p.schematic_name, p.page_name, p.page_uuid
+        return self.identity.schematic_name, page_name, self.identity.page_uuid
 
 
 class DeviceRecord(BaseModel):
@@ -67,6 +86,7 @@ class DeviceRecord(BaseModel):
     tolerance: str = ""
     power: str = ""
     max_voltage: str = ""
+    dielectric: str = ""
     datasheet_url: str = ""
     description: str = ""
     raw_properties: dict[str, Any] = Field(default_factory=dict)
@@ -97,6 +117,9 @@ class DrcViolation(BaseModel):
     message: str = ""
     primitives: list[dict[str, Any]] = Field(default_factory=list)
 
+    def signature(self) -> tuple[str, str, str]:
+        return (self.type.lower(), self.rule.strip(), self.message.strip())
+
 
 class DrcReport(BaseModel):
     """Structured result from eda.sch_Drc.check(true, false, true)."""
@@ -114,6 +137,9 @@ class DrcReport(BaseModel):
     @property
     def warn_count(self) -> int:
         return sum(1 for v in self.violations if v.type.lower() == "warn")
+
+    def error_violations(self) -> list[DrcViolation]:
+        return [v for v in self.violations if v.type.lower() in {"error", "fatalerror"}]
 
 
 class OverlapReport(BaseModel):

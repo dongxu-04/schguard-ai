@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-IGNORED_DIRS = {".git", ".schguard_snapshots", "__pycache__", ".tmp"}
+IGNORED_DIRS = {".git", ".schguard_snapshots", ".schguard_reports", ".schguard_cache", "__pycache__", ".tmp"}
 
 
 def _iter_project_files(root: Path) -> list[Path]:

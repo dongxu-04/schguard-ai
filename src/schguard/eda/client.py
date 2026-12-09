@@ -1,4 +1,4 @@
-"""High-level JLCEDA Pro / EasyEDA Pro CLI client with dual wait barriers."""
+"""High-level JLCEDA Pro / EasyEDA Pro CLI client with multi-page addressing & dual wait barriers."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .models import (
     EdaCliError,
     FormatValidationReport,
     OverlapReport,
+    PageIdentity,
     PinGeometry,
     ProjectIdentity,
     SessionHandle,
@@ -81,9 +82,20 @@ def _normalize_device_record(raw: dict[str, Any]) -> DeviceRecord:
         value=str(props.get("Value") or ""),
         tolerance=str(props.get("Tolerance") or ""),
         power=str(props.get("Power(Watts)") or ""),
-        max_voltage=str(props.get("Overload Voltage (Max)") or props.get("Voltage Rated") or ""),
+        max_voltage=str(
+            props.get("Voltage Rated")
+            or props.get("Voltage-Supply(Max)")
+            or props.get("Overload Voltage (Max)")
+            or ""
+        ),
+        dielectric=str(
+            props.get("Temperature Coefficient")
+            or props.get("Dielectric")
+            or props.get("Material")
+            or ""
+        ),
         datasheet_url=str(props.get("Datasheet") or ""),
-        description=str(raw.get("description") or ""),
+        description=str(raw.get("description") or props.get("Description") or ""),
         raw_properties=props,
     )
 
@@ -154,7 +166,7 @@ class EdaClient:
         headless: bool = True,
         ready_timeout_s: float = 25.0,
     ) -> SessionHandle:
-        """Open a local .eprj3 folder project, wait for its schematic tree, and activate page 0."""
+        """Open a local .eprj3 folder project, enumerate all schematic pages, and activate page 0."""
         idx_path = resolve_project_index(project_path)
         res = self._run_cli(
             ["open", "--path", str(idx_path), "--headless", "true" if headless else "false"],
@@ -169,7 +181,6 @@ class EdaClient:
             )
 
         session_id = str(res["value"]["sessionId"])
-        # Give Electron renderer a moment to begin hydrating project tree
         time.sleep(1.2)
 
         try:
@@ -188,6 +199,17 @@ for (let i = 0; i < maxPolls; i++) {
 if (!pinfo || !pinfo.uuid || !Array.isArray(schs) || !schs.length || !schs[0].page?.length) {
   throw new Error('PROJECT_TREE_TIMEOUT: schematic pages not ready');
 }
+const allPages = [];
+for (const s of schs) {
+  for (const p of (s.page || [])) {
+    allPages.push({
+      schematicUuid: s.uuid,
+      schematicName: s.name,
+      pageUuid: p.uuid,
+      pageName: p.name,
+    });
+  }
+}
 const sch = schs[0];
 const page = sch.page[0];
 const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
@@ -200,6 +222,7 @@ return {
   schematicName: sch.name,
   pageUuid: page.uuid,
   pageName: page.name,
+  pages: allPages,
 };
 """
             meta = self.invoke_js(
@@ -208,6 +231,15 @@ return {
                 args={"maxPolls": max(10, int(ready_timeout_s * 2))},
                 timeout_ms=int(ready_timeout_s * 1000) + 30000,
             )
+            pages = [
+                PageIdentity(
+                    schematic_uuid=str(p.get("schematicUuid") or ""),
+                    schematic_name=str(p.get("schematicName") or meta["schematicName"]),
+                    page_uuid=str(p.get("pageUuid") or ""),
+                    page_name=str(p.get("pageName") or meta["pageName"]),
+                )
+                for p in (meta.get("pages") or [])
+            ]
             return SessionHandle(
                 session_id=session_id,
                 project_index=idx_path,
@@ -220,10 +252,32 @@ return {
                     page_uuid=meta["pageUuid"],
                     page_name=meta["pageName"],
                 ),
+                pages=pages,
             )
         except Exception:
             self.close_session(session_id, destroy=True)
             raise
+
+    def ensure_page_open(self, handle: SessionHandle, page_name: str) -> None:
+        """Activate the specified schematic page if it differs from the currently active page."""
+        sch_name, pg_name, pg_uuid = handle.resolve_page(page_name)
+        if not pg_uuid or pg_uuid == handle.identity.page_uuid:
+            return
+        self.invoke_js(
+            handle.session_id,
+            """
+const tabId = await eda.dmt_EditorControl.openDocument(__CLI__.args.pageUuid);
+if (tabId) {
+  await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+}
+return { ok: true };
+""",
+            args={"pageUuid": pg_uuid},
+            timeout_ms=45000,
+        )
+        handle.identity.schematic_name = sch_name
+        handle.identity.page_name = pg_name
+        handle.identity.page_uuid = pg_uuid
 
     def close_session(self, session_id: str, destroy: bool = True) -> None:
         """Always destroy CLI-created sessions cleanly so windows do not accumulate."""
@@ -285,15 +339,55 @@ return await eda.sch_Drc.check(true, false, true);
                     violations.append(DrcViolation(type="warn", message=str(item)))
         return DrcReport(violations=violations)
 
-    def check_overlaps(self, handle: SessionHandle) -> OverlapReport:
-        """Check for overlapping schematic components on the active sheet."""
-        raw = self.invoke_js(
-            handle.session_id,
-            """
+    def check_overlaps(self, handle: SessionHandle, *, all_pages: bool = True) -> OverlapReport:
+        """Check for overlapping schematic components across all schematic pages."""
+        pages_to_check = handle.pages if (all_pages and len(handle.pages) > 1) else []
+        if not pages_to_check:
+            raw = self.invoke_js(
+                handle.session_id,
+                """
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 return await eda.sch_Document.checkComponentOverlaps();
 """,
-            timeout_ms=45000,
+                timeout_ms=45000,
+            )
+            if not isinstance(raw, dict):
+                return OverlapReport()
+            return OverlapReport(
+                page_uuid=str(raw.get("pageUuid") or ""),
+                checked_count=int(raw.get("checkedCount") or 0),
+                overlaps=raw.get("overlaps") or [],
+                unchecked_components=raw.get("uncheckedComponents") or [],
+            )
+
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+const pages = __CLI__.args.pages || [];
+let checkedCount = 0;
+const overlaps = [];
+const uncheckedComponents = [];
+for (const p of pages) {
+  if (p.pageUuid) {
+    const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
+    if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+  const r = await eda.sch_Document.checkComponentOverlaps();
+  if (r) {
+    checkedCount += Number(r.checkedCount || 0);
+    for (const o of (r.overlaps || [])) overlaps.push({ ...o, pageName: p.pageName });
+    for (const u of (r.uncheckedComponents || [])) uncheckedComponents.push(u);
+  }
+}
+if (pages.length && pages[0].pageUuid) {
+  const t0 = await eda.dmt_EditorControl.openDocument(pages[0].pageUuid);
+  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+}
+return { pageUuid: pages[0]?.pageUuid || '', checkedCount, overlaps, uncheckedComponents };
+""",
+            args={"pages": [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in pages_to_check]},
+            timeout_ms=90000,
         )
         if not isinstance(raw, dict):
             return OverlapReport()
@@ -305,17 +399,42 @@ return await eda.sch_Document.checkComponentOverlaps();
         )
 
     def collect_baseline(self, handle: SessionHandle) -> tuple[dict[str, Any], DrcReport, OverlapReport]:
-        """Collect netlist, verbose DRC, and overlap report in a single batched CLI invocation."""
+        """Collect netlist, verbose DRC, and overlap report (multi-page aware) in minimal CLI calls."""
+        multi_pages = [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in handle.pages]
         raw = self.invoke_js(
             handle.session_id,
             """
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
 const drc = await eda.sch_Drc.check(true, false, true);
-const overlaps = await eda.sch_Document.checkComponentOverlaps();
+const pages = __CLI__.args.pages || [];
+let overlaps = { pageUuid: '', checkedCount: 0, overlaps: [], uncheckedComponents: [] };
+if (pages.length <= 1) {
+  overlaps = (await eda.sch_Document.checkComponentOverlaps()) || overlaps;
+} else {
+  for (const p of pages) {
+    if (p.pageUuid) {
+      const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
+      if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+    }
+    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+    const r = await eda.sch_Document.checkComponentOverlaps();
+    if (r) {
+      overlaps.checkedCount += Number(r.checkedCount || 0);
+      for (const o of (r.overlaps || [])) overlaps.overlaps.push({ ...o, pageName: p.pageName });
+      for (const u of (r.uncheckedComponents || [])) overlaps.uncheckedComponents.push(u);
+    }
+  }
+  if (pages[0].pageUuid) {
+    const t0 = await eda.dmt_EditorControl.openDocument(pages[0].pageUuid);
+    if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+    overlaps.pageUuid = pages[0].pageUuid;
+  }
+}
 return { netlist, drc, overlaps };
 """,
-            timeout_ms=60000,
+            args={"pages": multi_pages},
+            timeout_ms=90000,
         )
         nl_raw = raw.get("netlist")
         netlist = json.loads(nl_raw) if isinstance(nl_raw, str) and nl_raw else (nl_raw or {})
@@ -347,14 +466,16 @@ return { netlist, drc, overlaps };
         *,
         primitive_id: str | None = None,
         designator: str | None = None,
+        page_name: str | None = None,
     ) -> dict[str, Any]:
         """Read full Source API properties of a schematic component."""
         if bool(primitive_id) == bool(designator):
             raise ValueError("Specify exactly one of primitive_id or designator")
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
         payload: dict[str, Any] = {
             "projectId": handle.identity.project_id,
-            "schematicName": handle.identity.schematic_name,
-            "pageName": handle.identity.page_name,
+            "schematicName": sch_name,
+            "pageName": pg_name,
         }
         if primitive_id:
             payload["primitiveId"] = primitive_id
@@ -371,15 +492,22 @@ return { netlist, drc, overlaps };
             raise EdaCliError(f"读取器件失败: {res}", code="COMPONENT_GET_FAILED", details=res)
         return res["value"]
 
-    def get_pin_geometry(self, handle: SessionHandle, primitive_id: str) -> list[PinGeometry]:
+    def get_pin_geometry(
+        self,
+        handle: SessionHandle,
+        primitive_id: str,
+        *,
+        page_name: str | None = None,
+    ) -> list[PinGeometry]:
         """Read absolute pin coordinates & orientation for a component."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
         res = self.invoke_js(
             handle.session_id,
             "return await eda.sch_SourcePin.getGeometry(__CLI__.args);",
             args={
                 "projectId": handle.identity.project_id,
-                "schematicName": handle.identity.schematic_name,
-                "pageName": handle.identity.page_name,
+                "schematicName": sch_name,
+                "pageName": pg_name,
                 "primitiveId": primitive_id,
             },
             timeout_ms=30000,
@@ -462,7 +590,6 @@ return { sysLibUuid, groups };
                 if attempt < retries:
                     time.sleep(0.5)
 
-        # Fallback: `lib_Device.search` works reliably even when batchSearchDevices rejects HALF_OFFLINE responses
         fallback_raw = self.invoke_js(
             handle.session_id,
             """
@@ -492,7 +619,7 @@ return { sysLibUuid, out };
         return result
 
     # ------------------------------------------------------------------
-    # Source Write & Dual Barrier APIs
+    # Source Write & Dual Barrier APIs (Multi-page aware)
     # ------------------------------------------------------------------
 
     def add_component(
@@ -506,15 +633,17 @@ return { sysLibUuid, out };
         designator: str,
         rotation: int = 0,
         mirror: bool = False,
+        page_name: str | None = None,
     ) -> dict[str, Any]:
-        """Place a component via SCH_SourcePrimitiveComponent.add."""
+        """Place a component via SCH_SourcePrimitiveComponent.add on the target schematic page."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
         res = self.invoke_js(
             handle.session_id,
             "return await eda.sch_SourcePrimitiveComponent.add(__CLI__.args);",
             args={
                 "projectId": handle.identity.project_id,
-                "schematicName": handle.identity.schematic_name,
-                "pageName": handle.identity.page_name,
+                "schematicName": sch_name,
+                "pageName": pg_name,
                 "libraryUuid": library_uuid,
                 "name": name,
                 "x": x,
@@ -536,15 +665,17 @@ return { sysLibUuid, out };
         primitive_id: str,
         library_uuid: str,
         name: str,
+        page_name: str | None = None,
     ) -> dict[str, Any]:
         """In-place replace component while preserving Unique ID, designator, and wiring."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
         res = self.invoke_js(
             handle.session_id,
             "return await eda.sch_SourcePrimitiveComponent.replace(__CLI__.args);",
             args={
                 "projectId": handle.identity.project_id,
-                "schematicName": handle.identity.schematic_name,
-                "pageName": handle.identity.page_name,
+                "schematicName": sch_name,
+                "pageName": pg_name,
                 "primitiveId": primitive_id,
                 "libraryUuid": library_uuid,
                 "name": name,
@@ -561,12 +692,14 @@ return { sysLibUuid, out };
         *,
         points: list[list[float]],
         net: str | None = None,
+        page_name: str | None = None,
     ) -> dict[str, Any]:
         """Draw orthogonal schematic wire via SCH_SourcePrimitiveWire.add."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
         payload: dict[str, Any] = {
             "projectId": handle.identity.project_id,
-            "schematicName": handle.identity.schematic_name,
-            "pageName": handle.identity.page_name,
+            "schematicName": sch_name,
+            "pageName": pg_name,
             "line": points,
         }
         if net:
@@ -589,15 +722,17 @@ return { sysLibUuid, out };
         y: float,
         net: str,
         rotation: int = 0,
+        page_name: str | None = None,
     ) -> dict[str, Any]:
         """Attach a schematic net label at exact wire endpoint coordinates."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
         res = self.invoke_js(
             handle.session_id,
             "return await eda.sch_SourcePrimitiveAttribute.addNetLabel(__CLI__.args);",
             args={
                 "projectId": handle.identity.project_id,
-                "schematicName": handle.identity.schematic_name,
-                "pageName": handle.identity.page_name,
+                "schematicName": sch_name,
+                "pageName": pg_name,
                 "x": x,
                 "y": y,
                 "net": net,
