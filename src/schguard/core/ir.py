@@ -177,9 +177,34 @@ class ComponentIR(BaseModel):
         self,
     ) -> Literal["resistor", "capacitor", "inductor", "ic", "connector", "diode", "led", "transistor", "other"]:
         des = self.designator.strip().upper()
-        desc_all = f"{self.name} {self.mpn} {self.description}".lower()
+        desc_all = f"{self.name} {self.mpn} {self.description} {self.footprint}".lower()
         # Reject specialty prefixes (thermistors RT, varistors RV, arrays RN, relays RL/RY, crystals Y/CLK, buzzers LS)
         if _NON_GENERIC_DES_RE.match(des):
+            return "other"
+        # Detect passive/mechanical connectors & pads BEFORE generic `U` designator fallback
+        # (many user libraries place USB Type-C / FPC / test-points with `U` or bare letter designators)
+        _active_usb_ic_hints = ("ch340", "cp210", "ft232", "ch224", "fusb", "tusb", "usblc", "tps", "uart", "bridge", "hub")
+        if (
+            any(
+                k in desc_all
+                for k in (
+                    "type-c",
+                    "type_c",
+                    "usb-c",
+                    "usb_c",
+                    "usb receptacle",
+                    "usb connector",
+                    "fpc-",
+                    "pin header",
+                    "连接器",
+                    "插座",
+                    "母座",
+                )
+            )
+            and not any(ic_k in desc_all for ic_k in _active_usb_ic_hints)
+        ):
+            return "connector"
+        if any(k in desc_all for k in ("test-point", "test_point", "testpoint", "fiducial", "mounting hole", "buzzer", "蜂鸣器")):
             return "other"
         if _RES_DES_RE.match(des):
             return "resistor"

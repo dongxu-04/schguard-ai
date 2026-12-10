@@ -28,6 +28,7 @@ from schguard.core import (
     NetIR,
     PinConnection,
     SchematicIR,
+    Severity,
     SpecEvidence,
     build_ir_from_netlist,
     parse_esch2_components,
@@ -561,3 +562,108 @@ def test_parse_esch2_extracts_symbol_part_bbox() -> None:
     assert u1["bbox"] is not None
     x0, y0, x1, y1 = u1["bbox"]
     assert (x1 - x0) >= 140.0 and (y1 - y0) >= 250.0
+
+
+def test_typec_with_u_designator_and_usb_diff_do_not_trigger_r4_and_support_a5_b5() -> None:
+    """Real-board regression: USB Type-C with `U2` designator & A5/B5 pins must be connector, no R4 USB_D+ FP."""
+    ir = build_ir_from_netlist(
+        {
+            "projectId": "p_usbc_u",
+            "components": dict(
+                [
+                    _comp(
+                        "u2",
+                        "U2",
+                        name="USB-TYPE-C-019",
+                        pins={
+                            "A4": ("A4", "VBUS_5V"),
+                            "A5": ("A5", "CC1_NET"),
+                            "B5": ("B5", ""),  # missing B5 pull-down should be caught by R1!
+                            "A6": ("A6", "USB_D+"),
+                            "A7": ("A7", "USB_D-"),
+                            "A1": ("A1", "GND"),
+                        },
+                    ),
+                    _comp(
+                        "u3",
+                        "U3",
+                        name="ESP32-C3-MINI-1",
+                        pins={"3": ("3V3", "3V3_ALWAYS"), "26": ("IO18", "USB_D-"), "27": ("IO19", "USB_D+"), "1": ("GND", "GND")},
+                    ),
+                    _comp("r1", "R1", value="5.1kΩ", pins={"1": ("1", "CC1_NET"), "2": ("2", "GND")}),
+                ]
+            ),
+        }
+    )
+    u2 = ir.component_by_designator("U2")
+    assert u2 is not None and u2.category == "connector"
+
+    rep = run_audit(ir)
+    # R4 MUST NOT false-positive on USB_D+ / USB_D-
+    assert not any(f.rule_id == "R4_CROSS_VOLTAGE_DOMAIN_DIRECT" for f in rep.findings)
+    # R1 MUST catch the floating B5 pin on A5/B5-style Type-C symbol (while passing A5 which has 5.1k)
+    r1_missing = [f for f in rep.findings if f.rule_id == "R1_USBC_CC_MISSING_PULLDOWN"]
+    assert len(r1_missing) == 1
+    assert r1_missing[0].evidence["pin"] == "B5"
+
+
+def test_r5_classifies_test_points_as_info_non_part_not_missing_lcsc_warning() -> None:
+    ir = build_ir_from_netlist(
+        {
+            "projectId": "p_tp",
+            "components": dict(
+                [
+                    _comp("tp1", "TP1", name="Test-Point", footprint="Test-Point-0.5mm", lcsc="", jlc_class="", pins={"1": ("1", "USB_D+")}),
+                    _comp("b", "B", name="Test-Point", footprint="Test-Point-0.5mm", lcsc="", jlc_class="", pins={"1": ("1", "SIG")}),
+                    _comp("u1", "U1", name="CUSTOM_IC", footprint="QFN-16", lcsc="", jlc_class="", pins={"1": ("VCC", "3V3")}),
+                ]
+            ),
+        }
+    )
+    rep = run_audit(ir, enabled_groups=["R5_BOM_JLC"])
+    non_parts = [f for f in rep.findings if f.rule_id == "R5_BOM_NON_PART_IN_BOM"]
+    missing = [f for f in rep.findings if f.rule_id == "R5_BOM_MISSING_LCSC"]
+    assert sorted(f.component_designators[0] for f in non_parts) == ["B", "TP1"]
+    assert all(f.severity == Severity.INFO for f in non_parts)
+    assert [f.component_designators[0] for f in missing] == ["U1"]
+
+
+def test_r3_power_output_island_catches_disconnected_charger_bat_without_touch_sensor_fp() -> None:
+    """Real-board regression: TP4057 BAT -> VBAT_SW (only C2) triggers CRITICAL island & hints sibling VBAT."""
+    ir = build_ir_from_netlist(
+        {
+            "projectId": "p_island",
+            "components": dict(
+                [
+                    _comp(
+                        "u12",
+                        "U12",
+                        name="TP4057",
+                        pins={"4": ("VCC", "VBUS_5V"), "3": ("BAT", "VBAT_SW"), "2": ("GND", "GND")},
+                    ),
+                    _comp("c2", "C2", value="10uF", pins={"1": ("1", "GND"), "2": ("2", "VBAT_SW")}),
+                    _comp(
+                        "u1",
+                        "U1",
+                        name="RT9080-33GJ5",
+                        pins={"1": ("VIN", "VBAT"), "5": ("VOUT", "3V3_ALWAYS"), "2": ("GND", "GND")},
+                    ),
+                    _comp("u3", "U3", name="ESP32-C3", pins={"3": ("3V3", "3V3_ALWAYS"), "1": ("GND", "GND")}),
+                    # Touch sensor with OUT pin must NOT trigger power island
+                    _comp(
+                        "u5",
+                        "U5",
+                        name="TTP223-BA6",
+                        pins={"5": ("VDD", "3V3_ALWAYS"), "1": ("OUT", "TOUCH_OUT"), "2": ("GND", "GND")},
+                    ),
+                ]
+            ),
+        }
+    )
+    rep = run_audit(ir, enabled_groups=["R3_POWER"])
+    islands = [f for f in rep.findings if f.rule_id == "R3_POWER_OUTPUT_ISLAND"]
+    assert len(islands) == 1
+    assert islands[0].severity == Severity.CRITICAL
+    assert islands[0].evidence["source_ic"] == "U12"
+    assert islands[0].evidence["island_net"] == "VBAT_SW"
+    assert "VBAT" in islands[0].evidence["similar_nets"]

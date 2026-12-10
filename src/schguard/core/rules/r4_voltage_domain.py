@@ -28,6 +28,24 @@ _LEVEL_SHIFTER_HINTS = (
     "CH340",
 )
 _TOLERANT_RE = re.compile(r"(?:\b5V[\s_-]*TOLERANT\b|5V耐压|耐压5V)", re.IGNORECASE)
+# Passive protection / connector parts whose VBUS clamp pin is 5V but do NOT actively drive 5V onto data lines
+_PASSIVE_CLAMP_HINTS = (
+    "USBLC6",
+    "SRV05",
+    "PRTR5V",
+    "TPD2E",
+    "TPD4E",
+    "PESD",
+    "ESD",
+    "TVS",
+    "TYPE-C",
+    "USB-C",
+)
+# USB 2.0 differential data lines always use 3.3V differential signaling regardless of 5V VBUS
+_USB_DIFF_NET_RE = re.compile(
+    r"^(?:USB[_-]?D[PN+-]|USBD[PN+-]|USB[_-]?[PN]|D[+-]|USB[12]?[_-]?D[+-]|USB[12]?[_-]?D[PM])$",
+    re.IGNORECASE,
+)
 
 
 def check_r4_voltage_domain(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
@@ -37,6 +55,8 @@ def check_r4_voltage_domain(ir: SchematicIR, knowledge: ChipKnowledgeStore | Non
 
     for net_name, net in sorted(ir.nets.items()):
         if net.is_ground or net.is_power:
+            continue
+        if _USB_DIFF_NET_RE.match(net_name.strip()):
             continue
 
         domain_entries: list[tuple[str, float, str]] = []
@@ -49,6 +69,8 @@ def check_r4_voltage_domain(ir: SchematicIR, knowledge: ChipKnowledgeStore | Non
             if any(h in text for h in _LEVEL_SHIFTER_HINTS):
                 has_level_shifter = True
                 break
+            if any(h in text for h in _PASSIVE_CLAMP_HINTS):
+                continue
             spec = store.resolve_spec(comp)
             if spec.io_5v_tolerant is True or _TOLERANT_RE.search(text):
                 continue

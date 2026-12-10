@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import re
+
 from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
 from schguard.core.knowledge import ChipKnowledgeStore
 from schguard.core.units import format_ohms
 
 _COMMON_SMD_FOOTPRINTS = {"0402", "0603", "0805", "1206"}
+_NON_BOM_PAD_RE = re.compile(
+    r"(?:TEST[\s_-]*POINT|TEST[\s_-]*PAD|TESTPOINT|TESTPAD|测试点|FIDUCIAL|MARK点|MOUNTING[\s_-]*HOLE|定位孔|安装孔|\bLOGO\b)",
+    re.IGNORECASE,
+)
+_NON_BOM_DES_RE = re.compile(r"^(?:TP\d+|FID\d*|MH\d+)$", re.IGNORECASE)
 _SPECIALTY_KEYWORDS = (
     "精密",
     "低温漂",
@@ -39,6 +46,16 @@ def _precision_protection_reason(comp: ComponentIR) -> str | None:
     return None
 
 
+def _is_non_bom_mechanical_or_pad(comp: ComponentIR) -> bool:
+    """Detect bare copper PCB test points, fiducials, and mounting holes that should not be in SMT BOM."""
+    text = f"{comp.name} {comp.mpn} {comp.footprint} {comp.description}"
+    if _NON_BOM_PAD_RE.search(text):
+        return True
+    if _NON_BOM_DES_RE.match(comp.designator.strip()) and comp.category == "other":
+        return True
+    return False
+
+
 def check_r5_bom_jlc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
     """Scan BOM for missing LCSC IDs and replaceable JLCPCB Extended Parts while protecting precision specs."""
     del knowledge
@@ -52,21 +69,39 @@ def check_r5_bom_jlc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = Non
         comp_nets = sorted(comp.pin_nets())
 
         if not comp.lcsc_id:
-            findings.append(
-                Finding(
-                    rule_id="R5_BOM_MISSING_LCSC",
-                    rule_group="R5_BOM_JLC",
-                    severity=Severity.WARNING,
-                    title=f"器件 {comp.designator} ({comp.name or comp.value}) 缺失立创商城编号 (LCSC Part)",
-                    description=(
-                        f"{comp.designator} 纳入了 BOM 但未填写 Supplier Part (C编号)，提交嘉立创 SMT 贴片时将无法自动匹配物料。"
-                    ),
-                    component_designators=[comp.designator],
-                    net_names=comp_nets,
-                    evidence={"designator": comp.designator, "name": comp.name, "footprint": comp.footprint},
-                    auto_fixable=False,
+            if _is_non_bom_mechanical_or_pad(comp):
+                findings.append(
+                    Finding(
+                        rule_id="R5_BOM_NON_PART_IN_BOM",
+                        rule_group="R5_BOM_JLC",
+                        severity=Severity.INFO,
+                        title=f"测试点/机械焊盘 {comp.designator} ({comp.name or comp.footprint}) 勾选了加入 BOM",
+                        description=(
+                            f"{comp.designator} 为 PCB 裸铜测试点/机械辅助封装，无需立创 C 编号；"
+                            "建议在属性中将「加入 BOM」设为否，避免导出贴片清单时提示未匹配物料。"
+                        ),
+                        component_designators=[comp.designator],
+                        net_names=comp_nets,
+                        evidence={"designator": comp.designator, "name": comp.name, "footprint": comp.footprint},
+                        auto_fixable=False,
+                    )
                 )
-            )
+            else:
+                findings.append(
+                    Finding(
+                        rule_id="R5_BOM_MISSING_LCSC",
+                        rule_group="R5_BOM_JLC",
+                        severity=Severity.WARNING,
+                        title=f"器件 {comp.designator} ({comp.name or comp.value}) 缺失立创商城编号 (LCSC Part)",
+                        description=(
+                            f"{comp.designator} 纳入了 BOM 但未填写 Supplier Part (C编号)，提交嘉立创 SMT 贴片时将无法自动匹配物料。"
+                        ),
+                        component_designators=[comp.designator],
+                        net_names=comp_nets,
+                        evidence={"designator": comp.designator, "name": comp.name, "footprint": comp.footprint},
+                        auto_fixable=False,
+                    )
+                )
             continue
 
         if not comp.is_extended_part:

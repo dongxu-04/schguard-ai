@@ -10,12 +10,30 @@ _PD_CONTROLLER_HINTS = ("CH224", "FUSB302", "TPS6598", "IP2721", "STUSB4500", "L
 _PROTECTION_HINTS = ("TVS", "ESD", "SMBJ", "SMAJ", "PESD", "USBLC6", "SRV05", "FUSE", "PTC", "PPTC")
 
 
+def _extract_cc_pins(comp: ComponentIR) -> tuple[tuple[str, str], tuple[str, str]] | None:
+    """Return ((cc1_pin_name, cc1_net), (cc2_pin_name, cc2_net)) for named CC1/CC2 or physical A5/B5 Type-C symbols."""
+    cc1_pins = comp.find_pins_matching("CC1")
+    cc2_pins = comp.find_pins_matching("CC2")
+    if cc1_pins and cc2_pins:
+        return (cc1_pins[0].name or "CC1", cc1_pins[0].net), (cc2_pins[0].name or "CC2", cc2_pins[0].net)
+
+    text = f"{comp.designator} {comp.name} {comp.mpn} {comp.description}".upper()
+    if any(k in text for k in ("TYPE-C", "TYPEC", "USB-C", "USBC")):
+        a5 = [p for p in comp.pins.values() if p.name.upper() == "A5" or p.number.upper() == "A5"]
+        b5 = [p for p in comp.pins.values() if p.name.upper() == "B5" or p.number.upper() == "B5"]
+        if a5 and b5:
+            return (a5[0].name or "A5", a5[0].net), (b5[0].name or "B5", b5[0].net)
+    return None
+
+
 def _is_typec_connector(comp: ComponentIR) -> bool:
     text = f"{comp.designator} {comp.name} {comp.mpn} {comp.description}".upper()
-    has_cc_pins = bool(comp.find_pins_matching("CC1") and comp.find_pins_matching("CC2"))
-    if has_cc_pins and any(k in text for k in ("TYPE-C", "TYPEC", "USB-C", "USBC", "USB", "RECEPTACLE")):
+    cc_pair = _extract_cc_pins(comp)
+    if cc_pair is None:
+        return False
+    if any(k in text for k in ("TYPE-C", "TYPEC", "USB-C", "USBC", "USB", "RECEPTACLE")):
         return True
-    if comp.category == "connector" and has_cc_pins:
+    if comp.category == "connector":
         return True
     return False
 
@@ -52,10 +70,10 @@ def check_r1_usbc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) 
         if not _is_typec_connector(comp):
             continue
 
-        cc1_pins = comp.find_pins_matching("CC1")
-        cc2_pins = comp.find_pins_matching("CC2")
-        cc1_net = cc1_pins[0].net if cc1_pins else ""
-        cc2_net = cc2_pins[0].net if cc2_pins else ""
+        cc_pair = _extract_cc_pins(comp)
+        if cc_pair is None:
+            continue
+        (cc1_pin_name, cc1_net), (cc2_pin_name, cc2_net) = cc_pair
 
         # Anti-pattern: CC1 and CC2 tied together to the same non-ground net
         if cc1_net and cc2_net and cc1_net == cc2_net and not is_ground_net(cc1_net):
@@ -87,7 +105,7 @@ def check_r1_usbc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) 
             continue
 
         # Check each CC pin independently
-        for cc_label, cc_net in (("CC1", cc1_net), ("CC2", cc2_net)):
+        for cc_label, cc_pin_name, cc_net in (("CC1", cc1_pin_name, cc1_net), ("CC2", cc2_pin_name, cc2_net)):
             if not cc_net:
                 target_net = f"USB_{cc_label}"
                 findings.append(
@@ -97,12 +115,12 @@ def check_r1_usbc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) 
                         severity=Severity.CRITICAL,
                         title=f"{comp.designator} 的 {cc_label} 引脚悬空，缺失 5.1kΩ 下拉电阻",
                         description=(
-                            f"Type-C 器件 {comp.designator} 的 {cc_label} 引脚完全悬空未接 5.1kΩ 下拉电阻到 {gnd_net}，"
+                            f"Type-C 器件 {comp.designator} 的 {cc_label} ({cc_pin_name}) 引脚完全悬空未接 5.1kΩ 下拉电阻到 {gnd_net}，"
                             "使用双头 Type-C (C-to-C) 供电线时充电头无法识别受电设备（UFP），将完全无 5V VBUS 输出。"
                         ),
                         component_designators=[comp.designator],
                         net_names=[target_net],
-                        evidence={"connector": comp.designator, "pin": cc_label, "net": "", "pin_missing_net": True},
+                        evidence={"connector": comp.designator, "pin": cc_pin_name, "net": "", "pin_missing_net": True},
                         auto_fixable=True,
                         suggested_actions=[
                             EcoActionHint(
@@ -110,14 +128,14 @@ def check_r1_usbc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) 
                                 target_designator=comp.designator,
                                 target_net=target_net,
                                 params={
-                                    "pin_name": cc_label,
+                                    "pin_name": cc_pin_name,
                                     "pin_missing_net": True,
                                     "ohms": 5100.0,
                                     "rail": gnd_net,
                                     "footprint": "0603",
                                     "preferred_lcsc": "C23186",
                                 },
-                                reason=f"从 {comp.designator}.{cc_label} 引出网络 {target_net} 并补全 5.1kΩ 基础库下拉电阻至 {gnd_net}。",
+                                reason=f"从 {comp.designator}.{cc_pin_name} 引出网络 {target_net} 并补全 5.1kΩ 基础库下拉电阻至 {gnd_net}。",
                             )
                         ],
                     )
