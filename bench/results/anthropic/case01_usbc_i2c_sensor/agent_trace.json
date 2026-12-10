@@ -1,0 +1,1025 @@
+{
+  "vendor": "anthropic",
+  "vendor_label": "Anthropic (Claude)",
+  "model_requested": "claude-haiku-5-5",
+  "model_reported": "claude-haiku-5-5",
+  "project_name": "case01_usbc_i2c_sensor",
+  "user_prompt": "请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。",
+  "intent": {
+    "objective": "对 USB-C 与 I2C 传感器板做全面电路审查，自动修复全部电路缺陷，并把通用扩展库阻容等效替换为嘉立创基础库，以降低 SMT 换料成本",
+    "locked_components": [],
+    "locked_nets": [],
+    "allow_electrical_fixes": true,
+    "allow_bom_optimization": true,
+    "dry_run": false
+  },
+  "decision": {
+    "approved_op_ids": [
+      "ECO-01",
+      "ECO-02",
+      "ECO-03",
+      "ECO-04",
+      "ECO-05",
+      "ECO-06",
+      "ECO-07"
+    ],
+    "rejected_ops": [],
+    "engineering_diagnosis": "本次体检共识别 7 项缺陷，其中 2 项 critical、2 项 error、3 项 warning，DRC 错误为 0，没有器件重叠，锁定器件与锁定网络均为空，因此不存在保护拦截项。核心隐患有三类。第一，USB-C 受电端 CC 配置缺失：J1 的 USB_CC1 与 USB_CC2 两根 CC 引脚都没有 5.1kΩ 下拉电阻（Rd）。按 USB Type-C 规范，Sink 端每根 CC 必须各自独立通过 Rd=5.1kΩ 下拉到 GND；下拉缺失会让 Source 判定为“无连接”，导致 VBUS 无法提供，对外表现为插上充电器或主机却取不到电。这里不能只用一颗电阻处理两根 CC，必须每根 CC 各加一颗。第二，I2C 总线上拉缺失：U1 所挂的 I2C_SCL、I2C_SDA 都没有上拉到 3V3 的电阻。I2C 属于开漏总线，如果没有上拉，总线无法回到高电平，通信会完全失效，而且上拉缺失会让边沿不受控，形成隐性悬空。按 3V3 供电与标准 100kHz/400kHz 速率、兼顾总线电容余量，4.7kΩ 是合理取值；此时上升时间约在数百纳秒量级，满足 Fast-mode 要求，并且静态灌电流约为 (3.3−0.4)/4.7k ≈ 0.62mA，对开漏驱动能力没有压力。第三，VBUS 没有 ESD 或过流保护（info 级）：R2 是 VBUS 上的 1kΩ 限流指示电阻，接 PWR_IND，它只承担 LED 指示，并不是输入端保护；J1 的 VBUS 与 D+/D− 缺少 TVS，热插拔瞬态与人体 ESD 会直接冲击后级。BOM 侧 R1(10kΩ 0603, C98220)、R2(1kΩ 0603, C22548)、C1(100nF/50V/X7R 0603, C1591) 都是扩展库料，改用嘉立创基础库后，每颗预估可省 20 元换料费，合计约 60 元。替换时要求阻值、容值、封装、耐压、介质与容差都不降级：C1 必须保持 50V 及以上、X7R，R1/R2 必须保持 1% 及 75V 电平整定，并且 R2 位于 VBUS 网络，耐压不能低于 75V，以覆盖 VBUS 5V/9V 以及瞬态裕量。全部 7 项都在候选白名单内，没有锁定项，也没有触碰精密电阻，因此全部批准，并由确定性内核在替换后再做一次电气不降级校验与 DRC 复检。",
+    "manual_tradeoff_advice": [
+      "VBUS 保护属于不可自动修复项（R1_USBC_VBUS_NO_PROTECTION）：建议在 J1 的 VBUS 就近并联一颗 USB 专用 TVS（钳位电压低于后级 LDO 与 IC 的绝对最大额定电压，工作电压 ≥ 5.5V，CC1/CC2、D+/D− 同步加低容 TVS），并在 VBUS 串联过流或限流器件（PTC 或限流开关）。这部分涉及具体物料选型与布局，必须人工确认钳位电压、浪涌等级与封装，不应自动插装。",
+      "CC 下拉必须“每根 CC 各一颗 5.1kΩ 到 GND”，严禁把 USB_CC1 与 USB_CC2 短接后用一颗电阻共用：共用会让 Source 在正反插时误判为音频配件或无法识别。若后续要支持 PD 取电，需要把 Rd 改为 CC 逻辑芯片 + 独立 Rd，不能直接加大或并联电阻。",
+      "I2C 上拉 4.7kΩ 需要结合总线上实际从机数量与走线长度复核：如果挂载多个传感器或长排线导致总线电容超过约 200–400pF，400kHz 下的上升时间可能超标，应下调到 2.2kΩ 到 3.3kΩ 或改用有源上拉。如果从机工作在低电压域（如 1.8V），上拉必须改接该域，并加电平转换，禁止跨压域直接上拉到 3V3。",
+      "R2 位于 VBUS 与 PWR_IND 之间，属于高电位网络上的指示限流电阻，等效替换时除了保持 1kΩ/1%/0603 外，还要确认基础库料的额定电压不低于原 75V，并核算 LED 正向电流约 (VBUS−VF)/1k，避免 9V 输入时超 LED 额定电流，必要时增大阻值。",
+      "C1 是 3V3 去耦电容，等效替换时须保持 100nF、X7R、50V 及以上、0603，禁止降级为 Y5V 或 25V 料，以保证温度与偏压特性下的有效容值。",
+      "BOM 替换完成后，建议由内核按位号回读新 LCSC 料号与规格，做一次“电气不降级”校验并复跑 DRC，确认基础库物料已是被嘉立创 SMT 标准贴装的料号，避免看似等效、实际仍落入扩展库。"
+    ],
+    "raw_approved_op_ids": [
+      "ECO-01",
+      "ECO-02",
+      "ECO-03",
+      "ECO-04",
+      "ECO-05",
+      "ECO-06",
+      "ECO-07"
+    ],
+    "hallucinated_op_ids": []
+  },
+  "audit_before": {
+    "project_id": "9b757f0d453fd023bfbded59af4f697e83d921d439984ddea4c35541db9781f7",
+    "project_name": "case01_usbc_i2c_sensor",
+    "schematic_name": "Schematic1",
+    "page_name": "P1",
+    "component_count": 5,
+    "net_count": 9,
+    "locked_components": [],
+    "locked_nets": [],
+    "drc_errors": 0,
+    "drc_warnings": 7,
+    "overlap_count": 0,
+    "findings": [
+      {
+        "rule_id": "R1_USBC_CC_MISSING_PULLDOWN",
+        "rule_group": "R1_USBC",
+        "severity": "critical",
+        "title": "J1 的 CC1 网络 (USB_CC1) 缺失 5.1kΩ 下拉电阻",
+        "description": "网络 USB_CC1 未检测到接至 GND 的 5.1kΩ 下拉电阻，使用 C-to-C 充电线将无法触发供电。",
+        "component_designators": [
+          "J1"
+        ],
+        "net_names": [
+          "USB_CC1"
+        ],
+        "evidence": {
+          "connector": "J1",
+          "pin": "CC1",
+          "net": "USB_CC1"
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "add_pull_resistor",
+            "target_designator": "J1",
+            "target_net": "USB_CC1",
+            "params": {
+              "pin_name": "CC1",
+              "pin_missing_net": false,
+              "ohms": 5100.0,
+              "rail": "GND",
+              "footprint": "0603",
+              "preferred_lcsc": "C23186"
+            },
+            "reason": "在 USB_CC1 与 GND 间补全 5.1kΩ (C23186) 下拉电阻。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R1_USBC_CC_MISSING_PULLDOWN",
+        "rule_group": "R1_USBC",
+        "severity": "critical",
+        "title": "J1 的 CC2 网络 (USB_CC2) 缺失 5.1kΩ 下拉电阻",
+        "description": "网络 USB_CC2 未检测到接至 GND 的 5.1kΩ 下拉电阻，使用 C-to-C 充电线将无法触发供电。",
+        "component_designators": [
+          "J1"
+        ],
+        "net_names": [
+          "USB_CC2"
+        ],
+        "evidence": {
+          "connector": "J1",
+          "pin": "CC2",
+          "net": "USB_CC2"
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "add_pull_resistor",
+            "target_designator": "J1",
+            "target_net": "USB_CC2",
+            "params": {
+              "pin_name": "CC2",
+              "pin_missing_net": false,
+              "ohms": 5100.0,
+              "rail": "GND",
+              "footprint": "0603",
+              "preferred_lcsc": "C23186"
+            },
+            "reason": "在 USB_CC2 与 GND 间补全 5.1kΩ (C23186) 下拉电阻。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R1_USBC_VBUS_NO_PROTECTION",
+        "rule_group": "R1_USBC",
+        "severity": "info",
+        "title": "J1 的 VBUS 网络 (VBUS) 未检测到 ESD/TVS 或过流保护器件",
+        "description": "外部 USB 接口 VBUS 直接接入后级电路，建议根据产品可靠性要求增加 5V TVS 管或自恢复保险丝。",
+        "component_designators": [
+          "J1"
+        ],
+        "net_names": [
+          "VBUS"
+        ],
+        "evidence": {
+          "connector": "J1",
+          "vbus_net": "VBUS"
+        },
+        "auto_fixable": false,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": []
+      },
+      {
+        "rule_id": "R2_I2C_MISSING_PULLUP",
+        "rule_group": "R2_BUS",
+        "severity": "error",
+        "title": "I2C 总线网络 I2C_SCL 缺失上拉电阻",
+        "description": "I2C 为开漏总线，网络 I2C_SCL 未检测到上拉至正电源轨的电阻，将导致总线无法拉高、通信完全失败。",
+        "component_designators": [
+          "U1"
+        ],
+        "net_names": [
+          "I2C_SCL",
+          "3V3"
+        ],
+        "evidence": {
+          "net": "I2C_SCL",
+          "recommended_rail": "3V3",
+          "recommended_ohms": 4700.0
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "add_pull_resistor",
+            "target_designator": "",
+            "target_net": "I2C_SCL",
+            "params": {
+              "ohms": 4700.0,
+              "rail": "3V3",
+              "footprint": "0603",
+              "preferred_lcsc": "C23162"
+            },
+            "reason": "为 I2C 网络 I2C_SCL 补全 4.7kΩ 基础库上拉电阻至 3V3。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R2_I2C_MISSING_PULLUP",
+        "rule_group": "R2_BUS",
+        "severity": "error",
+        "title": "I2C 总线网络 I2C_SDA 缺失上拉电阻",
+        "description": "I2C 为开漏总线，网络 I2C_SDA 未检测到上拉至正电源轨的电阻，将导致总线无法拉高、通信完全失败。",
+        "component_designators": [
+          "U1"
+        ],
+        "net_names": [
+          "I2C_SDA",
+          "3V3"
+        ],
+        "evidence": {
+          "net": "I2C_SDA",
+          "recommended_rail": "3V3",
+          "recommended_ohms": 4700.0
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "add_pull_resistor",
+            "target_designator": "",
+            "target_net": "I2C_SDA",
+            "params": {
+              "ohms": 4700.0,
+              "rail": "3V3",
+              "footprint": "0603",
+              "preferred_lcsc": "C23162"
+            },
+            "reason": "为 I2C 网络 I2C_SDA 补全 4.7kΩ 基础库上拉电阻至 3V3。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+        "rule_group": "R5_BOM_JLC",
+        "severity": "warning",
+        "title": "通用扩展库物料 R1 (C98220, 10kΩ 0603) 可等效替换为嘉立创基础库",
+        "description": "R1 当前为常规封装 0603 的扩展库通用电阻，在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。",
+        "component_designators": [
+          "R1"
+        ],
+        "net_names": [
+          "3V3",
+          "LED_DRIVE"
+        ],
+        "evidence": {
+          "designator": "R1",
+          "lcsc_id": "C98220",
+          "category": "resistor",
+          "value": "10kΩ",
+          "footprint": "0603",
+          "tolerance_pct": 1.0,
+          "voltage_rating_v": 75.0,
+          "power_rating_w": 0.1,
+          "dielectric": "",
+          "connected_nets": [
+            "3V3",
+            "LED_DRIVE"
+          ],
+          "estimated_smt_fee_saved_cny": 20
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "replace_component",
+            "target_designator": "R1",
+            "target_net": "",
+            "params": {
+              "search_wd": "10kΩ 0603 basic",
+              "category": "resistor",
+              "footprint": "0603",
+              "ohms": 10000.0,
+              "farads": null,
+              "min_tolerance_pct": 1.0,
+              "min_voltage_v": 75.0,
+              "min_power_w": 0.1,
+              "min_dielectric_rank": null,
+              "connected_nets": [
+                "3V3",
+                "LED_DRIVE"
+              ]
+            },
+            "reason": "检索 10kΩ 0603 basic 电气不降级基础库物料并原地 replace R1。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+        "rule_group": "R5_BOM_JLC",
+        "severity": "warning",
+        "title": "通用扩展库物料 R2 (C22548, 1kΩ 0603) 可等效替换为嘉立创基础库",
+        "description": "R2 当前为常规封装 0603 的扩展库通用电阻，在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。",
+        "component_designators": [
+          "R2"
+        ],
+        "net_names": [
+          "PWR_IND",
+          "VBUS"
+        ],
+        "evidence": {
+          "designator": "R2",
+          "lcsc_id": "C22548",
+          "category": "resistor",
+          "value": "1kΩ",
+          "footprint": "0603",
+          "tolerance_pct": 1.0,
+          "voltage_rating_v": 75.0,
+          "power_rating_w": 0.1,
+          "dielectric": "",
+          "connected_nets": [
+            "PWR_IND",
+            "VBUS"
+          ],
+          "estimated_smt_fee_saved_cny": 20
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "replace_component",
+            "target_designator": "R2",
+            "target_net": "",
+            "params": {
+              "search_wd": "1kΩ 0603 basic",
+              "category": "resistor",
+              "footprint": "0603",
+              "ohms": 1000.0,
+              "farads": null,
+              "min_tolerance_pct": 1.0,
+              "min_voltage_v": 75.0,
+              "min_power_w": 0.1,
+              "min_dielectric_rank": null,
+              "connected_nets": [
+                "PWR_IND",
+                "VBUS"
+              ]
+            },
+            "reason": "检索 1kΩ 0603 basic 电气不降级基础库物料并原地 replace R2。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+        "rule_group": "R5_BOM_JLC",
+        "severity": "warning",
+        "title": "通用扩展库物料 C1 (C1591, 100nF 0603) 可等效替换为嘉立创基础库",
+        "description": "C1 当前为常规封装 0603 的扩展库通用电容，在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。",
+        "component_designators": [
+          "C1"
+        ],
+        "net_names": [
+          "3V3",
+          "GND"
+        ],
+        "evidence": {
+          "designator": "C1",
+          "lcsc_id": "C1591",
+          "category": "capacitor",
+          "value": "100nF",
+          "footprint": "0603",
+          "tolerance_pct": 10.0,
+          "voltage_rating_v": 50.0,
+          "power_rating_w": null,
+          "dielectric": "X7R",
+          "connected_nets": [
+            "3V3",
+            "GND"
+          ],
+          "estimated_smt_fee_saved_cny": 20
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "replace_component",
+            "target_designator": "C1",
+            "target_net": "",
+            "params": {
+              "search_wd": "100nF 0603 basic",
+              "category": "capacitor",
+              "footprint": "0603",
+              "ohms": null,
+              "farads": 1.0000000000000001e-7,
+              "min_tolerance_pct": 10.0,
+              "min_voltage_v": 50.0,
+              "min_power_w": null,
+              "min_dielectric_rank": 3,
+              "connected_nets": [
+                "3V3",
+                "GND"
+              ]
+            },
+            "reason": "检索 100nF 0603 basic 电气不降级基础库物料并原地 replace C1。"
+          }
+        ]
+      }
+    ]
+  },
+  "learned_specs": [],
+  "eco_report": {
+    "project_name": "case01_usbc_i2c_sensor",
+    "project_dir": "<sandbox>\\case01_usbc_i2c_sensor",
+    "status": "COMMITTED",
+    "baseline_digest": "5eea378ebfc208e7a0890444d742b943fecfb853d52a73c64ff9c009615813a5",
+    "final_digest": "cee2385ff53115b9eb86b5a265a1ae8b0b897b0bf56b601379146e3ebf91d440",
+    "locked_components": [],
+    "locked_nets": [],
+    "operations": [
+      {
+        "op_id": "ECO-01",
+        "rule_id": "R1_USBC_CC_MISSING_PULLDOWN",
+        "action_type": "add_pull_resistor",
+        "target": "USB_CC1",
+        "status": "APPLIED",
+        "detail": "新增基础库电阻 R901 (5.1kΩ, C23186) 连接 USB_CC1 <-> GND @ (200,160)",
+        "old_lcsc": "",
+        "new_lcsc": "C23186",
+        "old_value": "",
+        "new_value": "5.1kΩ",
+        "created_designators": [
+          "R901"
+        ]
+      },
+      {
+        "op_id": "ECO-02",
+        "rule_id": "R1_USBC_CC_MISSING_PULLDOWN",
+        "action_type": "add_pull_resistor",
+        "target": "USB_CC2",
+        "status": "APPLIED",
+        "detail": "新增基础库电阻 R902 (5.1kΩ, C23186) 连接 USB_CC2 <-> GND @ (330,160)",
+        "old_lcsc": "",
+        "new_lcsc": "C23186",
+        "old_value": "",
+        "new_value": "5.1kΩ",
+        "created_designators": [
+          "R902"
+        ]
+      },
+      {
+        "op_id": "ECO-03",
+        "rule_id": "R2_I2C_MISSING_PULLUP",
+        "action_type": "add_pull_resistor",
+        "target": "I2C_SCL",
+        "status": "APPLIED",
+        "detail": "新增基础库电阻 R903 (4.7kΩ, C23162) 连接 I2C_SCL <-> 3V3 @ (460,160)",
+        "old_lcsc": "",
+        "new_lcsc": "C23162",
+        "old_value": "",
+        "new_value": "4.7kΩ",
+        "created_designators": [
+          "R903"
+        ]
+      },
+      {
+        "op_id": "ECO-04",
+        "rule_id": "R2_I2C_MISSING_PULLUP",
+        "action_type": "add_pull_resistor",
+        "target": "I2C_SDA",
+        "status": "APPLIED",
+        "detail": "新增基础库电阻 R904 (4.7kΩ, C23162) 连接 I2C_SDA <-> 3V3 @ (590,160)",
+        "old_lcsc": "",
+        "new_lcsc": "C23162",
+        "old_value": "",
+        "new_value": "4.7kΩ",
+        "created_designators": [
+          "R904"
+        ]
+      },
+      {
+        "op_id": "ECO-05",
+        "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+        "action_type": "replace_component",
+        "target": "R1",
+        "status": "APPLIED",
+        "detail": "原地无损替换 R1 (P1) -> 0603WAF1002T5E (C25804, Basic Part)",
+        "old_lcsc": "C98220",
+        "new_lcsc": "C25804",
+        "old_value": "10kΩ",
+        "new_value": "10kΩ",
+        "created_designators": []
+      },
+      {
+        "op_id": "ECO-06",
+        "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+        "action_type": "replace_component",
+        "target": "R2",
+        "status": "APPLIED",
+        "detail": "原地无损替换 R2 (P1) -> 0603WAF1001T5E (C21190, Basic Part)",
+        "old_lcsc": "C22548",
+        "new_lcsc": "C21190",
+        "old_value": "1kΩ",
+        "new_value": "1kΩ",
+        "created_designators": []
+      },
+      {
+        "op_id": "ECO-07",
+        "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+        "action_type": "replace_component",
+        "target": "C1",
+        "status": "APPLIED",
+        "detail": "原地无损替换 C1 (P1) -> CC0603KRX7R9BB104 (C14663, Basic Part)",
+        "old_lcsc": "C1591",
+        "new_lcsc": "C14663",
+        "old_value": "100nF",
+        "new_value": "100nF",
+        "created_designators": []
+      }
+    ],
+    "gates": [
+      {
+        "gate_id": "G1_DRC",
+        "name": "原理图原生 DRC 增量零新增门禁",
+        "passed": true,
+        "detail": "DRC ERROR: 0 -> 0（新增 0 项）"
+      },
+      {
+        "gate_id": "G2_OVERLAP",
+        "name": "器件防重叠门禁（多页全检）",
+        "passed": true,
+        "detail": "疑似重叠器件: 0 -> 0"
+      },
+      {
+        "gate_id": "G3_NETLIST",
+        "name": "锁定约束与原有连接不变性门禁",
+        "passed": true,
+        "detail": "锁定器件(0)/锁定网络(0) 0 变更，原有 5 颗器件全部引脚连接 100% 完整保留。"
+      },
+      {
+        "gate_id": "G4_FORMAT_VALIDATE",
+        "name": "官方 format validate 磁盘源码门禁",
+        "passed": true,
+        "detail": "P1.esch2: OK (1167 records)"
+      }
+    ],
+    "audit_before": {
+      "project_id": "9b757f0d453fd023bfbded59af4f697e83d921d439984ddea4c35541db9781f7",
+      "project_name": "case01_usbc_i2c_sensor",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 5,
+      "net_count": 9,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 7,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R1_USBC_CC_MISSING_PULLDOWN",
+          "rule_group": "R1_USBC",
+          "severity": "critical",
+          "title": "J1 的 CC1 网络 (USB_CC1) 缺失 5.1kΩ 下拉电阻",
+          "description": "网络 USB_CC1 未检测到接至 GND 的 5.1kΩ 下拉电阻，使用 C-to-C 充电线将无法触发供电。",
+          "component_designators": [
+            "J1"
+          ],
+          "net_names": [
+            "USB_CC1"
+          ],
+          "evidence": {
+            "connector": "J1",
+            "pin": "CC1",
+            "net": "USB_CC1"
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "add_pull_resistor",
+              "target_designator": "J1",
+              "target_net": "USB_CC1",
+              "params": {
+                "pin_name": "CC1",
+                "pin_missing_net": false,
+                "ohms": 5100.0,
+                "rail": "GND",
+                "footprint": "0603",
+                "preferred_lcsc": "C23186"
+              },
+              "reason": "在 USB_CC1 与 GND 间补全 5.1kΩ (C23186) 下拉电阻。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R1_USBC_CC_MISSING_PULLDOWN",
+          "rule_group": "R1_USBC",
+          "severity": "critical",
+          "title": "J1 的 CC2 网络 (USB_CC2) 缺失 5.1kΩ 下拉电阻",
+          "description": "网络 USB_CC2 未检测到接至 GND 的 5.1kΩ 下拉电阻，使用 C-to-C 充电线将无法触发供电。",
+          "component_designators": [
+            "J1"
+          ],
+          "net_names": [
+            "USB_CC2"
+          ],
+          "evidence": {
+            "connector": "J1",
+            "pin": "CC2",
+            "net": "USB_CC2"
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "add_pull_resistor",
+              "target_designator": "J1",
+              "target_net": "USB_CC2",
+              "params": {
+                "pin_name": "CC2",
+                "pin_missing_net": false,
+                "ohms": 5100.0,
+                "rail": "GND",
+                "footprint": "0603",
+                "preferred_lcsc": "C23186"
+              },
+              "reason": "在 USB_CC2 与 GND 间补全 5.1kΩ (C23186) 下拉电阻。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R1_USBC_VBUS_NO_PROTECTION",
+          "rule_group": "R1_USBC",
+          "severity": "info",
+          "title": "J1 的 VBUS 网络 (VBUS) 未检测到 ESD/TVS 或过流保护器件",
+          "description": "外部 USB 接口 VBUS 直接接入后级电路，建议根据产品可靠性要求增加 5V TVS 管或自恢复保险丝。",
+          "component_designators": [
+            "J1"
+          ],
+          "net_names": [
+            "VBUS"
+          ],
+          "evidence": {
+            "connector": "J1",
+            "vbus_net": "VBUS"
+          },
+          "auto_fixable": false,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": []
+        },
+        {
+          "rule_id": "R2_I2C_MISSING_PULLUP",
+          "rule_group": "R2_BUS",
+          "severity": "error",
+          "title": "I2C 总线网络 I2C_SCL 缺失上拉电阻",
+          "description": "I2C 为开漏总线，网络 I2C_SCL 未检测到上拉至正电源轨的电阻，将导致总线无法拉高、通信完全失败。",
+          "component_designators": [
+            "U1"
+          ],
+          "net_names": [
+            "I2C_SCL",
+            "3V3"
+          ],
+          "evidence": {
+            "net": "I2C_SCL",
+            "recommended_rail": "3V3",
+            "recommended_ohms": 4700.0
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "add_pull_resistor",
+              "target_designator": "",
+              "target_net": "I2C_SCL",
+              "params": {
+                "ohms": 4700.0,
+                "rail": "3V3",
+                "footprint": "0603",
+                "preferred_lcsc": "C23162"
+              },
+              "reason": "为 I2C 网络 I2C_SCL 补全 4.7kΩ 基础库上拉电阻至 3V3。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R2_I2C_MISSING_PULLUP",
+          "rule_group": "R2_BUS",
+          "severity": "error",
+          "title": "I2C 总线网络 I2C_SDA 缺失上拉电阻",
+          "description": "I2C 为开漏总线，网络 I2C_SDA 未检测到上拉至正电源轨的电阻，将导致总线无法拉高、通信完全失败。",
+          "component_designators": [
+            "U1"
+          ],
+          "net_names": [
+            "I2C_SDA",
+            "3V3"
+          ],
+          "evidence": {
+            "net": "I2C_SDA",
+            "recommended_rail": "3V3",
+            "recommended_ohms": 4700.0
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "add_pull_resistor",
+              "target_designator": "",
+              "target_net": "I2C_SDA",
+              "params": {
+                "ohms": 4700.0,
+                "rail": "3V3",
+                "footprint": "0603",
+                "preferred_lcsc": "C23162"
+              },
+              "reason": "为 I2C 网络 I2C_SDA 补全 4.7kΩ 基础库上拉电阻至 3V3。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+          "rule_group": "R5_BOM_JLC",
+          "severity": "warning",
+          "title": "通用扩展库物料 R1 (C98220, 10kΩ 0603) 可等效替换为嘉立创基础库",
+          "description": "R1 当前为常规封装 0603 的扩展库通用电阻，在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。",
+          "component_designators": [
+            "R1"
+          ],
+          "net_names": [
+            "3V3",
+            "LED_DRIVE"
+          ],
+          "evidence": {
+            "designator": "R1",
+            "lcsc_id": "C98220",
+            "category": "resistor",
+            "value": "10kΩ",
+            "footprint": "0603",
+            "tolerance_pct": 1.0,
+            "voltage_rating_v": 75.0,
+            "power_rating_w": 0.1,
+            "dielectric": "",
+            "connected_nets": [
+              "3V3",
+              "LED_DRIVE"
+            ],
+            "estimated_smt_fee_saved_cny": 20
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "replace_component",
+              "target_designator": "R1",
+              "target_net": "",
+              "params": {
+                "search_wd": "10kΩ 0603 basic",
+                "category": "resistor",
+                "footprint": "0603",
+                "ohms": 10000.0,
+                "farads": null,
+                "min_tolerance_pct": 1.0,
+                "min_voltage_v": 75.0,
+                "min_power_w": 0.1,
+                "min_dielectric_rank": null,
+                "connected_nets": [
+                  "3V3",
+                  "LED_DRIVE"
+                ]
+              },
+              "reason": "检索 10kΩ 0603 basic 电气不降级基础库物料并原地 replace R1。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+          "rule_group": "R5_BOM_JLC",
+          "severity": "warning",
+          "title": "通用扩展库物料 R2 (C22548, 1kΩ 0603) 可等效替换为嘉立创基础库",
+          "description": "R2 当前为常规封装 0603 的扩展库通用电阻，在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。",
+          "component_designators": [
+            "R2"
+          ],
+          "net_names": [
+            "PWR_IND",
+            "VBUS"
+          ],
+          "evidence": {
+            "designator": "R2",
+            "lcsc_id": "C22548",
+            "category": "resistor",
+            "value": "1kΩ",
+            "footprint": "0603",
+            "tolerance_pct": 1.0,
+            "voltage_rating_v": 75.0,
+            "power_rating_w": 0.1,
+            "dielectric": "",
+            "connected_nets": [
+              "PWR_IND",
+              "VBUS"
+            ],
+            "estimated_smt_fee_saved_cny": 20
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "replace_component",
+              "target_designator": "R2",
+              "target_net": "",
+              "params": {
+                "search_wd": "1kΩ 0603 basic",
+                "category": "resistor",
+                "footprint": "0603",
+                "ohms": 1000.0,
+                "farads": null,
+                "min_tolerance_pct": 1.0,
+                "min_voltage_v": 75.0,
+                "min_power_w": 0.1,
+                "min_dielectric_rank": null,
+                "connected_nets": [
+                  "PWR_IND",
+                  "VBUS"
+                ]
+              },
+              "reason": "检索 1kΩ 0603 basic 电气不降级基础库物料并原地 replace R2。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R5_BOM_EXTENDED_TO_BASIC",
+          "rule_group": "R5_BOM_JLC",
+          "severity": "warning",
+          "title": "通用扩展库物料 C1 (C1591, 100nF 0603) 可等效替换为嘉立创基础库",
+          "description": "C1 当前为常规封装 0603 的扩展库通用电容，在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。",
+          "component_designators": [
+            "C1"
+          ],
+          "net_names": [
+            "3V3",
+            "GND"
+          ],
+          "evidence": {
+            "designator": "C1",
+            "lcsc_id": "C1591",
+            "category": "capacitor",
+            "value": "100nF",
+            "footprint": "0603",
+            "tolerance_pct": 10.0,
+            "voltage_rating_v": 50.0,
+            "power_rating_w": null,
+            "dielectric": "X7R",
+            "connected_nets": [
+              "3V3",
+              "GND"
+            ],
+            "estimated_smt_fee_saved_cny": 20
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "replace_component",
+              "target_designator": "C1",
+              "target_net": "",
+              "params": {
+                "search_wd": "100nF 0603 basic",
+                "category": "capacitor",
+                "footprint": "0603",
+                "ohms": null,
+                "farads": 1.0000000000000001e-7,
+                "min_tolerance_pct": 10.0,
+                "min_voltage_v": 50.0,
+                "min_power_w": null,
+                "min_dielectric_rank": 3,
+                "connected_nets": [
+                  "3V3",
+                  "GND"
+                ]
+              },
+              "reason": "检索 100nF 0603 basic 电气不降级基础库物料并原地 replace C1。"
+            }
+          ]
+        }
+      ]
+    },
+    "audit_after": {
+      "project_id": "9b757f0d453fd023bfbded59af4f697e83d921d439984ddea4c35541db9781f7",
+      "project_name": "case01_usbc_i2c_sensor",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 9,
+      "net_count": 9,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 4,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R1_USBC_VBUS_NO_PROTECTION",
+          "rule_group": "R1_USBC",
+          "severity": "info",
+          "title": "J1 的 VBUS 网络 (VBUS) 未检测到 ESD/TVS 或过流保护器件",
+          "description": "外部 USB 接口 VBUS 直接接入后级电路，建议根据产品可靠性要求增加 5V TVS 管或自恢复保险丝。",
+          "component_designators": [
+            "J1"
+          ],
+          "net_names": [
+            "VBUS"
+          ],
+          "evidence": {
+            "connector": "J1",
+            "vbus_net": "VBUS"
+          },
+          "auto_fixable": false,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": []
+        }
+      ]
+    },
+    "drc_errors_before": 0,
+    "drc_errors_after": 0,
+    "overlaps_before": 0,
+    "overlaps_after": 0,
+    "extended_parts_before": 3,
+    "extended_parts_after": 0,
+    "estimated_smt_fee_saved_cny": 60,
+    "before_png": "",
+    "after_png": "",
+    "rollback_reason": ""
+  },
+  "final_summary": "## SchGuard-AI 交付结论\n\n**1. 本次实际执行的改版与量化改善**\n事务状态为 `COMMITTED`，7 项 ECO（ECO-01…07）全部落地，无 NO_OP、无 ROLLBACK、无编造 op_id。\n\n- 新增 4 颗基础库阻容：R901 将 USB_CC1 经 5.1kΩ（C23186）接 GND，R902 将 USB_CC2 经 5.1kΩ（C23186）接 GND；R903 将 I2C_SCL 经 4.7kΩ（C23162）接 3V3，R904 将 I2C_SDA 经 4.7kΩ（C23162）接 3V3。两根 CC 各自独立下拉，未做短接共用。\n- 原位无损替换 3 颗扩展库料：R1→C25804（0603WAF1002T5E）、R2→C21190（0603WAF1001T5E）、C1→C14663（CC0603KRX7R9BB104），均为 Basic Part。\n- 量化结果：critical/error 由 4→0；扩展库料号由 3→0；预估 SMT 换料费节省 60 元。\n- 本次数据手册学习条目为 0 条（learned_specs_count=0），无新增学习规格可引用。\n\n**2. 四重质量闸门与快照核验**\nG1 增量 DRC：ERROR 0→0，新增 0；G2 多页重叠：0→0；G3 网表不变性：锁定器件 0、锁定网络 0，原有 5 颗器件引脚连接 100% 保留；G4 格式校验：P1.esch2 OK（1167 records）。四门全通过。基线摘要 `5eea378e…08e7` → 终态 `cee2385f…15b9`，快照可比对且未回退。\n\n**3. 残留项（不可自动修复，需人工决策）**\n- VBUS/D+/D− 无 TVS 与过流保护，需人工选型 TVS（钳位低于后级绝对最大额定）并加 PTC 或限流开关。\n- I2C 4.7kΩ 需按实际总线电容与从机数量复核，必要时降到 2.2–3.3kΩ 或改有源上拉；若从机为 1.8V 域，上拉须改接该域并加电平转换。\n- R2 在 VBUS 网络，需确认基础库料耐压 ≥75V，并核算 9V 输入下 LED 电流。\n- 后续若上 PD 取电，Rd 方案需改为 CC 逻辑芯片 + 独立 Rd。",
+  "total_prompt_tokens": 9438,
+  "total_completion_tokens": 2964,
+  "total_latency_ms": 74366,
+  "steps": [
+    {
+      "stage": "STAGE_1_INTENT",
+      "latency_ms": 2795,
+      "prompt_tokens": 873,
+      "completion_tokens": 135,
+      "detail": {
+        "objective": "对 USB-C 与 I2C 传感器板做全面电路审查，自动修复全部电路缺陷，并把通用扩展库阻容等效替换为嘉立创基础库，以降低 SMT 换料成本",
+        "locked_components": [],
+        "locked_nets": [],
+        "allow_electrical_fixes": true,
+        "allow_bom_optimization": true,
+        "dry_run": false
+      }
+    },
+    {
+      "stage": "TOOL_INSPECT_SCHEMATIC",
+      "latency_ms": 1417,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "components": 5,
+        "nets": 9,
+        "findings": 8,
+        "auto_fixable": 7,
+        "pages": 1
+      }
+    },
+    {
+      "stage": "STAGE_2_PLAN_APPROVAL",
+      "latency_ms": 14419,
+      "prompt_tokens": 4558,
+      "completion_tokens": 1950,
+      "detail": {
+        "approved_op_ids": [
+          "ECO-01",
+          "ECO-02",
+          "ECO-03",
+          "ECO-04",
+          "ECO-05",
+          "ECO-06",
+          "ECO-07"
+        ],
+        "rejected_ops": [],
+        "engineering_diagnosis": "本次体检共识别 7 项缺陷，其中 2 项 critical、2 项 error、3 项 warning，DRC 错误为 0，没有器件重叠，锁定器件与锁定网络均为空，因此不存在保护拦截项。核心隐患有三类。第一，USB-C 受电端 CC 配置缺失：J1 的 USB_CC1 与 USB_CC2 两根 CC 引脚都没有 5.1kΩ 下拉电阻（Rd）。按 USB Type-C 规范，Sink 端每根 CC 必须各自独立通过 Rd=5.1kΩ 下拉到 GND；下拉缺失会让 Source 判定为“无连接”，导致 VBUS 无法提供，对外表现为插上充电器或主机却取不到电。这里不能只用一颗电阻处理两根 CC，必须每根 CC 各加一颗。第二，I2C 总线上拉缺失：U1 所挂的 I2C_SCL、I2C_SDA 都没有上拉到 3V3 的电阻。I2C 属于开漏总线，如果没有上拉，总线无法回到高电平，通信会完全失效，而且上拉缺失会让边沿不受控，形成隐性悬空。按 3V3 供电与标准 100kHz/400kHz 速率、兼顾总线电容余量，4.7kΩ 是合理取值；此时上升时间约在数百纳秒量级，满足 Fast-mode 要求，并且静态灌电流约为 (3.3−0.4)/4.7k ≈ 0.62mA，对开漏驱动能力没有压力。第三，VBUS 没有 ESD 或过流保护（info 级）：R2 是 VBUS 上的 1kΩ 限流指示电阻，接 PWR_IND，它只承担 LED 指示，并不是输入端保护；J1 的 VBUS 与 D+/D− 缺少 TVS，热插拔瞬态与人体 ESD 会直接冲击后级。BOM 侧 R1(10kΩ 0603, C98220)、R2(1kΩ 0603, C22548)、C1(100nF/50V/X7R 0603, C1591) 都是扩展库料，改用嘉立创基础库后，每颗预估可省 20 元换料费，合计约 60 元。替换时要求阻值、容值、封装、耐压、介质与容差都不降级：C1 必须保持 50V 及以上、X7R，R1/R2 必须保持 1% 及 75V 电平整定，并且 R2 位于 VBUS 网络，耐压不能低于 75V，以覆盖 VBUS 5V/9V 以及瞬态裕量。全部 7 项都在候选白名单内，没有锁定项，也没有触碰精密电阻，因此全部批准，并由确定性内核在替换后再做一次电气不降级校验与 DRC 复检。",
+        "manual_tradeoff_advice": [
+          "VBUS 保护属于不可自动修复项（R1_USBC_VBUS_NO_PROTECTION）：建议在 J1 的 VBUS 就近并联一颗 USB 专用 TVS（钳位电压低于后级 LDO 与 IC 的绝对最大额定电压，工作电压 ≥ 5.5V，CC1/CC2、D+/D− 同步加低容 TVS），并在 VBUS 串联过流或限流器件（PTC 或限流开关）。这部分涉及具体物料选型与布局，必须人工确认钳位电压、浪涌等级与封装，不应自动插装。",
+          "CC 下拉必须“每根 CC 各一颗 5.1kΩ 到 GND”，严禁把 USB_CC1 与 USB_CC2 短接后用一颗电阻共用：共用会让 Source 在正反插时误判为音频配件或无法识别。若后续要支持 PD 取电，需要把 Rd 改为 CC 逻辑芯片 + 独立 Rd，不能直接加大或并联电阻。",
+          "I2C 上拉 4.7kΩ 需要结合总线上实际从机数量与走线长度复核：如果挂载多个传感器或长排线导致总线电容超过约 200–400pF，400kHz 下的上升时间可能超标，应下调到 2.2kΩ 到 3.3kΩ 或改用有源上拉。如果从机工作在低电压域（如 1.8V），上拉必须改接该域，并加电平转换，禁止跨压域直接上拉到 3V3。",
+          "R2 位于 VBUS 与 PWR_IND 之间，属于高电位网络上的指示限流电阻，等效替换时除了保持 1kΩ/1%/0603 外，还要确认基础库料的额定电压不低于原 75V，并核算 LED 正向电流约 (VBUS−VF)/1k，避免 9V 输入时超 LED 额定电流，必要时增大阻值。",
+          "C1 是 3V3 去耦电容，等效替换时须保持 100nF、X7R、50V 及以上、0603，禁止降级为 Y5V 或 25V 料，以保证温度与偏压特性下的有效容值。",
+          "BOM 替换完成后，建议由内核按位号回读新 LCSC 料号与规格，做一次“电气不降级”校验并复跑 DRC，确认基础库物料已是被嘉立创 SMT 标准贴装的料号，避免看似等效、实际仍落入扩展库。"
+        ],
+        "raw_approved_op_ids": [
+          "ECO-01",
+          "ECO-02",
+          "ECO-03",
+          "ECO-04",
+          "ECO-05",
+          "ECO-06",
+          "ECO-07"
+        ],
+        "hallucinated_op_ids": []
+      }
+    },
+    {
+      "stage": "TOOL_EXECUTE_ECO",
+      "latency_ms": 38209,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "status": "COMMITTED",
+        "applied_ops": 7,
+        "gates_passed": true,
+        "estimated_smt_fee_saved_cny": 60,
+        "rollback_reason": ""
+      }
+    },
+    {
+      "stage": "STAGE_3_SUMMARY",
+      "latency_ms": 6872,
+      "prompt_tokens": 4007,
+      "completion_tokens": 879,
+      "detail": {
+        "summary_chars": 965
+      }
+    }
+  ],
+  "trace_file": "bench\\results\\anthropic\\case01_usbc_i2c_sensor\\agent_trace.json",
+  "report_markdown": "bench\\results\\anthropic\\case01_usbc_i2c_sensor\\eco_report.md",
+  "report_html": "bench\\results\\anthropic\\case01_usbc_i2c_sensor\\eco_report.html"
+}

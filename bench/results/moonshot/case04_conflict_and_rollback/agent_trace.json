@@ -1,0 +1,391 @@
+{
+  "vendor": "moonshot",
+  "vendor_label": "月之暗面 (Kimi)",
+  "model_requested": "kimi-k2.6",
+  "model_reported": "kimi-k2.6",
+  "project_name": "case04_conflict_and_rollback",
+  "user_prompt": "请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。",
+  "intent": {
+    "objective": "审查跨压域冲突与物料优化机会，输出工程权衡建议",
+    "locked_components": [],
+    "locked_nets": [],
+    "allow_electrical_fixes": true,
+    "allow_bom_optimization": true,
+    "dry_run": false
+  },
+  "decision": {
+    "approved_op_ids": [],
+    "rejected_ops": [],
+    "engineering_diagnosis": "1) 跨压域冲突：位号U1(3.3V域)与U2(5V域)经网络CROSS_DOMAIN_SIG直连，构成5.0V→3.3V直流信号馈送。若U1对应引脚的绝对最大额定电压(AMR)低于5V，将存在持续过压应力，可能导致输入保护结构导通、闩锁或长期可靠性退化；依据当前网表与器件域标注，该冲突无法通过单器件替换自动消除，必须进行拓扑级变更。2) 精密物料保护：R1(C5123581)容差±0.1%、温漂25ppm，位于3V3与VREF_SENSE之间，承担参考或精密采样功能。该精度等级已触发≤0.5%精密保护闸门，严禁执行BOM降级替换。",
+    "manual_tradeoff_advice": [
+      "【CROSS_DOMAIN_SIG / U1-U2 跨压域冲突】建议首先核查U1数据手册，确认CROSS_DOMAIN_SIG引脚是否支持5V-tolerant I/O及其AMR规格。若U1不支持5V容忍，则绝对禁止保留直连。工程可选方案：a) 插入专用双向电平转换芯片（如TXB010x/LSF010x系列），需结合信号速率、边沿延迟及驱动能力选型；b) 采用电阻分压+肖特基钳位，适用于低速/直流信号，但需核算分压功耗、输出阻抗与延迟；c) 将U2更换为同功能的3.3V逻辑版本，使该网络完全处于同一电压域。任何拓扑变更均须以U1/U2数据手册的AMR与VIH/VIL规格为硬性约束，避免盲目修改。",
+      "【R1(C5123581) 精密电阻保护】维持原选型并在BOM中锁定，严禁以±1%或±5%普通厚膜电阻替代。建议复核VREF_SENSE链路在全温度范围内的总误差预算（包含±0.1%初始容差、25ppm/℃温漂及焊接热电势），确认是否满足后级ADC/DAC或传感器接口的参考电压精度要求。即使存在冗余裕量，亦不可擅自降级，应在设计评审记录中书面留痕。"
+    ],
+    "raw_approved_op_ids": [],
+    "hallucinated_op_ids": []
+  },
+  "audit_before": {
+    "project_id": "3edabcbf6f26fdd70cfecb0c1eda20ae33ed6873a3afb8f56cbdbf9251795951",
+    "project_name": "case04_conflict_and_rollback",
+    "schematic_name": "Schematic1",
+    "page_name": "P1",
+    "component_count": 3,
+    "net_count": 5,
+    "locked_components": [],
+    "locked_nets": [],
+    "drc_errors": 0,
+    "drc_warnings": 3,
+    "overlap_count": 0,
+    "findings": [
+      {
+        "rule_id": "R4_CROSS_VOLTAGE_DOMAIN_DIRECT",
+        "rule_group": "R4_VOLTAGE_DOMAIN",
+        "severity": "error",
+        "title": "跨电压域信号直连冲突：CROSS_DOMAIN_SIG (5V 域 <-> 3.3V 域)",
+        "description": "信号网络 CROSS_DOMAIN_SIG 将高压域器件 U2(5V) 与低压域器件 U1(3.3V) 直接相连（压差 1.7V）。若低压器件 IO 未具备 5V 耐压，高电平输出将经保护二极管倒灌烧片。",
+        "component_designators": [
+          "U1",
+          "U2"
+        ],
+        "net_names": [
+          "CROSS_DOMAIN_SIG"
+        ],
+        "evidence": {
+          "net": "CROSS_DOMAIN_SIG",
+          "high_domain_v": 5.0,
+          "low_domain_v": 3.3,
+          "high_ics": [
+            "U2(5V)"
+          ],
+          "low_ics": [
+            "U1(3.3V)"
+          ]
+        },
+        "auto_fixable": false,
+        "blocked_reason": "跨电压域冲突涉及电路拓扑变更（增加电平转换芯片/分压电路或更换同压域器件），自动单器件替换无法安全消除风险，已拦截自动修改并输出工程权衡方案。",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "manual_tradeoff",
+            "target_designator": "",
+            "target_net": "CROSS_DOMAIN_SIG",
+            "params": {
+              "option_a": "在 CROSS_DOMAIN_SIG 间插入双向电平转换器（如 TXS0102 / N-MOS 电路）",
+              "option_b": "将高压域器件更换为支持 3.3V 供电或开漏输出的等效型号",
+              "option_c": "单向高压→低压信号可评估串联电阻分压（仅限低速信号）"
+            },
+            "reason": "需要工程师根据信号方向、速率与 BOM 成本在三种方案间做权衡决策。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R5_BOM_PRECISION_PROTECTED",
+        "rule_group": "R5_BOM_JLC",
+        "severity": "info",
+        "title": "精密/特种扩展库器件 R1 (C5123581) 已触发保护禁止降级替换",
+        "description": "R1 为嘉立创扩展库物料，但命中保护规则【高精度容差约束 (±0.1% <= 0.5%)】，禁止自动降级替换为普通 1%/5% 基础库物料，以保障采样精度与温漂指标。",
+        "component_designators": [
+          "R1"
+        ],
+        "net_names": [
+          "3V3",
+          "VREF_SENSE"
+        ],
+        "evidence": {
+          "designator": "R1",
+          "lcsc_id": "C5123581",
+          "tolerance_pct": 0.1,
+          "tempco_ppm": 25.0,
+          "protection_reason": "高精度容差约束 (±0.1% <= 0.5%)"
+        },
+        "auto_fixable": false,
+        "blocked_reason": "保护闸门拦截：高精度容差约束 (±0.1% <= 0.5%)，严禁降级替换。",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "manual_tradeoff",
+            "target_designator": "R1",
+            "target_net": "",
+            "params": {},
+            "reason": "保留原精密规格 C5123581，或人工确认电路精度可放宽后再替换。"
+          }
+        ]
+      }
+    ]
+  },
+  "learned_specs": [],
+  "eco_report": {
+    "project_name": "case04_conflict_and_rollback",
+    "project_dir": "<sandbox>\\case04_conflict_and_rollback",
+    "status": "NO_OP",
+    "baseline_digest": "a673d8a1222707798f0a3b4ec195d21c2627aba7e9bf8ffcf84cfb484a29cdf4",
+    "final_digest": "a673d8a1222707798f0a3b4ec195d21c2627aba7e9bf8ffcf84cfb484a29cdf4",
+    "locked_components": [],
+    "locked_nets": [],
+    "operations": [],
+    "gates": [],
+    "audit_before": {
+      "project_id": "3edabcbf6f26fdd70cfecb0c1eda20ae33ed6873a3afb8f56cbdbf9251795951",
+      "project_name": "case04_conflict_and_rollback",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 3,
+      "net_count": 5,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 3,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R4_CROSS_VOLTAGE_DOMAIN_DIRECT",
+          "rule_group": "R4_VOLTAGE_DOMAIN",
+          "severity": "error",
+          "title": "跨电压域信号直连冲突：CROSS_DOMAIN_SIG (5V 域 <-> 3.3V 域)",
+          "description": "信号网络 CROSS_DOMAIN_SIG 将高压域器件 U2(5V) 与低压域器件 U1(3.3V) 直接相连（压差 1.7V）。若低压器件 IO 未具备 5V 耐压，高电平输出将经保护二极管倒灌烧片。",
+          "component_designators": [
+            "U1",
+            "U2"
+          ],
+          "net_names": [
+            "CROSS_DOMAIN_SIG"
+          ],
+          "evidence": {
+            "net": "CROSS_DOMAIN_SIG",
+            "high_domain_v": 5.0,
+            "low_domain_v": 3.3,
+            "high_ics": [
+              "U2(5V)"
+            ],
+            "low_ics": [
+              "U1(3.3V)"
+            ]
+          },
+          "auto_fixable": false,
+          "blocked_reason": "跨电压域冲突涉及电路拓扑变更（增加电平转换芯片/分压电路或更换同压域器件），自动单器件替换无法安全消除风险，已拦截自动修改并输出工程权衡方案。",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "manual_tradeoff",
+              "target_designator": "",
+              "target_net": "CROSS_DOMAIN_SIG",
+              "params": {
+                "option_a": "在 CROSS_DOMAIN_SIG 间插入双向电平转换器（如 TXS0102 / N-MOS 电路）",
+                "option_b": "将高压域器件更换为支持 3.3V 供电或开漏输出的等效型号",
+                "option_c": "单向高压→低压信号可评估串联电阻分压（仅限低速信号）"
+              },
+              "reason": "需要工程师根据信号方向、速率与 BOM 成本在三种方案间做权衡决策。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R5_BOM_PRECISION_PROTECTED",
+          "rule_group": "R5_BOM_JLC",
+          "severity": "info",
+          "title": "精密/特种扩展库器件 R1 (C5123581) 已触发保护禁止降级替换",
+          "description": "R1 为嘉立创扩展库物料，但命中保护规则【高精度容差约束 (±0.1% <= 0.5%)】，禁止自动降级替换为普通 1%/5% 基础库物料，以保障采样精度与温漂指标。",
+          "component_designators": [
+            "R1"
+          ],
+          "net_names": [
+            "3V3",
+            "VREF_SENSE"
+          ],
+          "evidence": {
+            "designator": "R1",
+            "lcsc_id": "C5123581",
+            "tolerance_pct": 0.1,
+            "tempco_ppm": 25.0,
+            "protection_reason": "高精度容差约束 (±0.1% <= 0.5%)"
+          },
+          "auto_fixable": false,
+          "blocked_reason": "保护闸门拦截：高精度容差约束 (±0.1% <= 0.5%)，严禁降级替换。",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "manual_tradeoff",
+              "target_designator": "R1",
+              "target_net": "",
+              "params": {},
+              "reason": "保留原精密规格 C5123581，或人工确认电路精度可放宽后再替换。"
+            }
+          ]
+        }
+      ]
+    },
+    "audit_after": {
+      "project_id": "3edabcbf6f26fdd70cfecb0c1eda20ae33ed6873a3afb8f56cbdbf9251795951",
+      "project_name": "case04_conflict_and_rollback",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 3,
+      "net_count": 5,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 3,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R4_CROSS_VOLTAGE_DOMAIN_DIRECT",
+          "rule_group": "R4_VOLTAGE_DOMAIN",
+          "severity": "error",
+          "title": "跨电压域信号直连冲突：CROSS_DOMAIN_SIG (5V 域 <-> 3.3V 域)",
+          "description": "信号网络 CROSS_DOMAIN_SIG 将高压域器件 U2(5V) 与低压域器件 U1(3.3V) 直接相连（压差 1.7V）。若低压器件 IO 未具备 5V 耐压，高电平输出将经保护二极管倒灌烧片。",
+          "component_designators": [
+            "U1",
+            "U2"
+          ],
+          "net_names": [
+            "CROSS_DOMAIN_SIG"
+          ],
+          "evidence": {
+            "net": "CROSS_DOMAIN_SIG",
+            "high_domain_v": 5.0,
+            "low_domain_v": 3.3,
+            "high_ics": [
+              "U2(5V)"
+            ],
+            "low_ics": [
+              "U1(3.3V)"
+            ]
+          },
+          "auto_fixable": false,
+          "blocked_reason": "跨电压域冲突涉及电路拓扑变更（增加电平转换芯片/分压电路或更换同压域器件），自动单器件替换无法安全消除风险，已拦截自动修改并输出工程权衡方案。",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "manual_tradeoff",
+              "target_designator": "",
+              "target_net": "CROSS_DOMAIN_SIG",
+              "params": {
+                "option_a": "在 CROSS_DOMAIN_SIG 间插入双向电平转换器（如 TXS0102 / N-MOS 电路）",
+                "option_b": "将高压域器件更换为支持 3.3V 供电或开漏输出的等效型号",
+                "option_c": "单向高压→低压信号可评估串联电阻分压（仅限低速信号）"
+              },
+              "reason": "需要工程师根据信号方向、速率与 BOM 成本在三种方案间做权衡决策。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R5_BOM_PRECISION_PROTECTED",
+          "rule_group": "R5_BOM_JLC",
+          "severity": "info",
+          "title": "精密/特种扩展库器件 R1 (C5123581) 已触发保护禁止降级替换",
+          "description": "R1 为嘉立创扩展库物料，但命中保护规则【高精度容差约束 (±0.1% <= 0.5%)】，禁止自动降级替换为普通 1%/5% 基础库物料，以保障采样精度与温漂指标。",
+          "component_designators": [
+            "R1"
+          ],
+          "net_names": [
+            "3V3",
+            "VREF_SENSE"
+          ],
+          "evidence": {
+            "designator": "R1",
+            "lcsc_id": "C5123581",
+            "tolerance_pct": 0.1,
+            "tempco_ppm": 25.0,
+            "protection_reason": "高精度容差约束 (±0.1% <= 0.5%)"
+          },
+          "auto_fixable": false,
+          "blocked_reason": "保护闸门拦截：高精度容差约束 (±0.1% <= 0.5%)，严禁降级替换。",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "manual_tradeoff",
+              "target_designator": "R1",
+              "target_net": "",
+              "params": {},
+              "reason": "保留原精密规格 C5123581，或人工确认电路精度可放宽后再替换。"
+            }
+          ]
+        }
+      ]
+    },
+    "drc_errors_before": 0,
+    "drc_errors_after": 0,
+    "overlaps_before": 0,
+    "overlaps_after": 0,
+    "extended_parts_before": 1,
+    "extended_parts_after": 1,
+    "estimated_smt_fee_saved_cny": 0,
+    "before_png": "",
+    "after_png": "",
+    "rollback_reason": ""
+  },
+  "final_summary": "【ECO 交付结论】\n\n1. 实际改版：本次自动 ECO 状态为 **NO_OP**，`approved_op_ids` 为空，未执行任何器件替换或网络修改；SMT 费用节省 0 元。基线与终态 SHA-256 摘要均为 `a673d8a122270779`，网表零变更。\n\n2. 质量闸门：因无生效操作项，增量 DRC、多页重叠、锁定网表不变性及 format validate 均未触发异常；前后快照摘要比对一致，确认无变更。\n\n3. 残留权衡：① **U1(3.3V) 与 U2(5V) 跨压域冲突**：CROSS_DOMAIN_SIG 直连构成 5V→3.3V 馈送，须人工核查 U1 引脚 AMR 与 5V 容忍规格，必要时拓扑级整改（电平转换/分压钳位/换 3.3V 版本），严禁盲目保留直连；② **R1(C5123581，±0.1%/25ppm)**：已触发 ≤0.5% 精密保护闸门，严禁 BOM 降级，请复核 VREF_SENSE 全温区总误差预算并书面锁定留痕。",
+  "total_prompt_tokens": 2716,
+  "total_completion_tokens": 4468,
+  "total_latency_ms": 138028,
+  "steps": [
+    {
+      "stage": "STAGE_1_INTENT",
+      "latency_ms": 15881,
+      "prompt_tokens": 493,
+      "completion_tokens": 547,
+      "detail": {
+        "objective": "审查跨压域冲突与物料优化机会，输出工程权衡建议",
+        "locked_components": [],
+        "locked_nets": [],
+        "allow_electrical_fixes": true,
+        "allow_bom_optimization": true,
+        "dry_run": false
+      }
+    },
+    {
+      "stage": "TOOL_INSPECT_SCHEMATIC",
+      "latency_ms": 1182,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "components": 3,
+        "nets": 5,
+        "findings": 2,
+        "auto_fixable": 0,
+        "pages": 1
+      }
+    },
+    {
+      "stage": "STAGE_2_PLAN_APPROVAL",
+      "latency_ms": 64999,
+      "prompt_tokens": 1146,
+      "completion_tokens": 2286,
+      "detail": {
+        "approved_op_ids": [],
+        "rejected_ops": [],
+        "engineering_diagnosis": "1) 跨压域冲突：位号U1(3.3V域)与U2(5V域)经网络CROSS_DOMAIN_SIG直连，构成5.0V→3.3V直流信号馈送。若U1对应引脚的绝对最大额定电压(AMR)低于5V，将存在持续过压应力，可能导致输入保护结构导通、闩锁或长期可靠性退化；依据当前网表与器件域标注，该冲突无法通过单器件替换自动消除，必须进行拓扑级变更。2) 精密物料保护：R1(C5123581)容差±0.1%、温漂25ppm，位于3V3与VREF_SENSE之间，承担参考或精密采样功能。该精度等级已触发≤0.5%精密保护闸门，严禁执行BOM降级替换。",
+        "manual_tradeoff_advice": [
+          "【CROSS_DOMAIN_SIG / U1-U2 跨压域冲突】建议首先核查U1数据手册，确认CROSS_DOMAIN_SIG引脚是否支持5V-tolerant I/O及其AMR规格。若U1不支持5V容忍，则绝对禁止保留直连。工程可选方案：a) 插入专用双向电平转换芯片（如TXB010x/LSF010x系列），需结合信号速率、边沿延迟及驱动能力选型；b) 采用电阻分压+肖特基钳位，适用于低速/直流信号，但需核算分压功耗、输出阻抗与延迟；c) 将U2更换为同功能的3.3V逻辑版本，使该网络完全处于同一电压域。任何拓扑变更均须以U1/U2数据手册的AMR与VIH/VIL规格为硬性约束，避免盲目修改。",
+          "【R1(C5123581) 精密电阻保护】维持原选型并在BOM中锁定，严禁以±1%或±5%普通厚膜电阻替代。建议复核VREF_SENSE链路在全温度范围内的总误差预算（包含±0.1%初始容差、25ppm/℃温漂及焊接热电势），确认是否满足后级ADC/DAC或传感器接口的参考电压精度要求。即使存在冗余裕量，亦不可擅自降级，应在设计评审记录中书面留痕。"
+        ],
+        "raw_approved_op_ids": [],
+        "hallucinated_op_ids": []
+      }
+    },
+    {
+      "stage": "TOOL_EXECUTE_ECO",
+      "latency_ms": 14,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "status": "NO_OP",
+        "applied_ops": 0,
+        "gates_passed": true,
+        "estimated_smt_fee_saved_cny": 0,
+        "rollback_reason": ""
+      }
+    },
+    {
+      "stage": "STAGE_3_SUMMARY",
+      "latency_ms": 45667,
+      "prompt_tokens": 1077,
+      "completion_tokens": 1635,
+      "detail": {
+        "summary_chars": 442
+      }
+    }
+  ],
+  "trace_file": "tmp\\retry_zm2\\results\\moonshot\\case04_conflict_and_rollback\\agent_trace.json",
+  "report_markdown": "tmp\\retry_zm2\\results\\moonshot\\case04_conflict_and_rollback\\eco_report.md",
+  "report_html": "tmp\\retry_zm2\\results\\moonshot\\case04_conflict_and_rollback\\eco_report.html"
+}

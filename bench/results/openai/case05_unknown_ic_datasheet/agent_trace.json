@@ -1,0 +1,420 @@
+{
+  "vendor": "openai",
+  "vendor_label": "OpenAI (ChatGPT)",
+  "model_requested": "gpt-5.6-sol",
+  "model_reported": "gpt-5.6-sol",
+  "project_name": "case05_unknown_ic_datasheet",
+  "user_prompt": "请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。",
+  "intent": {
+    "objective": "学习工程 datasheets 目录中的芯片数据手册以建立准确参数基准，核算电源反馈分压，并自动修复全部可安全修复的电路问题",
+    "locked_components": [],
+    "locked_nets": [],
+    "allow_electrical_fixes": true,
+    "allow_bom_optimization": true,
+    "dry_run": false
+  },
+  "decision": {
+    "approved_op_ids": [
+      "ECO-01"
+    ],
+    "rejected_ops": [],
+    "engineering_diagnosis": "U1（TPS54332DDAR）的 3V3 输出反馈分压存在严重配置错误：R1=47kΩ、R2=10kΩ，按数据手册给出的 VREF=0.8V 及公式 VOUT=VREF×(1+R_top/R_bot) 计算，输出为 4.56V，较 3.30V 目标高 38.18%，可能导致 3V3 网络上的负载过压损坏。批准 ECO-01，将 BUCK_FB 下分压电阻 R2 从 10kΩ改为 15kΩ并保持 R1=47kΩ，可得到约 3.3067V，目标偏差约 +0.20%。该修改符合手册建议的反馈分压设置方式；实施时应选用容差不高于 1% 的电阻。",
+    "manual_tradeoff_advice": [],
+    "raw_approved_op_ids": [
+      "ECO-01"
+    ],
+    "hallucinated_op_ids": []
+  },
+  "audit_before": {
+    "project_id": "6552fdcc240a3eff8ebd0556113eae4d6216df3364125f0c5d52253d63d68e58",
+    "project_name": "case05_unknown_ic_datasheet",
+    "schematic_name": "Schematic1",
+    "page_name": "P1",
+    "component_count": 4,
+    "net_count": 4,
+    "locked_components": [],
+    "locked_nets": [],
+    "drc_errors": 0,
+    "drc_warnings": 1,
+    "overlap_count": 0,
+    "findings": [
+      {
+        "rule_id": "R3_DCDC_FB_DIVIDER_ERROR",
+        "rule_group": "R3_POWER",
+        "severity": "critical",
+        "title": "U1 反馈分压电压严重偏差：标称 3V3 (3.30V)，实算 4.56V (+38.2%)",
+        "description": "根据 Vout = Vref × (1 + R_top / R_bot)，依据规格 Vref=0.8V、R1=47kΩ、R2=10kΩ，理论输出为 4.560V，相对目标 3.30V 偏差 +38.2%（超 ±5% 阈值），将导致后级器件过压烧毁或欠压无法启动。",
+        "component_designators": [
+          "U1",
+          "R1",
+          "R2"
+        ],
+        "net_names": [
+          "3V3",
+          "BUCK_FB"
+        ],
+        "evidence": {
+          "regulator": "U1",
+          "vref": 0.8,
+          "vref_source": "esch2_lcsc_attr",
+          "vref_evidence": [
+            {
+              "source": "esch2_lcsc_attr",
+              "page": null,
+              "quote": "Voltage - Supply = 3.5V~28V"
+            },
+            {
+              "source": "esch2_lcsc_attr",
+              "page": null,
+              "quote": "Output Voltage = 800mV~26.04V"
+            }
+          ],
+          "r_top_designator": "R1",
+          "r_top_ohms": 47000.0,
+          "r_bot_designator": "R2",
+          "r_bot_ohms": 10000.0,
+          "vout_target": 3.3,
+          "vout_calculated": 4.56,
+          "error_pct": 38.18,
+          "recommended_target_role": "bot",
+          "recommended_target_designator": "R2",
+          "recommended_target_ohms": 15000.0,
+          "recommended_r_top_ohms": 47000.0,
+          "recommended_r_bot_ohms": 15000.0,
+          "recommended_vout": 3.3067,
+          "recommended_error_pct": 0.2
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "update_resistor_value",
+            "target_designator": "R2",
+            "target_net": "BUCK_FB",
+            "params": {
+              "target_ohms": 15000.0,
+              "footprint": "0603",
+              "expected_vout": 3.3067
+            },
+            "reason": "保持 R1=47kΩ 不变，将下分压电阻 R2 修正为 15kΩ，输出收敛至 3.307V (+0.20%)。"
+          }
+        ]
+      }
+    ]
+  },
+  "learned_specs": [
+    {
+      "mpn": "TPS54332DDAR",
+      "lcsc_id": "C41312",
+      "vref_v": 0.8,
+      "vref_formula": "VOUT = VREF * (1 + R_top / R_bot)",
+      "vin_min_v": 3.5,
+      "vin_max_v": 28.0,
+      "dropout_v": null,
+      "output_voltage_v": null,
+      "io_5v_tolerant": null,
+      "reset_pin": "",
+      "reset_needs_external_pullup": null,
+      "boot_pins": [],
+      "special_pin_notes": [
+        "Pin 5 (VSENSE) is the inverting input of the gm error amplifier.",
+        "The output voltage is set with a resistor divider from the output node to VSENSE; use 1% tolerance resistors for accuracy."
+      ],
+      "evidence": [
+        {
+          "source": "datasheet_pdf",
+          "page": 2,
+          "quote": "- Operating Input Voltage Range (VIN): Min 3.5 V, Max 28.0 V"
+        },
+        {
+          "source": "datasheet_pdf",
+          "page": 2,
+          "quote": "- VSENSE Reference Voltage (VREF): Typ 0.800 V (Min 0.788 V, Max 0.812 V)"
+        },
+        {
+          "source": "datasheet_pdf",
+          "page": 2,
+          "quote": "Formula: VOUT = VREF * (1 + R_top / R_bot), where VREF = 0.800 V."
+        },
+        {
+          "source": "datasheet_pdf",
+          "page": 1,
+          "quote": "- Pin 5 (VSENSE): Inverting input of the gm error amplifier (Feedback pin)."
+        },
+        {
+          "source": "datasheet_pdf",
+          "page": 2,
+          "quote": "The output voltage is set with a resistor divider from the output node to\nthe VSENSE pin (Pin 5). Use 1% tolerance resistors for accuracy."
+        }
+      ]
+    }
+  ],
+  "eco_report": {
+    "project_name": "case05_unknown_ic_datasheet",
+    "project_dir": "<sandbox>\\case05_unknown_ic_datasheet",
+    "status": "COMMITTED",
+    "baseline_digest": "64b63984cf2abad3eca0ecc410ea25ce5a956a8a8063f51501bd815bb3cbb4b2",
+    "final_digest": "6ab5815ae92c77fdba68bda690cdbcbb0424cdf15af29a21fa687a2f5b83fcb8",
+    "locked_components": [],
+    "locked_nets": [],
+    "operations": [
+      {
+        "op_id": "ECO-01",
+        "rule_id": "R3_DCDC_FB_DIVIDER_ERROR",
+        "action_type": "update_resistor_value",
+        "target": "R2",
+        "status": "APPLIED",
+        "detail": "原地无损替换 R2 (P1) -> 0603WAF1502T5E (C22809, Basic Part)",
+        "old_lcsc": "C25804",
+        "new_lcsc": "C22809",
+        "old_value": "10kΩ",
+        "new_value": "15kΩ",
+        "created_designators": []
+      }
+    ],
+    "gates": [
+      {
+        "gate_id": "G1_DRC",
+        "name": "原理图原生 DRC 增量零新增门禁",
+        "passed": true,
+        "detail": "DRC ERROR: 0 -> 0（新增 0 项）"
+      },
+      {
+        "gate_id": "G2_OVERLAP",
+        "name": "器件防重叠门禁（多页全检）",
+        "passed": true,
+        "detail": "疑似重叠器件: 0 -> 0"
+      },
+      {
+        "gate_id": "G3_NETLIST",
+        "name": "锁定约束与原有连接不变性门禁",
+        "passed": true,
+        "detail": "锁定器件(0)/锁定网络(0) 0 变更，原有 4 颗器件全部引脚连接 100% 完整保留。"
+      },
+      {
+        "gate_id": "G4_FORMAT_VALIDATE",
+        "name": "官方 format validate 磁盘源码门禁",
+        "passed": true,
+        "detail": "P1.esch2: OK (558 records)"
+      }
+    ],
+    "audit_before": {
+      "project_id": "6552fdcc240a3eff8ebd0556113eae4d6216df3364125f0c5d52253d63d68e58",
+      "project_name": "case05_unknown_ic_datasheet",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 4,
+      "net_count": 4,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 1,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R3_DCDC_FB_DIVIDER_ERROR",
+          "rule_group": "R3_POWER",
+          "severity": "critical",
+          "title": "U1 反馈分压电压严重偏差：标称 3V3 (3.30V)，实算 4.56V (+38.2%)",
+          "description": "根据 Vout = Vref × (1 + R_top / R_bot)，依据规格 Vref=0.8V、R1=47kΩ、R2=10kΩ，理论输出为 4.560V，相对目标 3.30V 偏差 +38.2%（超 ±5% 阈值），将导致后级器件过压烧毁或欠压无法启动。",
+          "component_designators": [
+            "U1",
+            "R1",
+            "R2"
+          ],
+          "net_names": [
+            "3V3",
+            "BUCK_FB"
+          ],
+          "evidence": {
+            "regulator": "U1",
+            "vref": 0.8,
+            "vref_source": "esch2_lcsc_attr",
+            "vref_evidence": [
+              {
+                "source": "esch2_lcsc_attr",
+                "page": null,
+                "quote": "Voltage - Supply = 3.5V~28V"
+              },
+              {
+                "source": "esch2_lcsc_attr",
+                "page": null,
+                "quote": "Output Voltage = 800mV~26.04V"
+              }
+            ],
+            "r_top_designator": "R1",
+            "r_top_ohms": 47000.0,
+            "r_bot_designator": "R2",
+            "r_bot_ohms": 10000.0,
+            "vout_target": 3.3,
+            "vout_calculated": 4.56,
+            "error_pct": 38.18,
+            "recommended_target_role": "bot",
+            "recommended_target_designator": "R2",
+            "recommended_target_ohms": 15000.0,
+            "recommended_r_top_ohms": 47000.0,
+            "recommended_r_bot_ohms": 15000.0,
+            "recommended_vout": 3.3067,
+            "recommended_error_pct": 0.2
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "update_resistor_value",
+              "target_designator": "R2",
+              "target_net": "BUCK_FB",
+              "params": {
+                "target_ohms": 15000.0,
+                "footprint": "0603",
+                "expected_vout": 3.3067
+              },
+              "reason": "保持 R1=47kΩ 不变，将下分压电阻 R2 修正为 15kΩ，输出收敛至 3.307V (+0.20%)。"
+            }
+          ]
+        }
+      ]
+    },
+    "audit_after": {
+      "project_id": "6552fdcc240a3eff8ebd0556113eae4d6216df3364125f0c5d52253d63d68e58",
+      "project_name": "case05_unknown_ic_datasheet",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 4,
+      "net_count": 4,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 1,
+      "overlap_count": 0,
+      "findings": []
+    },
+    "drc_errors_before": 0,
+    "drc_errors_after": 0,
+    "overlaps_before": 0,
+    "overlaps_after": 0,
+    "extended_parts_before": 0,
+    "extended_parts_after": 0,
+    "estimated_smt_fee_saved_cny": 0,
+    "before_png": "",
+    "after_png": "",
+    "rollback_reason": ""
+  },
+  "final_summary": "1. 本次事务已 COMMITTED。依据 TPS54332DDAR 数据手册 VREF=0.8V 及反馈公式，执行 ECO-01：R2 由 10kΩ 原地替换为 15kΩ（0603WAF1502T5E，C22809，基础料），R1 保持 47kΩ。3V3 理论值由 4.56V 降至约 3.3067V，目标偏差约 +0.20%；严重/错误项由 1 降至 0。\n\n2. 四重闸门全部通过：增量 DRC 0→0；疑似重叠 0→0；全部 4 颗器件引脚连接完整保留，锁定对象无变更；P1.esch2 格式校验通过（558 records）。快照 SHA-256 摘要由 64b63984cf2abad3 变为 6ab5815ae92c77fd，可核验改版落盘。\n\n3. 无已识别的残留自动修复项。投板前仍建议人工确认 R2 实装容差不高于 1%，并实测 3V3 输出精度、纹波及负载瞬态表现。",
+  "total_prompt_tokens": 18620,
+  "total_completion_tokens": 1183,
+  "total_latency_ms": 44546,
+  "steps": [
+    {
+      "stage": "STAGE_1_INTENT",
+      "latency_ms": 3101,
+      "prompt_tokens": 4139,
+      "completion_tokens": 92,
+      "detail": {
+        "objective": "学习工程 datasheets 目录中的芯片数据手册以建立准确参数基准，核算电源反馈分压，并自动修复全部可安全修复的电路问题",
+        "locked_components": [],
+        "locked_nets": [],
+        "allow_electrical_fixes": true,
+        "allow_bom_optimization": true,
+        "dry_run": false
+      }
+    },
+    {
+      "stage": "TOOL_INSPECT_SCHEMATIC",
+      "latency_ms": 1352,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "components": 4,
+        "nets": 4,
+        "findings": 1,
+        "auto_fixable": 0,
+        "pages": 1
+      }
+    },
+    {
+      "stage": "TOOL_LEARN_DATASHEET",
+      "latency_ms": 10463,
+      "prompt_tokens": 4331,
+      "completion_tokens": 512,
+      "detail": {
+        "designator": "U1",
+        "mpn": "TPS54332DDAR",
+        "datasheet": "TPS54332_datasheet_excerpt.pdf",
+        "vref_v": 0.8,
+        "evidence": [
+          {
+            "source": "datasheet_pdf",
+            "page": 2,
+            "quote": "- Operating Input Voltage Range (VIN): Min 3.5 V, Max 28.0 V"
+          },
+          {
+            "source": "datasheet_pdf",
+            "page": 2,
+            "quote": "- VSENSE Reference Voltage (VREF): Typ 0.800 V (Min 0.788 V, Max 0.812 V)"
+          },
+          {
+            "source": "datasheet_pdf",
+            "page": 2,
+            "quote": "Formula: VOUT = VREF * (1 + R_top / R_bot), where VREF = 0.800 V."
+          },
+          {
+            "source": "datasheet_pdf",
+            "page": 1,
+            "quote": "- Pin 5 (VSENSE): Inverting input of the gm error amplifier (Feedback pin)."
+          },
+          {
+            "source": "datasheet_pdf",
+            "page": 2,
+            "quote": "The output voltage is set with a resistor divider from the output node to\nthe VSENSE pin (Pin 5). Use 1% tolerance resistors for accuracy."
+          }
+        ]
+      }
+    },
+    {
+      "stage": "STAGE_2_PLAN_APPROVAL",
+      "latency_ms": 5604,
+      "prompt_tokens": 5426,
+      "completion_tokens": 231,
+      "detail": {
+        "approved_op_ids": [
+          "ECO-01"
+        ],
+        "rejected_ops": [],
+        "engineering_diagnosis": "U1（TPS54332DDAR）的 3V3 输出反馈分压存在严重配置错误：R1=47kΩ、R2=10kΩ，按数据手册给出的 VREF=0.8V 及公式 VOUT=VREF×(1+R_top/R_bot) 计算，输出为 4.56V，较 3.30V 目标高 38.18%，可能导致 3V3 网络上的负载过压损坏。批准 ECO-01，将 BUCK_FB 下分压电阻 R2 从 10kΩ改为 15kΩ并保持 R1=47kΩ，可得到约 3.3067V，目标偏差约 +0.20%。该修改符合手册建议的反馈分压设置方式；实施时应选用容差不高于 1% 的电阻。",
+        "manual_tradeoff_advice": [],
+        "raw_approved_op_ids": [
+          "ECO-01"
+        ],
+        "hallucinated_op_ids": []
+      }
+    },
+    {
+      "stage": "TOOL_EXECUTE_ECO",
+      "latency_ms": 5912,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "status": "COMMITTED",
+        "applied_ops": 1,
+        "gates_passed": true,
+        "estimated_smt_fee_saved_cny": 0,
+        "rollback_reason": ""
+      }
+    },
+    {
+      "stage": "STAGE_3_SUMMARY",
+      "latency_ms": 7513,
+      "prompt_tokens": 4724,
+      "completion_tokens": 348,
+      "detail": {
+        "summary_chars": 394
+      }
+    }
+  ],
+  "trace_file": "bench\\results\\openai\\case05_unknown_ic_datasheet\\agent_trace.json",
+  "report_markdown": "bench\\results\\openai\\case05_unknown_ic_datasheet\\eco_report.md",
+  "report_html": "bench\\results\\openai\\case05_unknown_ic_datasheet\\eco_report.html"
+}

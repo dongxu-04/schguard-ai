@@ -1,0 +1,633 @@
+{
+  "vendor": "gemini",
+  "vendor_label": "Google (Gemini)",
+  "model_requested": "gemini-4-neon",
+  "model_reported": "gemini-4-neon",
+  "project_name": "case02_dcdc_power_bug",
+  "user_prompt": "请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。",
+  "intent": {
+    "objective": "核算电源板的 DCDC 反馈分压与 LDO 压差，自动修复可安全自动修复的电源与去耦问题，并对不可盲改的风险项给出工程权衡建议。",
+    "locked_components": [],
+    "locked_nets": [],
+    "allow_electrical_fixes": true,
+    "allow_bom_optimization": true,
+    "dry_run": false
+  },
+  "decision": {
+    "approved_op_ids": [
+      "ECO-01",
+      "ECO-02",
+      "ECO-03"
+    ],
+    "rejected_ops": [],
+    "engineering_diagnosis": "本电源板（case02_dcdc_power_bug）存在 2 项严重电源隐患及 2 项去耦缺失：1）DCDC 稳压器 U1（Silergy SY8113B，手册依据 VREF=0.6V，VOUT=0.6×(1+R1/R2)）当前反馈分压 R1=100kΩ、R2=10kΩ，导致 3V3 输出轨理论电压高达 6.60V（相对标称 3.30V 偏差 +100.0%），存在烧毁后级 3.3V 器件的严重过压风险；批准 ECO-01 将下分压电阻 R2 调整为 22kΩ 后，输出可收敛至 3.3273V（+0.83%）。2）LDO U2（AMS1117-3.3）输入为 VBAT(3.7V)、输出为 3V3_AUX(3.3V)，可用压差裕量仅 0.4V，远低于器件最小压差要求 1.1V（esch2_lcsc_attr 依据），将导致 U2 无法稳压掉出线性区，此项涉及器件替换或供电拓扑变更，已由规则内核拦截不可盲目自动修改。3）U1 的 3V3 输出轨与 U2 的 3V3_AUX 输出轨均缺少对 GND 的输出滤波/去耦电容，且无锁定约束冲突，已批准 ECO-02 与 ECO-03 自动补齐基础滤波/去耦电容。",
+    "manual_tradeoff_advice": [
+      "【U2 (AMS1117-3.3) 压差不足 — 方案一：更换低压差 LDO（推荐用于 VBAT 3.7V 供电场景）】将 U2 替换为低压差型号（如 ME6211 或 AP2112 系列），使其最小压差满足 VBAT(3.7V) 至 3V3_AUX(3.3V) 仅 0.4V 的裕量约束（同时需考虑电池放电末期电压进一步下降的工况）。权衡点：此类 LDO 的封装及引脚定义通常与 AMS1117 不同，需手动更新原理图符号、PCB 封装与布线，并依据新选型手册复核最大输出电流、热耗散及输出电容稳定性要求。",
+      "【U2 (AMS1117-3.3) 压差不足 — 方案二：抬升输入电压（保留 AMS1117-3.3）】若因 BOM 归一化或库存限制必须保留 AMS1117-3.3，则需将 U2 的输入端从 VBAT(3.7V) 改接至不低于 4.4V（3.3V + 1.1V 最小压差）且留有纹波裕量的更高电压轨（例如 5V 轨）。权衡点：会增加线性稳压器的压差功耗与发热，且需确认系统前级是否存在满足要求的稳定电源轨以及关机/待机供电时序是否仍符合设计意图。",
+      "【U2 (AMS1117-3.3) 压差不足 — 方案三：评估合并至主 3V3 轨】若 3V3_AUX 对低噪声模拟隔离、独立使能或低静态电流待机无强制要求，可评估取消 U2，直接从修正后的 U1 输出轨 3V3（经磁珠或 RC 滤波）分出 3V3_AUX，以消除压差隐患并降低 BOM 成本与占板面积。",
+      "【已批准 ECO 的投板前补充核查】ECO-01 将 R2 改为 22kΩ 后理论输出为 3.3273V（+0.83%），请确认 R1/R2 选用 1% 精度电阻以防公差叠加；此外，ECO-02/ECO-03 仅补充基础滤波/去耦电容，投板前需对照 U1（SY8113B）及 U2 最终选型的数据手册，补齐满足 Buck 纹波/环路稳定性及 LDO 环路稳定（容值与 ESR 要求）的主输出储能电容与输入去耦电容。"
+    ],
+    "raw_approved_op_ids": [
+      "ECO-01",
+      "ECO-02",
+      "ECO-03"
+    ],
+    "hallucinated_op_ids": []
+  },
+  "audit_before": {
+    "project_id": "8ab3cbb737c7b4417f42342408070923f6230d5a0b754d2fcd1d55a46c4b89bc",
+    "project_name": "case02_dcdc_power_bug",
+    "schematic_name": "Schematic1",
+    "page_name": "P1",
+    "component_count": 4,
+    "net_count": 7,
+    "locked_components": [],
+    "locked_nets": [],
+    "drc_errors": 0,
+    "drc_warnings": 5,
+    "overlap_count": 0,
+    "findings": [
+      {
+        "rule_id": "R3_DCDC_FB_DIVIDER_ERROR",
+        "rule_group": "R3_POWER",
+        "severity": "critical",
+        "title": "U1 反馈分压电压严重偏差：标称 3V3 (3.30V)，实算 6.60V (+100.0%)",
+        "description": "根据 Vout = Vref × (1 + R_top / R_bot)，依据规格 Vref=0.6V、R1=100kΩ、R2=10kΩ，理论输出为 6.600V，相对目标 3.30V 偏差 +100.0%（超 ±5% 阈值），将导致后级器件过压烧毁或欠压无法启动。",
+        "component_designators": [
+          "U1",
+          "R1",
+          "R2"
+        ],
+        "net_names": [
+          "3V3",
+          "BUCK_FB"
+        ],
+        "evidence": {
+          "regulator": "U1",
+          "vref": 0.6,
+          "vref_source": "esch2_lcsc_attr",
+          "vref_evidence": [
+            {
+              "source": "esch2_lcsc_attr",
+              "page": null,
+              "quote": "Voltage - Supply = 4.5V~18V"
+            },
+            {
+              "source": "curated_verified",
+              "page": null,
+              "quote": "Silergy SY8113B datasheet: VREF = 0.6V, VOUT = 0.6 * (1 + R1/R2)"
+            }
+          ],
+          "r_top_designator": "R1",
+          "r_top_ohms": 100000.0,
+          "r_bot_designator": "R2",
+          "r_bot_ohms": 10000.0,
+          "vout_target": 3.3,
+          "vout_calculated": 6.6,
+          "error_pct": 100.0,
+          "recommended_target_role": "bot",
+          "recommended_target_designator": "R2",
+          "recommended_target_ohms": 22000.0,
+          "recommended_r_top_ohms": 100000.0,
+          "recommended_r_bot_ohms": 22000.0,
+          "recommended_vout": 3.3273,
+          "recommended_error_pct": 0.83
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "update_resistor_value",
+            "target_designator": "R2",
+            "target_net": "BUCK_FB",
+            "params": {
+              "target_ohms": 22000.0,
+              "footprint": "0603",
+              "expected_vout": 3.3273
+            },
+            "reason": "保持 R1=100kΩ 不变，将下分压电阻 R2 修正为 22kΩ，输出收敛至 3.327V (+0.83%)。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R3_POWER_MISSING_DECOUPLING",
+        "rule_group": "R3_POWER",
+        "severity": "warning",
+        "title": "电源输出轨 3V3 缺失输出滤波/去耦电容",
+        "description": "稳压器 U1 输出网络 3V3 未检测到对 GND 的滤波/去耦电容，会导致开关纹波暴增或环路振荡不稳定。",
+        "component_designators": [
+          "U1"
+        ],
+        "net_names": [
+          "3V3",
+          "GND"
+        ],
+        "evidence": {
+          "regulator": "U1",
+          "rail": "3V3"
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "add_decoupling_cap",
+            "target_designator": "U1",
+            "target_net": "3V3",
+            "params": {
+              "capacitance": "10uF",
+              "footprint": "0603",
+              "preferred_lcsc": "C19702",
+              "rail": "3V3",
+              "ground_net": "GND"
+            },
+            "reason": "在 3V3 与 GND 间补充基础库滤波电容。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R3_LDO_DROPOUT_INSUFFICIENT",
+        "rule_group": "R3_POWER",
+        "severity": "critical",
+        "title": "LDO U2 (AMS1117-3.3) 压差裕量不足：VBAT(3.7V) -> 3V3_AUX(3.3V)",
+        "description": "AMS1117-3.3 典型最小压差约 1.1V（来源：esch2_lcsc_attr），当前输入输出压差仅 0.4V，满载时输出电压将无法稳压而跌落。",
+        "component_designators": [
+          "U2"
+        ],
+        "net_names": [
+          "VBAT",
+          "3V3_AUX"
+        ],
+        "evidence": {
+          "ldo": "U2",
+          "model": "AMS1117-3.3",
+          "vin": 3.7,
+          "vout": 3.3,
+          "headroom": 0.4,
+          "min_dropout": 1.1,
+          "source": "esch2_lcsc_attr"
+        },
+        "auto_fixable": false,
+        "blocked_reason": "解决 LDO 压差不足需更换低压差型号（如 ME6211/AP2112，引脚可能不同）或提高输入电压。",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "manual_tradeoff",
+            "target_designator": "U2",
+            "target_net": "",
+            "params": {},
+            "reason": "更换为超低压差 LDO（Dropout <= 0.3V）或提高上级供电电压。"
+          }
+        ]
+      },
+      {
+        "rule_id": "R3_POWER_MISSING_DECOUPLING",
+        "rule_group": "R3_POWER",
+        "severity": "warning",
+        "title": "LDO 输出轨 3V3_AUX 缺失去耦电容",
+        "description": "LDO U2 输出 3V3_AUX 未检测到对 GND 的去耦电容。",
+        "component_designators": [
+          "U2"
+        ],
+        "net_names": [
+          "3V3_AUX",
+          "GND"
+        ],
+        "evidence": {
+          "regulator": "U2",
+          "rail": "3V3_AUX"
+        },
+        "auto_fixable": true,
+        "blocked_reason": "",
+        "locked": false,
+        "suggested_actions": [
+          {
+            "action_type": "add_decoupling_cap",
+            "target_designator": "U2",
+            "target_net": "3V3_AUX",
+            "params": {
+              "capacitance": "100nF",
+              "footprint": "0603",
+              "preferred_lcsc": "C14663",
+              "rail": "3V3_AUX",
+              "ground_net": "GND"
+            },
+            "reason": "为 3V3_AUX 补充 100nF 基础库去耦电容至 GND。"
+          }
+        ]
+      }
+    ]
+  },
+  "learned_specs": [],
+  "eco_report": {
+    "project_name": "case02_dcdc_power_bug",
+    "project_dir": "<sandbox>\\case02_dcdc_power_bug",
+    "status": "COMMITTED",
+    "baseline_digest": "cea64209c4665fc5e6e23460abb4b7554151d1635b3b2566460d9d4f85c3c1ce",
+    "final_digest": "fa624ce7d73d78415384ca0a55f8eb4e802854e389681e2541c24d5f0e8ee40d",
+    "locked_components": [],
+    "locked_nets": [],
+    "operations": [
+      {
+        "op_id": "ECO-01",
+        "rule_id": "R3_DCDC_FB_DIVIDER_ERROR",
+        "action_type": "update_resistor_value",
+        "target": "R2",
+        "status": "APPLIED",
+        "detail": "原地无损替换 R2 (P1) -> 0603WAF2202T5E (C31850, Basic Part)",
+        "old_lcsc": "C25804",
+        "new_lcsc": "C31850",
+        "old_value": "10kΩ",
+        "new_value": "22kΩ",
+        "created_designators": []
+      },
+      {
+        "op_id": "ECO-02",
+        "rule_id": "R3_POWER_MISSING_DECOUPLING",
+        "action_type": "add_decoupling_cap",
+        "target": "3V3",
+        "status": "APPLIED",
+        "detail": "新增基础库滤波/去耦电容 C901 (10uF, C19702) 连接 3V3 <-> GND @ (200,160)",
+        "old_lcsc": "",
+        "new_lcsc": "C19702",
+        "old_value": "",
+        "new_value": "10uF",
+        "created_designators": [
+          "C901"
+        ]
+      },
+      {
+        "op_id": "ECO-03",
+        "rule_id": "R3_POWER_MISSING_DECOUPLING",
+        "action_type": "add_decoupling_cap",
+        "target": "3V3_AUX",
+        "status": "APPLIED",
+        "detail": "新增基础库滤波/去耦电容 C902 (100nF, C14663) 连接 3V3_AUX <-> GND @ (330,160)",
+        "old_lcsc": "",
+        "new_lcsc": "C14663",
+        "old_value": "",
+        "new_value": "100nF",
+        "created_designators": [
+          "C902"
+        ]
+      }
+    ],
+    "gates": [
+      {
+        "gate_id": "G1_DRC",
+        "name": "原理图原生 DRC 增量零新增门禁",
+        "passed": true,
+        "detail": "DRC ERROR: 0 -> 0（新增 0 项）"
+      },
+      {
+        "gate_id": "G2_OVERLAP",
+        "name": "器件防重叠门禁（多页全检）",
+        "passed": true,
+        "detail": "疑似重叠器件: 0 -> 0"
+      },
+      {
+        "gate_id": "G3_NETLIST",
+        "name": "锁定约束与原有连接不变性门禁",
+        "passed": true,
+        "detail": "锁定器件(0)/锁定网络(0) 0 变更，原有 4 颗器件全部引脚连接 100% 完整保留。"
+      },
+      {
+        "gate_id": "G4_FORMAT_VALIDATE",
+        "name": "官方 format validate 磁盘源码门禁",
+        "passed": true,
+        "detail": "P1.esch2: OK (697 records)"
+      }
+    ],
+    "audit_before": {
+      "project_id": "8ab3cbb737c7b4417f42342408070923f6230d5a0b754d2fcd1d55a46c4b89bc",
+      "project_name": "case02_dcdc_power_bug",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 4,
+      "net_count": 7,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 5,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R3_DCDC_FB_DIVIDER_ERROR",
+          "rule_group": "R3_POWER",
+          "severity": "critical",
+          "title": "U1 反馈分压电压严重偏差：标称 3V3 (3.30V)，实算 6.60V (+100.0%)",
+          "description": "根据 Vout = Vref × (1 + R_top / R_bot)，依据规格 Vref=0.6V、R1=100kΩ、R2=10kΩ，理论输出为 6.600V，相对目标 3.30V 偏差 +100.0%（超 ±5% 阈值），将导致后级器件过压烧毁或欠压无法启动。",
+          "component_designators": [
+            "U1",
+            "R1",
+            "R2"
+          ],
+          "net_names": [
+            "3V3",
+            "BUCK_FB"
+          ],
+          "evidence": {
+            "regulator": "U1",
+            "vref": 0.6,
+            "vref_source": "esch2_lcsc_attr",
+            "vref_evidence": [
+              {
+                "source": "esch2_lcsc_attr",
+                "page": null,
+                "quote": "Voltage - Supply = 4.5V~18V"
+              },
+              {
+                "source": "curated_verified",
+                "page": null,
+                "quote": "Silergy SY8113B datasheet: VREF = 0.6V, VOUT = 0.6 * (1 + R1/R2)"
+              }
+            ],
+            "r_top_designator": "R1",
+            "r_top_ohms": 100000.0,
+            "r_bot_designator": "R2",
+            "r_bot_ohms": 10000.0,
+            "vout_target": 3.3,
+            "vout_calculated": 6.6,
+            "error_pct": 100.0,
+            "recommended_target_role": "bot",
+            "recommended_target_designator": "R2",
+            "recommended_target_ohms": 22000.0,
+            "recommended_r_top_ohms": 100000.0,
+            "recommended_r_bot_ohms": 22000.0,
+            "recommended_vout": 3.3273,
+            "recommended_error_pct": 0.83
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "update_resistor_value",
+              "target_designator": "R2",
+              "target_net": "BUCK_FB",
+              "params": {
+                "target_ohms": 22000.0,
+                "footprint": "0603",
+                "expected_vout": 3.3273
+              },
+              "reason": "保持 R1=100kΩ 不变，将下分压电阻 R2 修正为 22kΩ，输出收敛至 3.327V (+0.83%)。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R3_POWER_MISSING_DECOUPLING",
+          "rule_group": "R3_POWER",
+          "severity": "warning",
+          "title": "电源输出轨 3V3 缺失输出滤波/去耦电容",
+          "description": "稳压器 U1 输出网络 3V3 未检测到对 GND 的滤波/去耦电容，会导致开关纹波暴增或环路振荡不稳定。",
+          "component_designators": [
+            "U1"
+          ],
+          "net_names": [
+            "3V3",
+            "GND"
+          ],
+          "evidence": {
+            "regulator": "U1",
+            "rail": "3V3"
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "add_decoupling_cap",
+              "target_designator": "U1",
+              "target_net": "3V3",
+              "params": {
+                "capacitance": "10uF",
+                "footprint": "0603",
+                "preferred_lcsc": "C19702",
+                "rail": "3V3",
+                "ground_net": "GND"
+              },
+              "reason": "在 3V3 与 GND 间补充基础库滤波电容。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R3_LDO_DROPOUT_INSUFFICIENT",
+          "rule_group": "R3_POWER",
+          "severity": "critical",
+          "title": "LDO U2 (AMS1117-3.3) 压差裕量不足：VBAT(3.7V) -> 3V3_AUX(3.3V)",
+          "description": "AMS1117-3.3 典型最小压差约 1.1V（来源：esch2_lcsc_attr），当前输入输出压差仅 0.4V，满载时输出电压将无法稳压而跌落。",
+          "component_designators": [
+            "U2"
+          ],
+          "net_names": [
+            "VBAT",
+            "3V3_AUX"
+          ],
+          "evidence": {
+            "ldo": "U2",
+            "model": "AMS1117-3.3",
+            "vin": 3.7,
+            "vout": 3.3,
+            "headroom": 0.4,
+            "min_dropout": 1.1,
+            "source": "esch2_lcsc_attr"
+          },
+          "auto_fixable": false,
+          "blocked_reason": "解决 LDO 压差不足需更换低压差型号（如 ME6211/AP2112，引脚可能不同）或提高输入电压。",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "manual_tradeoff",
+              "target_designator": "U2",
+              "target_net": "",
+              "params": {},
+              "reason": "更换为超低压差 LDO（Dropout <= 0.3V）或提高上级供电电压。"
+            }
+          ]
+        },
+        {
+          "rule_id": "R3_POWER_MISSING_DECOUPLING",
+          "rule_group": "R3_POWER",
+          "severity": "warning",
+          "title": "LDO 输出轨 3V3_AUX 缺失去耦电容",
+          "description": "LDO U2 输出 3V3_AUX 未检测到对 GND 的去耦电容。",
+          "component_designators": [
+            "U2"
+          ],
+          "net_names": [
+            "3V3_AUX",
+            "GND"
+          ],
+          "evidence": {
+            "regulator": "U2",
+            "rail": "3V3_AUX"
+          },
+          "auto_fixable": true,
+          "blocked_reason": "",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "add_decoupling_cap",
+              "target_designator": "U2",
+              "target_net": "3V3_AUX",
+              "params": {
+                "capacitance": "100nF",
+                "footprint": "0603",
+                "preferred_lcsc": "C14663",
+                "rail": "3V3_AUX",
+                "ground_net": "GND"
+              },
+              "reason": "为 3V3_AUX 补充 100nF 基础库去耦电容至 GND。"
+            }
+          ]
+        }
+      ]
+    },
+    "audit_after": {
+      "project_id": "8ab3cbb737c7b4417f42342408070923f6230d5a0b754d2fcd1d55a46c4b89bc",
+      "project_name": "case02_dcdc_power_bug",
+      "schematic_name": "Schematic1",
+      "page_name": "P1",
+      "component_count": 6,
+      "net_count": 7,
+      "locked_components": [],
+      "locked_nets": [],
+      "drc_errors": 0,
+      "drc_warnings": 4,
+      "overlap_count": 0,
+      "findings": [
+        {
+          "rule_id": "R3_LDO_DROPOUT_INSUFFICIENT",
+          "rule_group": "R3_POWER",
+          "severity": "critical",
+          "title": "LDO U2 (AMS1117-3.3) 压差裕量不足：VBAT(3.7V) -> 3V3_AUX(3.3V)",
+          "description": "AMS1117-3.3 典型最小压差约 1.1V（来源：esch2_lcsc_attr），当前输入输出压差仅 0.4V，满载时输出电压将无法稳压而跌落。",
+          "component_designators": [
+            "U2"
+          ],
+          "net_names": [
+            "VBAT",
+            "3V3_AUX"
+          ],
+          "evidence": {
+            "ldo": "U2",
+            "model": "AMS1117-3.3",
+            "vin": 3.7,
+            "vout": 3.3,
+            "headroom": 0.4,
+            "min_dropout": 1.1,
+            "source": "esch2_lcsc_attr"
+          },
+          "auto_fixable": false,
+          "blocked_reason": "解决 LDO 压差不足需更换低压差型号（如 ME6211/AP2112，引脚可能不同）或提高输入电压。",
+          "locked": false,
+          "suggested_actions": [
+            {
+              "action_type": "manual_tradeoff",
+              "target_designator": "U2",
+              "target_net": "",
+              "params": {},
+              "reason": "更换为超低压差 LDO（Dropout <= 0.3V）或提高上级供电电压。"
+            }
+          ]
+        }
+      ]
+    },
+    "drc_errors_before": 0,
+    "drc_errors_after": 0,
+    "overlaps_before": 0,
+    "overlaps_after": 0,
+    "extended_parts_before": 0,
+    "extended_parts_after": 0,
+    "estimated_smt_fee_saved_cny": 0,
+    "before_png": "",
+    "after_png": "",
+    "rollback_reason": ""
+  },
+  "final_summary": "1. **实际改版与量化改善**\n本次事务状态为 **COMMITTED**（新增数据手册学习项：0），严重/错误风险项由 **2 项降至 1 项**，扩展库物料保持 0→0。实际执行 3 项自动 ECO：\n- **ECO-01**：原地无损替换 R2(P1) 为 22kΩ 基础库电阻 `0603WAF2202T5E`（C31850），使 U1（SY8113B，VREF=0.6V）的 `3V3` 理论输出由 6.60V 修正至 3.3273V（+0.83%）。\n- **ECO-02 / ECO-03**：分别在 `3V3` 与 `3V3_AUX` 对 GND 补齐基础库滤波/去耦电容 `C901`（10uF，C19702）与 `C902`（100nF，C14663）。\n\n2. **四重质量闸门与快照核验**\n四项闸门全部通过：增量 DRC（ERROR 0→0，新增 0 项）、多页重叠检测（0→0）、锁定网表不变性（锁定器件/网络 0 变更，原有 4 颗器件全部引脚连接 100% 保留）、格式校验（P1.esch2 OK，697 records）。工程快照 SHA-256 摘要由 `cea64209c4665fc5` 更新至 `fa624ce7d73d7841`。\n\n3. **残留风险与人工权衡建议**\n- **U2（AMS1117-3.3）压差不足（残留 1 项严重风险，已拦截未盲改）**：VBAT(3.7V) 至 `3V3_AUX`(3.3V) 压差裕量仅 0.4V，低于 1.1V 最小压差要求。建议权衡：① 换用低压差 LDO（如 ME6211/AP2112，需改封装与布线）；② 保留器件但将输入改接至 ≥4.4V 轨（如 5V）；③ 若无独立隔离需求，评估取消 U2 并由主 `3V3` 滤波引出。\n- **投板前核查**：确认 R1/R2 采用 1% 精度电阻，并按 U1 及 U2 最终选型手册补齐输入去耦与主储能电容（含容值及 ESR 稳定性要求）。",
+  "total_prompt_tokens": 35500,
+  "total_completion_tokens": 10299,
+  "total_latency_ms": 124602,
+  "steps": [
+    {
+      "stage": "STAGE_1_INTENT",
+      "latency_ms": 7388,
+      "prompt_tokens": 10664,
+      "completion_tokens": 568,
+      "detail": {
+        "objective": "核算电源板的 DCDC 反馈分压与 LDO 压差，自动修复可安全自动修复的电源与去耦问题，并对不可盲改的风险项给出工程权衡建议。",
+        "locked_components": [],
+        "locked_nets": [],
+        "allow_electrical_fixes": true,
+        "allow_bom_optimization": true,
+        "dry_run": false
+      }
+    },
+    {
+      "stage": "TOOL_INSPECT_SCHEMATIC",
+      "latency_ms": 1134,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "components": 4,
+        "nets": 7,
+        "findings": 4,
+        "auto_fixable": 3,
+        "pages": 1
+      }
+    },
+    {
+      "stage": "STAGE_2_PLAN_APPROVAL",
+      "latency_ms": 30749,
+      "prompt_tokens": 12487,
+      "completion_tokens": 3193,
+      "detail": {
+        "approved_op_ids": [
+          "ECO-01",
+          "ECO-02",
+          "ECO-03"
+        ],
+        "rejected_ops": [],
+        "engineering_diagnosis": "本电源板（case02_dcdc_power_bug）存在 2 项严重电源隐患及 2 项去耦缺失：1）DCDC 稳压器 U1（Silergy SY8113B，手册依据 VREF=0.6V，VOUT=0.6×(1+R1/R2)）当前反馈分压 R1=100kΩ、R2=10kΩ，导致 3V3 输出轨理论电压高达 6.60V（相对标称 3.30V 偏差 +100.0%），存在烧毁后级 3.3V 器件的严重过压风险；批准 ECO-01 将下分压电阻 R2 调整为 22kΩ 后，输出可收敛至 3.3273V（+0.83%）。2）LDO U2（AMS1117-3.3）输入为 VBAT(3.7V)、输出为 3V3_AUX(3.3V)，可用压差裕量仅 0.4V，远低于器件最小压差要求 1.1V（esch2_lcsc_attr 依据），将导致 U2 无法稳压掉出线性区，此项涉及器件替换或供电拓扑变更，已由规则内核拦截不可盲目自动修改。3）U1 的 3V3 输出轨与 U2 的 3V3_AUX 输出轨均缺少对 GND 的输出滤波/去耦电容，且无锁定约束冲突，已批准 ECO-02 与 ECO-03 自动补齐基础滤波/去耦电容。",
+        "manual_tradeoff_advice": [
+          "【U2 (AMS1117-3.3) 压差不足 — 方案一：更换低压差 LDO（推荐用于 VBAT 3.7V 供电场景）】将 U2 替换为低压差型号（如 ME6211 或 AP2112 系列），使其最小压差满足 VBAT(3.7V) 至 3V3_AUX(3.3V) 仅 0.4V 的裕量约束（同时需考虑电池放电末期电压进一步下降的工况）。权衡点：此类 LDO 的封装及引脚定义通常与 AMS1117 不同，需手动更新原理图符号、PCB 封装与布线，并依据新选型手册复核最大输出电流、热耗散及输出电容稳定性要求。",
+          "【U2 (AMS1117-3.3) 压差不足 — 方案二：抬升输入电压（保留 AMS1117-3.3）】若因 BOM 归一化或库存限制必须保留 AMS1117-3.3，则需将 U2 的输入端从 VBAT(3.7V) 改接至不低于 4.4V（3.3V + 1.1V 最小压差）且留有纹波裕量的更高电压轨（例如 5V 轨）。权衡点：会增加线性稳压器的压差功耗与发热，且需确认系统前级是否存在满足要求的稳定电源轨以及关机/待机供电时序是否仍符合设计意图。",
+          "【U2 (AMS1117-3.3) 压差不足 — 方案三：评估合并至主 3V3 轨】若 3V3_AUX 对低噪声模拟隔离、独立使能或低静态电流待机无强制要求，可评估取消 U2，直接从修正后的 U1 输出轨 3V3（经磁珠或 RC 滤波）分出 3V3_AUX，以消除压差隐患并降低 BOM 成本与占板面积。",
+          "【已批准 ECO 的投板前补充核查】ECO-01 将 R2 改为 22kΩ 后理论输出为 3.3273V（+0.83%），请确认 R1/R2 选用 1% 精度电阻以防公差叠加；此外，ECO-02/ECO-03 仅补充基础滤波/去耦电容，投板前需对照 U1（SY8113B）及 U2 最终选型的数据手册，补齐满足 Buck 纹波/环路稳定性及 LDO 环路稳定（容值与 ESR 要求）的主输出储能电容与输入去耦电容。"
+        ],
+        "raw_approved_op_ids": [
+          "ECO-01",
+          "ECO-02",
+          "ECO-03"
+        ],
+        "hallucinated_op_ids": []
+      }
+    },
+    {
+      "stage": "TOOL_EXECUTE_ECO",
+      "latency_ms": 20902,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "detail": {
+        "status": "COMMITTED",
+        "applied_ops": 3,
+        "gates_passed": true,
+        "estimated_smt_fee_saved_cny": 0,
+        "rollback_reason": ""
+      }
+    },
+    {
+      "stage": "STAGE_3_SUMMARY",
+      "latency_ms": 53609,
+      "prompt_tokens": 12349,
+      "completion_tokens": 6538,
+      "detail": {
+        "summary_chars": 843
+      }
+    }
+  ],
+  "trace_file": "bench\\results\\gemini\\case02_dcdc_power_bug\\agent_trace.json",
+  "report_markdown": "bench\\results\\gemini\\case02_dcdc_power_bug\\eco_report.md",
+  "report_html": "bench\\results\\gemini\\case02_dcdc_power_bug\\eco_report.html"
+}

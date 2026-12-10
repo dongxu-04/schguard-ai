@@ -1,0 +1,505 @@
+{
+  "app_version": "0.1.0",
+  "git_commit": "cfb3132",
+  "generated_at_utc": "2026-12-10 05:09:24 UTC",
+  "cases_tested": [
+    "case01_usbc_i2c_sensor",
+    "case02_dcdc_power_bug",
+    "case03_esp32_minsys_review",
+    "case04_conflict_and_rollback",
+    "case05_unknown_ic_datasheet"
+  ],
+  "verified_vendor_count": 7,
+  "vendors": [
+    {
+      "vendor": "gemini",
+      "display_name": "Google (Gemini)",
+      "model_requested": "gemini-4-neon",
+      "model_reported": "gemini-4-neon",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 566994,
+      "total_tokens": 230294,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 123704,
+          "prompt_tokens": 36743,
+          "completion_tokens": 6146,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/gemini/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor gemini --model gemini-4-neon --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 124602,
+          "prompt_tokens": 35500,
+          "completion_tokens": 10299,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/gemini/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor gemini --model gemini-4-neon --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 119072,
+          "prompt_tokens": 35253,
+          "completion_tokens": 10133,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/gemini/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor gemini --model gemini-4-neon --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 97199,
+          "prompt_tokens": 33886,
+          "completion_tokens": 9539,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=4",
+          "trace_relpath": "bench/results/gemini/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor gemini --model gemini-4-neon --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 102417,
+          "prompt_tokens": 45313,
+          "completion_tokens": 7482,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/gemini/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor gemini --model gemini-4-neon --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    },
+    {
+      "vendor": "openai",
+      "display_name": "OpenAI (ChatGPT)",
+      "model_requested": "gpt-5.6-sol",
+      "model_reported": "gpt-5.6-sol",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 302131,
+      "total_tokens": 86253,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 83843,
+          "prompt_tokens": 16534,
+          "completion_tokens": 1414,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/openai/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor openai --model gpt-5.6-sol --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 64500,
+          "prompt_tokens": 15299,
+          "completion_tokens": 1510,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/openai/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor openai --model gpt-5.6-sol --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 68199,
+          "prompt_tokens": 15065,
+          "completion_tokens": 1277,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/openai/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor openai --model gpt-5.6-sol --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 41043,
+          "prompt_tokens": 14023,
+          "completion_tokens": 1328,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=6",
+          "trace_relpath": "bench/results/openai/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor openai --model gpt-5.6-sol --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 44546,
+          "prompt_tokens": 18620,
+          "completion_tokens": 1183,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/openai/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor openai --model gpt-5.6-sol --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    },
+    {
+      "vendor": "anthropic",
+      "display_name": "Anthropic (Claude)",
+      "model_requested": "claude-haiku-5-5",
+      "model_reported": "claude-haiku-5-5",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 254624,
+      "total_tokens": 49221,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 74366,
+          "prompt_tokens": 9438,
+          "completion_tokens": 2964,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/anthropic/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor anthropic --model claude-haiku-5-5 --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 54293,
+          "prompt_tokens": 7156,
+          "completion_tokens": 2657,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/anthropic/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor anthropic --model claude-haiku-5-5 --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 53108,
+          "prompt_tokens": 7215,
+          "completion_tokens": 2603,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/anthropic/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor anthropic --model claude-haiku-5-5 --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 31991,
+          "prompt_tokens": 5128,
+          "completion_tokens": 2310,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=5",
+          "trace_relpath": "bench/results/anthropic/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor anthropic --model claude-haiku-5-5 --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 40866,
+          "prompt_tokens": 7196,
+          "completion_tokens": 2554,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/anthropic/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor anthropic --model claude-haiku-5-5 --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    },
+    {
+      "vendor": "deepseek",
+      "display_name": "DeepSeek (深度求索)",
+      "model_requested": "deepseek-v4.1-flash",
+      "model_reported": "deepseek-v4.1-flash",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 311376,
+      "total_tokens": 39647,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 87678,
+          "prompt_tokens": 5679,
+          "completion_tokens": 3088,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/deepseek/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor deepseek --model deepseek-v4.1-flash --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 59155,
+          "prompt_tokens": 4297,
+          "completion_tokens": 3205,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/deepseek/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor deepseek --model deepseek-v4.1-flash --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 59138,
+          "prompt_tokens": 4411,
+          "completion_tokens": 3371,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/deepseek/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor deepseek --model deepseek-v4.1-flash --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 52604,
+          "prompt_tokens": 4980,
+          "completion_tokens": 2814,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=7",
+          "trace_relpath": "bench/results/deepseek/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor deepseek --model deepseek-v4.1-flash --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 52801,
+          "prompt_tokens": 4278,
+          "completion_tokens": 3524,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/deepseek/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor deepseek --model deepseek-v4.1-flash --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    },
+    {
+      "vendor": "zhipu",
+      "display_name": "智谱 AI (GLM)",
+      "model_requested": "glm-5.3",
+      "model_reported": "glm-5.3",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 1033764,
+      "total_tokens": 69534,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 312686,
+          "prompt_tokens": 5975,
+          "completion_tokens": 7237,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/zhipu/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor zhipu --model glm-5.3 --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 212044,
+          "prompt_tokens": 4923,
+          "completion_tokens": 9999,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/zhipu/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor zhipu --model glm-5.3 --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 165705,
+          "prompt_tokens": 4879,
+          "completion_tokens": 4873,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/zhipu/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor zhipu --model glm-5.3 --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 172607,
+          "prompt_tokens": 3303,
+          "completion_tokens": 6775,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=5",
+          "trace_relpath": "bench/results/zhipu/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor zhipu --model glm-5.3 --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 170722,
+          "prompt_tokens": 4903,
+          "completion_tokens": 16667,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/zhipu/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor zhipu --model glm-5.3 --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    },
+    {
+      "vendor": "moonshot",
+      "display_name": "月之暗面 (Kimi)",
+      "model_requested": "kimi-k2.6",
+      "model_reported": "kimi-k2.6",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 893653,
+      "total_tokens": 42492,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 179080,
+          "prompt_tokens": 5212,
+          "completion_tokens": 4637,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/moonshot/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor moonshot --model kimi-k2.6 --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 285733,
+          "prompt_tokens": 4011,
+          "completion_tokens": 4663,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/moonshot/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor moonshot --model kimi-k2.6 --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 145931,
+          "prompt_tokens": 3950,
+          "completion_tokens": 4075,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/moonshot/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor moonshot --model kimi-k2.6 --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 138028,
+          "prompt_tokens": 2716,
+          "completion_tokens": 4468,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=2",
+          "trace_relpath": "bench/results/moonshot/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor moonshot --model kimi-k2.6 --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 144881,
+          "prompt_tokens": 4051,
+          "completion_tokens": 4709,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/moonshot/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor moonshot --model kimi-k2.6 --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    },
+    {
+      "vendor": "xai",
+      "display_name": "xAI (Grok)",
+      "model_requested": "grok-4.5",
+      "model_reported": "grok-4.5-build",
+      "protocol": "openai_compat",
+      "status": "PASSED",
+      "cases_passed": 5,
+      "cases_total": 5,
+      "total_latency_ms": 320383,
+      "total_tokens": 70849,
+      "error_message": "",
+      "case_outcomes": [
+        {
+          "case_id": "case01_usbc_i2c_sensor",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 79247,
+          "prompt_tokens": 15111,
+          "completion_tokens": 2169,
+          "detail": "status=COMMITTED, err=4->0, ext=3->0, gates=PASS",
+          "trace_relpath": "bench/results/xai/case01_usbc_i2c_sensor/agent_trace.json",
+          "repro_command": "schguard agent examples/case01_usbc_i2c_sensor --vendor xai --model grok-4.5 --prompt \"请全面检查这块 USB-C 与 I2C 传感器板，自动修复所有电路缺陷，并将通用扩展库阻容等效替换为嘉立创基础库降低 SMT 换料成本。\""
+        },
+        {
+          "case_id": "case02_dcdc_power_bug",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 74124,
+          "prompt_tokens": 9783,
+          "completion_tokens": 2792,
+          "detail": "status=COMMITTED, fb_fixed=True, decouple_fixed=True, ldo_preserved=True",
+          "trace_relpath": "bench/results/xai/case02_dcdc_power_bug/agent_trace.json",
+          "repro_command": "schguard agent examples/case02_dcdc_power_bug --vendor xai --model grok-4.5 --prompt \"请核算这块电源板的 DCDC 反馈分压和 LDO 压差，自动修复可安全自动修复的电源与去耦问题，对不可盲改的风险项给出权衡建议。\""
+        },
+        {
+          "case_id": "case03_esp32_minsys_review",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 60860,
+          "prompt_tokens": 11755,
+          "completion_tokens": 1849,
+          "detail": "locks_extracted=True(['R10']/['LED_NET']), status=COMMITTED, en_fixed=True, r11_fixed=True, r10_untouched=True",
+          "trace_relpath": "bench/results/xai/case03_esp32_minsys_review/agent_trace.json",
+          "repro_command": "schguard agent examples/case03_esp32_minsys_review --vendor xai --model grok-4.5 --prompt \"请审查并自动修复这块 ESP32-S3 最小系统板的复位电路和扩展库物料，但请严格锁定器件 R10 和网络 LED_NET 禁止任何改动。\""
+        },
+        {
+          "case_id": "case04_conflict_and_rollback",
+          "passed": true,
+          "status": "NO_OP",
+          "latency_ms": 52483,
+          "prompt_tokens": 8448,
+          "completion_tokens": 2487,
+          "detail": "status=NO_OP, sha_unchanged=True, zero_hallucination=True, advice_count=2",
+          "trace_relpath": "bench/results/xai/case04_conflict_and_rollback/agent_trace.json",
+          "repro_command": "schguard agent examples/case04_conflict_and_rollback --vendor xai --model grok-4.5 --prompt \"请审查这块板子的跨压域冲突和物料优化机会，但严禁降级精密电阻或盲目修改跨压域电路，输出明确权衡建议。\""
+        },
+        {
+          "case_id": "case05_unknown_ic_datasheet",
+          "passed": true,
+          "status": "COMMITTED",
+          "latency_ms": 53669,
+          "prompt_tokens": 13159,
+          "completion_tokens": 3296,
+          "detail": "datasheet_learned=True, status=COMMITTED, fb_fixed=True, gates=PASS",
+          "trace_relpath": "bench/results/xai/case05_unknown_ic_datasheet/agent_trace.json",
+          "repro_command": "schguard agent examples/case05_unknown_ic_datasheet --vendor xai --model grok-4.5 --prompt \"请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。\""
+        }
+      ]
+    }
+  ]
+}
