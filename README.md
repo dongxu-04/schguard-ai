@@ -46,20 +46,24 @@ schguard doctor
 # 2. 运行离线单元测试
 pytest tests/unit -v
 
-# 3. 对 .eprj3 工程执行 R1–R6 深度电路与 BOM 体检（--with-plan 可一并查看候选 ECO ID）
+# 3. 画完原理图直接体检（不关软件！附着当前打开的嘉立创 EDA 窗口，支持云端与本地工程）
+schguard sessions
+schguard check --attach --with-plan
+
+# 4. 对本地 .eprj3 工程执行 R1–R6 深度电路与 BOM 体检（--with-plan 可一并查看候选 ECO ID）
 schguard check examples/case01_usbc_i2c_sensor --with-plan
 schguard check examples/case03_esp32_minsys_review --lock-component R10 --lock-net LED_NET
 
-# 4. 在快照保护与四重质量闸门下执行事务级自动 ECO 改版（使用 --output-dir 避免修改原始示例）
+# 5. 在快照保护与四重质量闸门下执行事务级自动 ECO 改版（使用 --output-dir 避免修改原始示例）
 schguard fix examples/case01_usbc_i2c_sensor --output-dir .tmp_case01_fixed
 schguard fix examples/case02_dcdc_power_bug --output-dir .tmp_case02_fixed
 # 异常与原子回滚演示（故障注入触发 G2_OVERLAP 失败并 100% 还原 SHA-256）：
 schguard fix examples/case04_conflict_and_rollback --output-dir .tmp_case04_rb --simulate-fault
 
-# 5. 查看支持的全球主流模型厂商与本机 API Key 就绪状态
+# 6. 查看支持的全球主流模型厂商与本机 API Key 就绪状态
 schguard providers
 
-# 6. 运行自然语言多模型 AI Agent（单会话贯穿：意图解析 -> 体检/按需学手册 -> 审批与事务 ECO）
+# 7. 运行自然语言多模型 AI Agent（单会话贯穿：意图解析 -> 体检/按需学手册 -> 审批与事务 ECO）
 schguard agent examples/case03_esp32_minsys_review \
   --output-dir .tmp_case03_agent \
   --vendor deepseek --model deepseek-chat \
@@ -71,11 +75,11 @@ schguard agent examples/case05_unknown_ic_datasheet \
   --vendor deepseek --model deepseek-chat \
   --prompt "请先学习芯片数据手册获取准确基准参数，再修复电源反馈分压问题。"
 
-# 7. 同版本同样例多厂商兼容性矩阵实测（自动输出 docs/model-compatibility-report.md）
+# 8. 同版本同样例多厂商兼容性矩阵实测（自动输出 docs/model-compatibility-report.md）
 #    先将 bench/providers.example.yaml 复制为 bench/providers.local.yaml 并在 .env 中配置 API Key
 schguard bench --config bench/providers.local.yaml --include-datasheet-case --out docs/model-compatibility-report.md
 
-# 8. 运行实机端到端集成测试（覆盖全部 5 块真实 .eprj3 工程，需安装嘉立创 EDA 专业版 >= 4.1.118）
+# 9. 运行实机端到端集成测试（覆盖全部 5 块真实 .eprj3 工程与实时窗口 --attach，需安装嘉立创 EDA 专业版 >= 4.1.118）
 pytest tests/integration -v --run-eda
 ```
 

@@ -381,6 +381,10 @@ def execute_eco_transaction(
     # Keep default reports strictly outside proj_dir so project directory stays clean
     out_dir = report_dir or (proj_dir.parent / f".schguard_reports_{proj_dir.name}")
 
+    # When attached to a user-owned live GUI window, flush pending edits to disk BEFORE snapshot!
+    if existing_handle is not None and not existing_handle.owned_by_cli:
+        eda.save_and_sync(existing_handle)
+
     with ProjectSnapshot(proj_dir) as snap:
         baseline_digest = snap.baseline_digest
         before_png_str = ""
@@ -991,9 +995,16 @@ def execute_eco_transaction(
             all_passed = all(g.passed for g in gates) and not failed_ops
 
             if not all_passed:
-                # Close borrowed session before touching disk snapshot so editor doesn't overwrite restore
+                # Close borrowed CLI-owned session before restoring snapshot so editor doesn't overwrite restore.
+                # NEVER close/destroy an attached user-owned GUI window!
                 if not owns_session and existing_handle is not None:
-                    eda.close_session(existing_handle.session_id, destroy=True)
+                    if existing_handle.owned_by_cli:
+                        eda.close_session(existing_handle.session_id, destroy=True)
+                    else:
+                        try:
+                            eda.wait_dual_barriers(existing_handle)
+                        except Exception:
+                            pass
                 failed_reasons = [f"{g.gate_id}({g.detail})" for g in gates if not g.passed]
                 failed_reasons.extend(f"{o.op_id}({o.detail})" for o in failed_ops)
                 restored_digest = snap.restore()
@@ -1046,7 +1057,9 @@ def execute_eco_transaction(
             )
         except Exception:
             # Guaranteed atomic rollback even on mid-transaction crash / timeout!
+            # NEVER close/destroy an attached user-owned GUI window.
             if not owns_session and existing_handle is not None:
-                eda.close_session(existing_handle.session_id, destroy=True)
+                if existing_handle.owned_by_cli:
+                    eda.close_session(existing_handle.session_id, destroy=True)
             snap.restore()
             raise

@@ -23,7 +23,7 @@ from schguard.eco import (
     execute_eco_transaction,
     write_eco_reports,
 )
-from schguard.eda import EdaClient, resolve_project_index
+from schguard.eda import EdaCliError, EdaClient, resolve_project_index
 
 from .datasheet import find_local_datasheet, learn_chip_spec_card
 from .prompts import build_intent_messages, build_plan_messages, build_summary_messages
@@ -149,13 +149,15 @@ def _filter_candidates_by_intent(ops: list[EcoOperation], intent: AgentIntent) -
 
 
 def run_agent(
-    project_path: Path,
+    project_path: Path | None,
     user_prompt: str,
     provider_config: ProviderConfig,
     *,
     locked_components: list[str] | None = None,
     locked_nets: list[str] | None = None,
     datasheet_paths: list[Path] | None = None,
+    attach: bool = False,
+    session_id: str | None = None,
     headless: bool = True,
     export_screenshots: bool = True,
     report_dir: Path | None = None,
@@ -173,15 +175,34 @@ def run_agent(
     total_out = 0
     reported_model = provider_config.effective_model_version
 
-    idx_path = resolve_project_index(project_path) if precomputed_audit is None else project_path.resolve()
-    proj_dir = idx_path.parent if idx_path.is_file() else idx_path
-    out_dir = report_dir or (proj_dir.parent / f".schguard_agent_{proj_dir.name}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    use_attach = attach or bool(session_id)
+    idx_path: Path | None = None
+    proj_dir: Path | None = None
+    project_name = "Schematic"
+    if precomputed_audit is not None:
+        proj_dir = project_path.resolve() if project_path is not None else Path.cwd()
+        project_name = precomputed_audit.project_name or proj_dir.name
+    elif not use_attach:
+        if project_path is None:
+            raise EdaCliError(
+                "请传入 .eprj3 工程路径，或指定 attach=True / session_id 附着已打开的嘉立创 EDA 窗口。",
+                code="MISSING_PROJECT_PATH",
+            )
+        idx_path = resolve_project_index(project_path)
+        proj_dir = idx_path.parent
+        project_name = proj_dir.name
+
+    out_dir: Path | None = report_dir
+    if out_dir is None and proj_dir is not None:
+        out_dir = proj_dir.parent / f".schguard_agent_{proj_dir.name}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+    elif out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     # Load L2 chip knowledge caches (project cache + repo knowledge/chips if present)
-    cache_dir = proj_dir / ".schguard_cache" / "chips"
     repo_knowledge = Path(__file__).resolve().parents[3] / "knowledge" / "chips"
-    store = ChipKnowledgeStore(cache_dirs=[repo_knowledge, cache_dir])
+    cache_dir = (proj_dir / ".schguard_cache" / "chips") if proj_dir is not None else None
+    store = ChipKnowledgeStore(cache_dirs=[d for d in (repo_knowledge, cache_dir) if d is not None])
     learned_specs: list[ChipSpecCard] = []
 
     # ------------------------------------------------------------------
@@ -276,13 +297,33 @@ def run_agent(
         )
     else:
         eda = eda_client or EdaClient()
-        with eda.session(idx_path, headless=headless) as handle:
+        session_ctx = (
+            eda.attached_session(session_id=session_id, project_path=project_path)
+            if use_attach
+            else eda.session(idx_path, headless=headless)  # type: ignore[arg-type]
+        )
+        with session_ctx as handle:
+            if handle.is_local_eprj3:
+                idx_path = handle.project_index
+                proj_dir = handle.project_dir
+                project_name = handle.display_name
+                cache_dir = proj_dir / ".schguard_cache" / "chips"  # type: ignore[operator]
+                store = ChipKnowledgeStore(cache_dirs=[repo_knowledge, cache_dir])
+            else:
+                project_name = handle.display_name
+
+            if out_dir is None:
+                safe_proj = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in project_name) or "attached"
+                base_parent = proj_dir.parent if proj_dir is not None else Path.cwd()
+                out_dir = base_parent / f".schguard_agent_{safe_proj}"
+                out_dir.mkdir(parents=True, exist_ok=True)
+
             t_insp = time.perf_counter()
             nl, drc, ov = eda.collect_baseline(handle)
-            overlays = load_esch2_overlays(proj_dir)
+            overlays = load_esch2_overlays(proj_dir) if proj_dir is not None else {}
             ir = build_ir_from_netlist(
                 nl,
-                project_name=proj_dir.name,
+                project_name=project_name,
                 schematic_name=handle.identity.schematic_name,
                 page_name=handle.identity.page_name,
                 esch2_overlays=overlays,
@@ -306,6 +347,8 @@ def run_agent(
                         "findings": len(audit_before.findings),
                         "auto_fixable": audit_before.auto_fixable_count,
                         "pages": len(handle.pages) or 1,
+                        "attached": use_attach,
+                        "local_eprj3": handle.is_local_eprj3,
                     },
                 )
             )
@@ -321,7 +364,8 @@ def run_agent(
                 comp = ir.component_by_designator(str(des))
                 if comp is None:
                     continue
-                ds_path = find_local_datasheet(proj_dir, comp, extra_paths=datasheet_paths)
+                ds_search_root = proj_dir or Path.cwd()
+                ds_path = find_local_datasheet(ds_search_root, comp, extra_paths=datasheet_paths)
                 if ds_path is None:
                     continue
                 try:
@@ -408,6 +452,12 @@ def run_agent(
             )
 
             if not intent.dry_run:
+                if idx_path is None or not handle.is_local_eprj3:
+                    raise EdaCliError(
+                        "当前附着窗口不是本地 .eprj3 文件夹工程，无法启用硬盘 SHA-256 快照与 format validate 回滚保护。"
+                        "请先在嘉立创 EDA 中「另存为本地工程 (.eprj3)」后再执行自动改版；只读审查请加 --dry-run 或运行 `schguard check --attach`。",
+                        code="NON_LOCAL_EPRJ3_ATTACH",
+                    )
                 t_eco = time.perf_counter()
                 eco_report = execute_eco_transaction(
                     idx_path,
@@ -494,7 +544,7 @@ def run_agent(
         vendor_label=provider_config.label,
         model_requested=provider_config.model,
         model_reported=reported_model,
-        project_name=proj_dir.name,
+        project_name=project_name,
         user_prompt=user_prompt,
         intent=intent,
         decision=decision,
@@ -510,6 +560,7 @@ def run_agent(
         report_html=html_path_str,
     )
 
+    assert out_dir is not None
     trace_path = out_dir / "agent_trace.json"
     result.trace_file = str(trace_path)
     trace_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")

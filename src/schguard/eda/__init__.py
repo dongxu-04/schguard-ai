@@ -3,6 +3,7 @@
 from .client import EdaClient, parse_cli_json_envelope, resolve_project_index
 from .detector import check_path_safety, detect_eda_cli, parse_version_tuple
 from .models import (
+    ActiveSessionInfo,
     DeviceRecord,
     DrcReport,
     DrcViolation,
@@ -17,6 +18,7 @@ from .models import (
 )
 
 __all__ = [
+    "ActiveSessionInfo",
     "DeviceRecord",
     "DrcReport",
     "DrcViolation",

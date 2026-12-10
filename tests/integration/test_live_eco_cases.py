@@ -207,3 +207,46 @@ def test_live_agent_single_session_and_case05_datasheet_pdf_learning(tmp_path: P
     md = render_compatibility_markdown(matrix, cases=[CASE05_DATASHEET_BENCH_CASE])
     assert "case05_unknown_ic_datasheet" in md
     assert "PASS" in md
+
+
+@pytest.mark.eda
+def test_live_attach_preserves_open_session_for_check_and_rollback(tmp_path: Path) -> None:
+    """Verify --attach inspects an open session without closing it, even across rollback."""
+    board = tmp_path / "case01_attached"
+    shutil.copytree(EXAMPLES_ROOT / "case01_usbc_i2c_sensor", board)
+    initial_digest = manifest_digest(compute_manifest(board))
+
+    eda = EdaClient()
+    outer = eda.open_project(board, headless=True)
+    try:
+        # Attach by exact session_id prefix -> read-only baseline check
+        with eda.attached_session(session_id=outer.session_id[:8]) as attached:
+            assert attached.owned_by_cli is False
+            assert attached.is_local_eprj3 is True
+            nl, drc, ov = eda.collect_baseline(attached)
+            assert len(nl.get("components") or {}) >= 4
+            assert drc.error_count == 0
+            assert ov.overlap_count == 0
+
+        # Exiting attached_session MUST keep the outer window alive
+        alive_ids = {s.session_id for s in eda.list_sessions(alive_only=True)}
+        assert outer.session_id in alive_ids, "attached_session unexpectedly closed the open session!"
+
+        # Rollback on an attached non-CLI-owned session must restore files WITHOUT closing the window
+        attached_handle = eda.attach_session(session_id=outer.session_id)
+        rb = execute_eco_transaction(
+            board,
+            operations=[],
+            headless=True,
+            export_screenshots=False,
+            report_dir=tmp_path / "rep_attach_rb",
+            simulate_fault=True,
+            client=eda,
+            existing_handle=attached_handle,
+        )
+        assert rb.status == "ROLLED_BACK"
+        assert rb.final_digest == rb.baseline_digest == initial_digest
+        alive_after_rb = {s.session_id for s in eda.list_sessions(alive_only=True)}
+        assert outer.session_id in alive_after_rb, "Rollback unexpectedly closed an attached window!"
+    finally:
+        eda.close_session(outer.session_id, destroy=True)

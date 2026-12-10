@@ -51,15 +51,62 @@ class ProjectIdentity(BaseModel):
     schematic_uuid: str = ""
 
 
-class SessionHandle(BaseModel):
-    """Active headless or visible CLI session bound to an open .eprj3 project."""
+class ActiveSessionInfo(BaseModel):
+    """Running or historical editor session entry returned by `lceda-pro session list`."""
 
     session_id: str
-    project_index: Path
-    project_dir: Path
+    render_id: int | None = None
+    status: str = "alive"
+    headless: bool = False
+    origin: Literal["user", "cli", "unknown"] = "unknown"
+    path: str | None = None
+    title: str = ""
+
+    @property
+    def is_alive(self) -> bool:
+        return self.status.strip().lower() == "alive"
+
+    @property
+    def short_title(self) -> str:
+        if self.title:
+            return self.title.split("|")[0].strip()
+        if self.path:
+            return Path(self.path).stem
+        return self.session_id[:8]
+
+
+class SessionHandle(BaseModel):
+    """Active headless, visible, or attached user-GUI session bound to an open schematic."""
+
+    session_id: str
+    project_index: Path | None = None
+    project_dir: Path | None = None
+    project_name: str = ""
     headless: bool = True
+    owned_by_cli: bool = True
+    origin: Literal["user", "cli", "unknown"] = "cli"
+    window_title: str = ""
     identity: ProjectIdentity
     pages: list[PageIdentity] = Field(default_factory=list)
+
+    @property
+    def is_local_eprj3(self) -> bool:
+        return (
+            self.project_index is not None
+            and self.project_dir is not None
+            and self.project_index.suffix.lower() == ".eprj3"
+            and self.project_index.is_file()
+        )
+
+    @property
+    def display_name(self) -> str:
+        if self.project_name:
+            return self.project_name
+        if self.project_dir is not None:
+            return self.project_dir.name
+        if self.window_title:
+            return self.window_title.split("|")[0].strip()
+        return self.identity.schematic_name or "Schematic"
 
     def resolve_page(self, page_name: str | None = None) -> tuple[str, str, str]:
         """Return (schematic_name, page_name, page_uuid) for the requested page or default."""

@@ -43,7 +43,7 @@ from schguard.eco import (
     execute_eco_transaction,
     write_eco_reports,
 )
-from schguard.eda import EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
+from schguard.eda import EdaCliError, EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
 
 
 def _load_dotenv_if_present() -> None:
@@ -158,26 +158,80 @@ def validate(
 
 
 @app.command()
-def inspect(
-    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
-    headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式打开工程"),
+def sessions(
+    show_all: bool = typer.Option(False, "--all", help="显示包含已关闭历史会话在内的全部记录"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
 ) -> None:
-    """只读打开 .eprj3 工程并提取基础元信息、多页列表、网表器件数、DRC 与重叠基线。"""
-    for w in check_path_safety(project_path):
-        if not as_json:
-            console.print(f"[yellow]⚠ {w}[/yellow]")
+    """列出当前正在运行的嘉立创 EDA 工程窗口（供 `--attach` / `--session` 直连）。"""
+    client = EdaClient()
+    items = client.list_sessions(alive_only=not show_all)
+    if as_json:
+        typer.echo(json.dumps([s.model_dump() for s in items], ensure_ascii=False, indent=2))
+        return
+
+    if not items:
+        console.print("[yellow]当前未检测到正在运行的嘉立创 EDA 窗口。[/yellow]")
+        console.print("[dim]提示：在嘉立创 EDA 打开任意工程后，直接运行 `schguard check --attach` 即可无干扰体检。[/dim]")
+        return
+
+    table = Table(title="SchGuard-AI · 嘉立创 EDA 活跃窗口列表")
+    table.add_column("Session ID", style="cyan", no_wrap=True)
+    table.add_column("来源", style="magenta", no_wrap=True)
+    table.add_column("状态", no_wrap=True)
+    table.add_column("窗口 / 工程", style="white")
+    table.add_column("本地工程路径", style="dim", overflow="fold")
+    for s in items:
+        st = "[green]alive[/green]" if s.is_alive else "[dim]closed[/dim]"
+        src = "GUI(用户)" if s.origin == "user" else ("CLI(无头)" if s.headless else "CLI(可见)")
+        table.add_row(s.session_id[:8], src, st, s.short_title, s.path or "云端 / 非 .eprj3 路径")
+    console.print(table)
+    console.print("[dim]提示：运行 `schguard check --attach` 可直接体检当前打开的窗口（不会关闭窗口）；多窗口时加 `--session <ID>`。[/dim]")
+
+
+@app.command()
+def inspect(
+    project_path: Path | None = typer.Argument(
+        None,
+        exists=True,
+        help=".eprj3 工程目录或索引文件路径（使用 --attach 时可省略）",
+    ),
+    attach: bool = typer.Option(False, "--attach", "-a", help="直接附着到已打开的嘉立创 EDA 窗口（不关窗口）"),
+    session_id: str | None = typer.Option(None, "--session", help="指定附着的会话 ID 或前缀（隐含 --attach）"),
+    headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式打开工程（非 --attach 时生效）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """只读打开或附着已开工程并提取基础元信息、多页列表、网表器件数、DRC 与重叠基线。"""
+    use_attach = attach or bool(session_id)
+    if not use_attach and project_path is None:
+        console.print("[red]错误：请传入 .eprj3 工程路径，或使用 `--attach` 直接附着已打开的嘉立创 EDA 窗口。[/red]")
+        raise typer.Exit(1)
+    if project_path is not None and not use_attach:
+        for w in check_path_safety(project_path):
+            if not as_json:
+                console.print(f"[yellow]⚠ {w}[/yellow]")
 
     client = EdaClient()
-    with client.session(project_path, headless=headless) as handle:
-        netlist, drc, overlaps = client.collect_baseline(handle)
+    try:
+        ctx = (
+            client.attached_session(session_id=session_id, project_path=project_path)
+            if use_attach
+            else client.session(project_path, headless=headless)  # type: ignore[arg-type]
+        )
+        with ctx as handle:
+            netlist, drc, overlaps = client.collect_baseline(handle)
+    except EdaCliError as exc:
+        console.print(f"[red]✗ {exc}[/red]")
+        raise typer.Exit(1) from exc
 
     components = netlist.get("components") or {}
     payload = {
+        "project_name": handle.display_name,
         "project_id": handle.identity.project_id,
         "schematic_name": handle.identity.schematic_name,
         "page_name": handle.identity.page_name,
         "pages": [p.page_name for p in handle.pages] or [handle.identity.page_name],
+        "attached": use_attach,
+        "local_eprj3": handle.is_local_eprj3,
         "component_count": len(components),
         "drc": {
             "errors": drc.error_count,
@@ -192,10 +246,12 @@ def inspect(
     if as_json:
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        table = Table(title=f"工程体检基线 · {handle.project_dir.name}")
+        mode_tag = " [附着活跃窗口]" if use_attach else ""
+        table = Table(title=f"工程体检基线 · {handle.display_name}{mode_tag}")
         table.add_column("指标", style="cyan")
         table.add_column("数值", style="white")
         table.add_row("原理图 / 图页", f"{handle.identity.schematic_name} / {', '.join(payload['pages'])}")
+        table.add_row("工程形态", "本地 .eprj3" if handle.is_local_eprj3 else "云端 / 非 .eprj3 会话")
         table.add_row("网表器件数", str(len(components)))
         table.add_row("原生 DRC 错误 / 警告", f"{drc.error_count} / {drc.warn_count}")
         table.add_row("疑似重叠器件数", str(overlaps.overlap_count))
@@ -254,7 +310,22 @@ def _render_audit_table(report: AuditReport) -> None:
 
 @app.command()
 def check(
-    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录、索引文件或 JLCEDA 网表 JSON"),
+    project_path: Path | None = typer.Argument(
+        None,
+        exists=True,
+        help=".eprj3 工程目录、索引文件或 JLCEDA 网表 JSON（使用 --attach 时可省略）",
+    ),
+    attach: bool = typer.Option(
+        False,
+        "--attach",
+        "-a",
+        help="直接附着到已打开的嘉立创 EDA 窗口做无干扰只读体检（不会关闭窗口，支持云端与本地工程）",
+    ),
+    session_id: str | None = typer.Option(
+        None,
+        "--session",
+        help="指定附着的会话 ID 或前缀（隐含 --attach，运行 `schguard sessions` 查看）",
+    ),
     netlist_file: Path | None = typer.Option(
         None,
         "--netlist",
@@ -281,30 +352,58 @@ def check(
         "--lock-net",
         help="锁定不可自动修改的网络名称（可多次传入，例如 --lock-net LED_NET）",
     ),
-    headless: bool = typer.Option(True, "--headless/--gui", help="实机读取网表时是否使用无头模式"),
+    headless: bool = typer.Option(True, "--headless/--gui", help="实机读取网表时是否使用无头模式（非 --attach 时生效）"),
     with_plan: bool = typer.Option(False, "--with-plan", help="一并输出预编译候选 ECO 清单（含 ECO-01 等 op_id，供跨宿主 Skill 审批）"),
     out_file: Path | None = typer.Option(None, "--out", help="将结构化 JSON 体检报告写入指定文件"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
 ) -> None:
-    """执行 R1–R6 确定性电路与 BOM 深度体检（支持实机与离线模式）。"""
+    """执行 R1–R6 确定性电路与 BOM 深度体检（支持实机、附着已开窗口与离线模式）。"""
     drc_err = 0
     drc_warn = 0
     overlaps_cnt = 0
     proj_dir: Path | None = None
+    use_attach = attach or bool(session_id)
+    attached_non_local_note = False
 
-    if project_path.is_file() and project_path.suffix.lower() == ".json":
+    if not use_attach and project_path is None:
+        console.print("[red]错误：请传入 .eprj3 工程路径，或使用 `--attach` 直接体检当前已打开的嘉立创 EDA 窗口。[/red]")
+        raise typer.Exit(1)
+
+    if use_attach:
+        client = EdaClient()
+        try:
+            with client.attached_session(session_id=session_id, project_path=project_path) as handle:
+                proj_dir = handle.project_dir
+                netlist, drc, overlaps = client.collect_baseline(handle)
+                drc_err = drc.error_count
+                drc_warn = drc.warn_count
+                overlaps_cnt = overlaps.overlap_count
+                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                attached_non_local_note = not handle.is_local_eprj3
+                ir = build_ir_from_netlist(
+                    netlist,
+                    project_name=handle.display_name,
+                    schematic_name=handle.identity.schematic_name,
+                    page_name=handle.identity.page_name,
+                    esch2_overlays=overlays,
+                )
+        except EdaCliError as exc:
+            console.print(f"[red]✗ {exc}[/red]")
+            raise typer.Exit(1) from exc
+    elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
         ir = build_ir_from_netlist(nl, project_name=project_path.stem)
-    elif netlist_file is not None:
+    elif netlist_file is not None and project_path is not None:
         idx = resolve_project_index(project_path)
         proj_dir = idx.parent
         nl = json.loads(netlist_file.read_text(encoding="utf-8"))
         overlays = load_esch2_overlays(idx.parent)
         ir = build_ir_from_netlist(nl, project_name=idx.parent.name, esch2_overlays=overlays)
-    elif offline:
+    elif offline and project_path is not None:
         proj_dir = project_path.parent if project_path.is_file() else project_path
         ir = build_ir_from_eprj3_offline(project_path)
     else:
+        assert project_path is not None
         for w in check_path_safety(project_path):
             if not as_json:
                 console.print(f"[yellow]⚠ {w}[/yellow]")
@@ -315,10 +414,10 @@ def check(
             drc_err = drc.error_count
             drc_warn = drc.warn_count
             overlaps_cnt = overlaps.overlap_count
-            overlays = load_esch2_overlays(handle.project_dir)
+            overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
             ir = build_ir_from_netlist(
                 netlist,
-                project_name=handle.project_dir.name,
+                project_name=handle.display_name,
                 schematic_name=handle.identity.schematic_name,
                 page_name=handle.identity.page_name,
                 esch2_overlays=overlays,
@@ -351,6 +450,11 @@ def check(
         else:
             typer.echo(report.model_dump_json(indent=2))
     else:
+        if attached_non_local_note:
+            console.print(
+                "[dim]ℹ 已附着当前打开的非本地 .eprj3 会话（云端/桌面工程）：已完成实时网表 R1–R6 + DRC + 重叠只读体检（窗口保持打开）。"
+                "如需自动改版与 SHA-256 快照回滚，请在嘉立创 EDA 中另存为本地 .eprj3 工程。[/dim]"
+            )
         _render_audit_table(report)
         if with_plan and compiled_ops:
             ptable = Table(title="预编译候选 ECO 清单（可用 `schguard fix --approve-op <ID>` 精确审批）")
@@ -397,7 +501,22 @@ def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path)
 
 @app.command()
 def fix(
-    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
+    project_path: Path | None = typer.Argument(
+        None,
+        exists=True,
+        help=".eprj3 工程目录或索引文件路径（使用 --attach 时可省略）",
+    ),
+    attach: bool = typer.Option(
+        False,
+        "--attach",
+        "-a",
+        help="附着已打开的本地 .eprj3 窗口执行热同步 ECO（加 --output-dir 则先保存再改副本，绝不关闭窗口）",
+    ),
+    session_id: str | None = typer.Option(
+        None,
+        "--session",
+        help="指定附着的会话 ID 或前缀（隐含 --attach）",
+    ),
     output_dir: Path | None = typer.Option(
         None,
         "--output-dir",
@@ -434,37 +553,178 @@ def fix(
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
 ) -> None:
     """在快照保护与四重质量闸门下执行事务级自动 ECO 改版与复验。"""
-    target_idx = _prepare_target_project(project_path, output_dir)
-    out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
-    store = _build_knowledge_store(target_idx.parent)
+    use_attach = attach or bool(session_id)
+    if not use_attach and project_path is None:
+        console.print("[red]错误：请传入 .eprj3 工程路径，或使用 `--attach` 附着已打开的本地 .eprj3 窗口。[/red]")
+        raise typer.Exit(1)
 
-    if approve_op:
-        wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
-        eda = EdaClient()
-        with eda.session(target_idx, headless=headless) as handle:
-            nl, drc, ov = eda.collect_baseline(handle)
-            overlays = load_esch2_overlays(target_idx.parent)
-            ir = build_ir_from_netlist(
-                nl,
-                project_name=target_idx.parent.name,
-                schematic_name=handle.identity.schematic_name,
-                page_name=handle.identity.page_name,
-                esch2_overlays=overlays,
-            )
-            audit = run_audit(
-                ir,
-                locked_components=lock_component,
-                locked_nets=lock_net,
-                knowledge_store=store,
-                drc_errors=drc.error_count,
-                drc_warnings=drc.warn_count,
-                overlap_count=ov.overlap_count,
-            )
-            all_ops = compile_eco_plan(audit)
-            selected_ops = [op for op in all_ops if op.op_id.upper() in wanted_ids]
+    eda = EdaClient()
+    if use_attach:
+        try:
+            with eda.attached_session(session_id=session_id, project_path=project_path) as live_handle:
+                if not live_handle.is_local_eprj3 or live_handle.project_index is None:
+                    console.print(
+                        "[red]✗ 当前打开的窗口不是本地 .eprj3 文件夹工程，无法启用硬盘 SHA-256 快照与 format validate 回滚保护。\n"
+                        "请在嘉立创 EDA 中「另存为本地工程 (.eprj3)」后再执行自动改版；只读体检请运行 `schguard check --attach`。[/red]"
+                    )
+                    raise typer.Exit(1)
+
+                if output_dir is not None:
+                    # Flush latest canvas edits first, then clone cleanly into output_dir without touching open GUI
+                    eda.save_and_sync(live_handle)
+                    target_idx = _prepare_target_project(live_handle.project_index, output_dir)
+                    out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
+                    store = _build_knowledge_store(target_idx.parent)
+                    if approve_op:
+                        wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
+                        with eda.session(target_idx, headless=headless) as handle:
+                            nl, drc, ov = eda.collect_baseline(handle)
+                            overlays = load_esch2_overlays(target_idx.parent)
+                            ir = build_ir_from_netlist(
+                                nl,
+                                project_name=target_idx.parent.name,
+                                schematic_name=handle.identity.schematic_name,
+                                page_name=handle.identity.page_name,
+                                esch2_overlays=overlays,
+                            )
+                            audit = run_audit(
+                                ir,
+                                locked_components=lock_component,
+                                locked_nets=lock_net,
+                                knowledge_store=store,
+                                drc_errors=drc.error_count,
+                                drc_warnings=drc.warn_count,
+                                overlap_count=ov.overlap_count,
+                            )
+                            selected_ops = [op for op in compile_eco_plan(audit) if op.op_id.upper() in wanted_ids]
+                            result = execute_eco_transaction(
+                                target_idx,
+                                operations=selected_ops,
+                                locked_components=lock_component,
+                                locked_nets=lock_net,
+                                knowledge_store=store,
+                                headless=headless,
+                                export_screenshots=screenshots,
+                                report_dir=out_dir,
+                                simulate_fault=simulate_fault,
+                                client=eda,
+                                existing_handle=handle,
+                                precomputed_baseline=(ir, audit, drc, ov),
+                            )
+                    else:
+                        result = execute_eco_transaction(
+                            target_idx,
+                            locked_components=lock_component,
+                            locked_nets=lock_net,
+                            knowledge_store=store,
+                            headless=headless,
+                            export_screenshots=screenshots,
+                            report_dir=out_dir,
+                            simulate_fault=simulate_fault,
+                            client=eda,
+                        )
+                else:
+                    target_idx = live_handle.project_index
+                    out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
+                    store = _build_knowledge_store(target_idx.parent)
+                    if approve_op:
+                        wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
+                        eda.save_and_sync(live_handle)
+                        nl, drc, ov = eda.collect_baseline(live_handle)
+                        overlays = load_esch2_overlays(target_idx.parent)
+                        ir = build_ir_from_netlist(
+                            nl,
+                            project_name=live_handle.display_name,
+                            schematic_name=live_handle.identity.schematic_name,
+                            page_name=live_handle.identity.page_name,
+                            esch2_overlays=overlays,
+                        )
+                        audit = run_audit(
+                            ir,
+                            locked_components=lock_component,
+                            locked_nets=lock_net,
+                            knowledge_store=store,
+                            drc_errors=drc.error_count,
+                            drc_warnings=drc.warn_count,
+                            overlap_count=ov.overlap_count,
+                        )
+                        selected_ops = [op for op in compile_eco_plan(audit) if op.op_id.upper() in wanted_ids]
+                        result = execute_eco_transaction(
+                            target_idx,
+                            operations=selected_ops,
+                            locked_components=lock_component,
+                            locked_nets=lock_net,
+                            knowledge_store=store,
+                            headless=live_handle.headless,
+                            export_screenshots=screenshots,
+                            report_dir=out_dir,
+                            simulate_fault=simulate_fault,
+                            client=eda,
+                            existing_handle=live_handle,
+                            precomputed_baseline=(ir, audit, drc, ov),
+                        )
+                    else:
+                        result = execute_eco_transaction(
+                            target_idx,
+                            locked_components=lock_component,
+                            locked_nets=lock_net,
+                            knowledge_store=store,
+                            headless=live_handle.headless,
+                            export_screenshots=screenshots,
+                            report_dir=out_dir,
+                            simulate_fault=simulate_fault,
+                            client=eda,
+                            existing_handle=live_handle,
+                        )
+        except EdaCliError as exc:
+            console.print(f"[red]✗ {exc}[/red]")
+            raise typer.Exit(1) from exc
+    else:
+        assert project_path is not None
+        target_idx = _prepare_target_project(project_path, output_dir)
+        out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
+        store = _build_knowledge_store(target_idx.parent)
+
+        if approve_op:
+            wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
+            with eda.session(target_idx, headless=headless) as handle:
+                nl, drc, ov = eda.collect_baseline(handle)
+                overlays = load_esch2_overlays(target_idx.parent)
+                ir = build_ir_from_netlist(
+                    nl,
+                    project_name=target_idx.parent.name,
+                    schematic_name=handle.identity.schematic_name,
+                    page_name=handle.identity.page_name,
+                    esch2_overlays=overlays,
+                )
+                audit = run_audit(
+                    ir,
+                    locked_components=lock_component,
+                    locked_nets=lock_net,
+                    knowledge_store=store,
+                    drc_errors=drc.error_count,
+                    drc_warnings=drc.warn_count,
+                    overlap_count=ov.overlap_count,
+                )
+                all_ops = compile_eco_plan(audit)
+                selected_ops = [op for op in all_ops if op.op_id.upper() in wanted_ids]
+                result = execute_eco_transaction(
+                    target_idx,
+                    operations=selected_ops,
+                    locked_components=lock_component,
+                    locked_nets=lock_net,
+                    knowledge_store=store,
+                    headless=headless,
+                    export_screenshots=screenshots,
+                    report_dir=out_dir,
+                    simulate_fault=simulate_fault,
+                    client=eda,
+                    existing_handle=handle,
+                    precomputed_baseline=(ir, audit, drc, ov),
+                )
+        else:
             result = execute_eco_transaction(
                 target_idx,
-                operations=selected_ops,
                 locked_components=lock_component,
                 locked_nets=lock_net,
                 knowledge_store=store,
@@ -473,20 +733,7 @@ def fix(
                 report_dir=out_dir,
                 simulate_fault=simulate_fault,
                 client=eda,
-                existing_handle=handle,
-                precomputed_baseline=(ir, audit, drc, ov),
             )
-    else:
-        result = execute_eco_transaction(
-            target_idx,
-            locked_components=lock_component,
-            locked_nets=lock_net,
-            knowledge_store=store,
-            headless=headless,
-            export_screenshots=screenshots,
-            report_dir=out_dir,
-            simulate_fault=simulate_fault,
-        )
 
     md_path, html_path, _ = write_eco_reports(result, out_dir)
 
@@ -566,7 +813,22 @@ def providers() -> None:
 
 @app.command()
 def agent(
-    project_path: Path = typer.Argument(..., exists=True, help=".eprj3 工程目录或索引文件路径"),
+    project_path: Path | None = typer.Argument(
+        None,
+        exists=True,
+        help=".eprj3 工程目录或索引文件路径（使用 --attach 时可省略）",
+    ),
+    attach: bool = typer.Option(
+        False,
+        "--attach",
+        "-a",
+        help="直接附着到已打开的嘉立创 EDA 窗口（只读审查支持云端与本地工程；自动改版需本地 .eprj3）",
+    ),
+    session_id: str | None = typer.Option(
+        None,
+        "--session",
+        help="指定附着的会话 ID 或前缀（隐含 --attach）",
+    ),
     output_dir: Path | None = typer.Option(
         None,
         "--output-dir",
@@ -595,21 +857,71 @@ def agent(
 ) -> None:
     """运行多模型 AI Agent：意图解析 -> 单会话体检与按需学手册 -> 审批与事务级 ECO 交付。"""
     _load_dotenv_if_present()
-    target_idx = _prepare_target_project(project_path, output_dir)
+    use_attach = attach or bool(session_id)
+    if not use_attach and project_path is None:
+        console.print("[red]错误：请传入 .eprj3 工程路径，或使用 `--attach` 附着已打开的嘉立创 EDA 窗口。[/red]")
+        raise typer.Exit(1)
+
     cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key=api_key)
-    res = run_agent(
-        target_idx,
-        prompt,
-        cfg,
-        locked_components=lock_component,
-        locked_nets=lock_net,
-        datasheet_paths=datasheet or None,
-        headless=headless,
-        export_screenshots=screenshots,
-        report_dir=report_dir,
-        simulate_fault=simulate_fault,
-        dry_run_override=dry_run,
-    )
+    try:
+        if use_attach and output_dir is not None:
+            eda = EdaClient()
+            with eda.attached_session(session_id=session_id, project_path=project_path) as live_handle:
+                if not live_handle.is_local_eprj3 or live_handle.project_index is None:
+                    raise EdaCliError(
+                        "当前打开的窗口不是本地 .eprj3 文件夹工程，无法复制到 --output-dir；只读审查请使用 `--attach --dry-run`。",
+                        code="NON_LOCAL_EPRJ3_ATTACH",
+                    )
+                eda.save_and_sync(live_handle)
+                target_idx = _prepare_target_project(live_handle.project_index, output_dir)
+            res = run_agent(
+                target_idx,
+                prompt,
+                cfg,
+                locked_components=lock_component,
+                locked_nets=lock_net,
+                datasheet_paths=datasheet or None,
+                headless=headless,
+                export_screenshots=screenshots,
+                report_dir=report_dir,
+                simulate_fault=simulate_fault,
+                dry_run_override=dry_run,
+            )
+        elif use_attach:
+            res = run_agent(
+                project_path,
+                prompt,
+                cfg,
+                locked_components=lock_component,
+                locked_nets=lock_net,
+                datasheet_paths=datasheet or None,
+                attach=True,
+                session_id=session_id,
+                headless=headless,
+                export_screenshots=screenshots,
+                report_dir=report_dir,
+                simulate_fault=simulate_fault,
+                dry_run_override=dry_run,
+            )
+        else:
+            assert project_path is not None
+            target_idx = _prepare_target_project(project_path, output_dir)
+            res = run_agent(
+                target_idx,
+                prompt,
+                cfg,
+                locked_components=lock_component,
+                locked_nets=lock_net,
+                datasheet_paths=datasheet or None,
+                headless=headless,
+                export_screenshots=screenshots,
+                report_dir=report_dir,
+                simulate_fault=simulate_fault,
+                dry_run_override=dry_run,
+            )
+    except EdaCliError as exc:
+        console.print(f"[red]✗ {exc}[/red]")
+        raise typer.Exit(1) from exc
     if as_json:
         typer.echo(res.model_dump_json(indent=2))
         return

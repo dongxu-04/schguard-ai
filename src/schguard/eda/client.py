@@ -12,6 +12,7 @@ from typing import Any, Iterator
 
 from .detector import detect_eda_cli
 from .models import (
+    ActiveSessionInfo,
     DeviceRecord,
     DrcReport,
     DrcViolation,
@@ -160,6 +161,267 @@ class EdaClient:
             )
         return res.get("value")
 
+    def list_sessions(self, *, alive_only: bool = True) -> list[ActiveSessionInfo]:
+        """List editor sessions known to `lceda-pro` (both user GUI windows and CLI sessions)."""
+        res = self._run_cli(["session", "list"], timeout=20)
+        if not res.get("ok"):
+            err = res.get("error") or {}
+            raise EdaCliError(
+                f"获取会话列表失败: {err.get('message') or res}",
+                code=str(err.get("code") or "SESSION_LIST_FAILED"),
+                details=err,
+            )
+        sessions: list[ActiveSessionInfo] = []
+        for item in res.get("value") or []:
+            if not isinstance(item, dict):
+                continue
+            raw_origin = str(item.get("origin") or "unknown").strip().lower()
+            origin = raw_origin if raw_origin in {"user", "cli"} else "unknown"
+            info = ActiveSessionInfo(
+                session_id=str(item.get("sessionId") or ""),
+                render_id=item.get("renderId"),
+                status=str(item.get("status") or "unknown"),
+                headless=bool(item.get("headless", False)),
+                origin=origin,  # type: ignore[arg-type]
+                path=str(item["path"]) if item.get("path") else None,
+                title=str(item.get("title") or ""),
+            )
+            if not info.session_id:
+                continue
+            if alive_only and not info.is_alive:
+                continue
+            sessions.append(info)
+        return sessions
+
+    @staticmethod
+    def _norm_path_key(raw: str | Path) -> str:
+        try:
+            return str(Path(raw).resolve()).lower()
+        except Exception:
+            return str(raw).strip().lower()
+
+    def resolve_attach_session(
+        self,
+        *,
+        session_id: str | None = None,
+        project_path: Path | None = None,
+        prefer_user: bool = True,
+    ) -> ActiveSessionInfo:
+        """Select a single alive editor window to attach to, failing clearly on ambiguity."""
+        alive = self.list_sessions(alive_only=True)
+        if not alive:
+            raise EdaCliError(
+                "未检测到正在运行的嘉立创 EDA 工程窗口。请先在嘉立创 EDA 中打开原理图，或直接传入 .eprj3 路径以自动打开。",
+                code="NO_ACTIVE_SESSION",
+            )
+
+        if session_id:
+            needle = session_id.strip().lower()
+            exact = [s for s in alive if s.session_id.lower() == needle]
+            if len(exact) == 1:
+                return exact[0]
+            pref = [s for s in alive if s.session_id.lower().startswith(needle)]
+            if len(pref) == 1:
+                return pref[0]
+            if len(pref) > 1:
+                listing = "; ".join(f"{s.session_id[:8]} ({s.short_title})" for s in pref)
+                raise EdaCliError(
+                    f"会话前缀 `{session_id}` 匹配到多个活跃窗口: {listing}，请提供更长的 sessionId。",
+                    code="AMBIGUOUS_SESSION",
+                )
+            listing = "; ".join(f"{s.session_id[:8]} [{s.origin}] {s.short_title}" for s in alive)
+            raise EdaCliError(
+                f"未找到活跃会话 `{session_id}`。当前活跃窗口: {listing}",
+                code="SESSION_NOT_FOUND",
+            )
+
+        if project_path is not None:
+            target_keys: set[str] = set()
+            target_stems: set[str] = set()
+            try:
+                idx = resolve_project_index(project_path)
+                target_keys.add(self._norm_path_key(idx))
+                target_keys.add(self._norm_path_key(idx.parent))
+                target_stems.add(idx.stem.lower())
+                target_stems.add(idx.parent.name.lower())
+            except EdaCliError:
+                target_keys.add(self._norm_path_key(project_path))
+                target_stems.add(project_path.stem.lower())
+                target_stems.add(project_path.name.lower())
+
+            by_path = [
+                s
+                for s in alive
+                if s.path
+                and (
+                    self._norm_path_key(s.path) in target_keys
+                    or self._norm_path_key(Path(s.path).parent) in target_keys
+                )
+            ]
+            if len(by_path) == 1:
+                return by_path[0]
+            if len(by_path) > 1:
+                user_hits = [s for s in by_path if s.origin == "user"]
+                if prefer_user and len(user_hits) == 1:
+                    return user_hits[0]
+                return by_path[0]
+
+            by_title = [s for s in alive if s.short_title.lower() in target_stems]
+            if len(by_title) == 1:
+                return by_title[0]
+
+            listing = "; ".join(
+                f"{s.session_id[:8]} [{s.origin}] {s.short_title} ({s.path or '云端/未提供路径'})"
+                for s in alive
+            )
+            raise EdaCliError(
+                f"未在已打开的窗口中匹配到工程 `{project_path}`。当前活跃窗口: {listing}。"
+                "可使用 `schguard sessions` 查看后通过 `--session <ID>` 指定。",
+                code="SESSION_PATH_MISMATCH",
+            )
+
+        pool = alive
+        if prefer_user:
+            user_pool = [s for s in alive if s.origin == "user"]
+            if user_pool:
+                pool = user_pool
+
+        if len(pool) == 1:
+            return pool[0]
+
+        listing = "\n".join(
+            f"  - {s.session_id[:8]}  [{s.origin}]  {s.short_title}  ({s.path or '云端/桌面窗口'})"
+            for s in pool
+        )
+        raise EdaCliError(
+            f"检测到 {len(pool)} 个活跃的嘉立创 EDA 窗口，请用 `--session <ID>` 指定目标窗口：\n{listing}",
+            code="MULTIPLE_ACTIVE_SESSIONS",
+        )
+
+    def attach_session(
+        self,
+        *,
+        session_id: str | None = None,
+        project_path: Path | None = None,
+        ready_timeout_s: float = 15.0,
+    ) -> SessionHandle:
+        """Attach to an already-open JLCEDA Pro GUI/CLI window without closing it on exit."""
+        target = self.resolve_attach_session(session_id=session_id, project_path=project_path)
+        init_js = r"""
+const maxPolls = Number(__CLI__.args.maxPolls || 20);
+let pinfo = null;
+let schs = [];
+for (let i = 0; i < maxPolls; i++) {
+  try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
+  try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
+  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && Array.isArray(schs[0].page) && schs[0].page.length > 0) {
+    break;
+  }
+  await new Promise(r => setTimeout(r, 300));
+}
+if (!pinfo || !pinfo.uuid) {
+  throw new Error('NO_OPEN_PROJECT: 当前窗口尚未打开工程，请先打开原理图工程后再执行 --attach');
+}
+const allPages = [];
+for (const s of (schs || [])) {
+  for (const p of (s.page || [])) {
+    allPages.push({
+      schematicUuid: s.uuid,
+      schematicName: s.name,
+      pageUuid: p.uuid,
+      pageName: p.name,
+    });
+  }
+}
+if (!allPages.length) {
+  throw new Error('NO_SCHEMATIC_PAGE: 当前打开的工程中未找到原理图图页');
+}
+let curDoc = null;
+try { curDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo(); } catch {}
+let activePage = null;
+if (curDoc && curDoc.uuid) {
+  activePage = allPages.find(p => p.pageUuid === curDoc.uuid) || null;
+}
+if (!activePage) {
+  activePage = allPages[0];
+  const tabId = await eda.dmt_EditorControl.openDocument(activePage.pageUuid);
+  if (tabId) {
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+}
+return {
+  projectId: pinfo.uuid,
+  projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
+  schematicUuid: activePage.schematicUuid,
+  schematicName: activePage.schematicName,
+  pageUuid: activePage.pageUuid,
+  pageName: activePage.pageName,
+  pages: allPages,
+};
+"""
+        meta = self.invoke_js(
+            target.session_id,
+            init_js,
+            args={"maxPolls": max(5, int(ready_timeout_s * 3))},
+            timeout_ms=int(ready_timeout_s * 1000) + 30000,
+        )
+        pages = [
+            PageIdentity(
+                schematic_uuid=str(p.get("schematicUuid") or ""),
+                schematic_name=str(p.get("schematicName") or meta["schematicName"]),
+                page_uuid=str(p.get("pageUuid") or ""),
+                page_name=str(p.get("pageName") or meta["pageName"]),
+            )
+            for p in (meta.get("pages") or [])
+        ]
+
+        idx_path: Path | None = None
+        proj_dir: Path | None = None
+        candidate_path: Path | None = Path(target.path) if target.path else project_path
+        if candidate_path is not None:
+            try:
+                idx_path = resolve_project_index(candidate_path)
+                proj_dir = idx_path.parent
+            except EdaCliError:
+                idx_path = None
+                proj_dir = None
+
+        friendly_name = str(meta.get("projectName") or "").strip() or target.short_title
+        return SessionHandle(
+            session_id=target.session_id,
+            project_index=idx_path,
+            project_dir=proj_dir,
+            project_name=friendly_name,
+            headless=target.headless,
+            owned_by_cli=False,
+            origin=target.origin,
+            window_title=target.title,
+            identity=ProjectIdentity(
+                project_id=meta["projectId"],
+                schematic_uuid=meta["schematicUuid"],
+                schematic_name=meta["schematicName"],
+                page_uuid=meta["pageUuid"],
+                page_name=meta["pageName"],
+            ),
+            pages=pages,
+        )
+
+    @contextmanager
+    def attached_session(
+        self,
+        *,
+        session_id: str | None = None,
+        project_path: Path | None = None,
+        ready_timeout_s: float = 15.0,
+    ) -> Iterator[SessionHandle]:
+        """Attach to an already-open GUI/CLI window without EVER closing or destroying it."""
+        handle = self.attach_session(
+            session_id=session_id,
+            project_path=project_path,
+            ready_timeout_s=ready_timeout_s,
+        )
+        yield handle
+
     def open_project(
         self,
         project_path: Path,
@@ -218,6 +480,7 @@ if (tabId) {
 }
 return {
   projectId: pinfo.uuid,
+  projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
   schematicUuid: sch.uuid,
   schematicName: sch.name,
   pageUuid: page.uuid,
@@ -244,7 +507,10 @@ return {
                 session_id=session_id,
                 project_index=idx_path,
                 project_dir=idx_path.parent,
+                project_name=str(meta.get("projectName") or idx_path.parent.name),
                 headless=headless,
+                owned_by_cli=True,
+                origin="cli",
                 identity=ProjectIdentity(
                     project_id=meta["projectId"],
                     schematic_uuid=meta["schematicUuid"],
@@ -364,6 +630,8 @@ return await eda.sch_Document.checkComponentOverlaps();
             handle.session_id,
             """
 const pages = __CLI__.args.pages || [];
+let prevUuid = '';
+try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
 let checkedCount = 0;
 const overlaps = [];
 const uncheckedComponents = [];
@@ -380,11 +648,12 @@ for (const p of pages) {
     for (const u of (r.uncheckedComponents || [])) uncheckedComponents.push(u);
   }
 }
-if (pages.length && pages[0].pageUuid) {
-  const t0 = await eda.dmt_EditorControl.openDocument(pages[0].pageUuid);
+const restoreUuid = prevUuid || pages[0]?.pageUuid || '';
+if (restoreUuid) {
+  const t0 = await eda.dmt_EditorControl.openDocument(restoreUuid);
   if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
 }
-return { pageUuid: pages[0]?.pageUuid || '', checkedCount, overlaps, uncheckedComponents };
+return { pageUuid: restoreUuid, checkedCount, overlaps, uncheckedComponents };
 """,
             args={"pages": [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in pages_to_check]},
             timeout_ms=90000,
@@ -412,6 +681,8 @@ let overlaps = { pageUuid: '', checkedCount: 0, overlaps: [], uncheckedComponent
 if (pages.length <= 1) {
   overlaps = (await eda.sch_Document.checkComponentOverlaps()) || overlaps;
 } else {
+  let prevUuid = '';
+  try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
   for (const p of pages) {
     if (p.pageUuid) {
       const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
@@ -425,10 +696,11 @@ if (pages.length <= 1) {
       for (const u of (r.uncheckedComponents || [])) overlaps.uncheckedComponents.push(u);
     }
   }
-  if (pages[0].pageUuid) {
-    const t0 = await eda.dmt_EditorControl.openDocument(pages[0].pageUuid);
+  const restoreUuid = prevUuid || pages[0]?.pageUuid || '';
+  if (restoreUuid) {
+    const t0 = await eda.dmt_EditorControl.openDocument(restoreUuid);
     if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
-    overlaps.pageUuid = pages[0].pageUuid;
+    overlaps.pageUuid = restoreUuid;
   }
 }
 return { netlist, drc, overlaps };
@@ -743,6 +1015,18 @@ return { sysLibUuid, out };
         if not isinstance(res, dict) or not res.get("ok"):
             raise EdaCliError(f"创建网络标签失败: {res}", code="NETLABEL_ADD_FAILED", details=res)
         return res["value"]
+
+    def save_and_sync(self, handle: SessionHandle, timeout_ms: int = 45000) -> dict[str, Any]:
+        """Flush any unsaved edits in an attached GUI window to disk and await dual barriers."""
+        try:
+            self.invoke_js(
+                handle.session_id,
+                "try { await eda.sch_Document.save(); } catch {} return { saved: true };",
+                timeout_ms=30000,
+            )
+        except Exception:
+            pass
+        return self.wait_dual_barriers(handle, timeout_ms=timeout_ms)
 
     def wait_dual_barriers(self, handle: SessionHandle, timeout_ms: int = 45000) -> dict[str, Any]:
         """Await both canvas consistency (for DRC/Netlist) and disk persistence (for eprj3)."""
