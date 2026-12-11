@@ -1391,7 +1391,8 @@ def learn(
     cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key=api_key)
     comp = ComponentIR(unique_id="learn_cli", designator="U1", name=mpn, mpn=mpn, lcsc_id=lcsc_id)
     try:
-        card, resp = learn_chip_spec_card(comp, datasheet_path, LlmClient(cfg), cache_dir=cache_dir)
+        with LlmClient(cfg) as llm:
+            card, resp = learn_chip_spec_card(comp, datasheet_path, llm, cache_dir=cache_dir)
     except ValueError as exc:
         console.print(f"[red]✗ {escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc

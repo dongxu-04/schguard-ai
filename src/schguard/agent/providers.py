@@ -11,10 +11,14 @@ Supports:
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypeVar
 
 import httpx
@@ -27,6 +31,8 @@ _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5)(?:$|[\-_./])", re.IGNORECASE)
 _THINKING_MODEL_HINTS = ("reasoner", "-r1", "qwq", "glm-z1", "thinking")
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+# Longest wait accepted from a `Retry-After` response header.
+RETRY_AFTER_MAX_S = 30.0
 
 
 class ProviderError(RuntimeError):
@@ -126,7 +132,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "protocol": "openai_compat",
         "base_url": "https://api.moonshot.cn/v1",
         "api_key_env": "MOONSHOT_API_KEY",
-        "default_model": "moonshot-v1-8k",
+        "default_model": "kimi-k2.6",
     },
     "minimax": {
         "display_name": "MiniMax",
@@ -285,8 +291,40 @@ def _is_thinking_model(model: str) -> bool:
     return any(h in low for h in _THINKING_MODEL_HINTS)
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Seconds a `Retry-After` header asks a client to wait, or None when it is missing or unusable.
+
+    The header carries either a number of seconds or an HTTP date; a date already passed
+    means the client may retry at once.
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            asked_at = parsedate_to_datetime(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if asked_at is None:
+            return None
+        if asked_at.tzinfo is None:
+            asked_at = asked_at.replace(tzinfo=timezone.utc)
+        seconds = max(0.0, (asked_at - datetime.now(timezone.utc)).total_seconds())
+    else:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+    return seconds
+
+
 class LlmClient:
-    """Thin, zero-framework multi-vendor HTTP client with schema validation & resilient retries."""
+    """Thin, zero-framework multi-vendor HTTP client with schema validation & resilient retries.
+
+    One HTTP client is created on the first request and reused for every later request;
+    call `close()` or use the object as a context manager to release it. A client passed in
+    by the caller is used but never closed here.
+    """
 
     def __init__(
         self,
@@ -298,8 +336,47 @@ class LlmClient:
     ) -> None:
         self.config = config
         self._external_client = http_client
+        self._owned_client: httpx.Client | None = None
         self.max_network_retries = max_network_retries
         self.retry_backoff_s = retry_backoff_s
+
+    def _http(self) -> httpx.Client:
+        if self._external_client is not None:
+            return self._external_client
+        if self._owned_client is None:
+            self._owned_client = httpx.Client(timeout=self.config.timeout_s)
+        return self._owned_client
+
+    def close(self) -> None:
+        """Close the HTTP client this object created; a later request creates a new one."""
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
+
+    def __enter__(self) -> LlmClient:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _backoff_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        """Seconds to wait before the retry after `attempt` (counted from 0).
+
+        A `Retry-After` header is followed up to RETRY_AFTER_MAX_S. Otherwise the wait is a
+        random fraction of `retry_backoff_s * 2**attempt`, so that clients that failed together
+        do not retry together. A `retry_backoff_s` of 0 turns all waiting off.
+        """
+        if self.retry_backoff_s <= 0:
+            return 0.0
+        if response is not None:
+            retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+            if retry_after is not None:
+                return min(retry_after, RETRY_AFTER_MAX_S)
+        return random.uniform(0.0, self.retry_backoff_s * (2**attempt))
+
+    def _wait_before_retry(self, delay: float) -> None:
+        if delay > 0:
+            time.sleep(delay)
 
     def complete(self, messages: list[dict[str, str]], *, expect_json: bool = False) -> LlmResponse:
         """Send chat messages to the configured vendor and return normalized text + usage."""
@@ -365,15 +442,10 @@ class LlmClient:
         last_exc: Exception | None = None
         for attempt in range(self.max_network_retries + 1):
             try:
-                if self._external_client is not None:
-                    r = self._external_client.post(url, headers=headers, json=payload, timeout=self.config.timeout_s)
-                else:
-                    with httpx.Client(timeout=self.config.timeout_s) as client:
-                        r = client.post(url, headers=headers, json=payload)
+                r = self._http().post(url, headers=headers, json=payload, timeout=self.config.timeout_s)
 
                 if r.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_network_retries:
-                    if self.retry_backoff_s > 0:
-                        time.sleep(self.retry_backoff_s * (2**attempt))
+                    self._wait_before_retry(self._backoff_delay(attempt, r))
                     continue
 
                 if r.status_code >= 400:
@@ -386,8 +458,7 @@ class LlmClient:
             except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
                 last_exc = exc
                 if attempt < self.max_network_retries:
-                    if self.retry_backoff_s > 0:
-                        time.sleep(self.retry_backoff_s * (2**attempt))
+                    self._wait_before_retry(self._backoff_delay(attempt))
                     continue
                 raise ProviderError(
                     f"网络请求失败 ({self.config.label}): {exc}",

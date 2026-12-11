@@ -52,7 +52,7 @@ providers:
   - vendor: moonshot
     display_name: 月之暗面 (Kimi)
     protocol: openai_compat
-    model: moonshot-v1-8k
+    model: kimi-k2.6
     api_key_env: MOONSHOT_API_KEY
     enabled: false
 

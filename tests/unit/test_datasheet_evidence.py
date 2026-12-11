@@ -92,6 +92,13 @@ class _ScriptedLlm:
     def __init__(self, *replies: dict[str, Any]) -> None:
         self.replies = list(replies)
         self.conversations: list[list[dict[str, str]]] = []
+        self.closed = False
+
+    def __enter__(self) -> _ScriptedLlm:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.closed = True
 
     def complete_structured(self, messages: list[dict[str, str]], schema_cls: Any, *, max_retries: int = 2) -> Any:
         self.conversations.append([dict(message) for message in messages])
@@ -312,12 +319,14 @@ def test_learn_command_reports_a_rejected_card_without_a_traceback(tmp_path: Pat
     assert result.exit_code == 1
     assert "未通过物理/引证校验" in result.output
     assert "Traceback" not in result.output
+    assert llm.closed, "the model client is released when the card is rejected"
 
 
 def test_learn_command_shows_each_quote_with_its_page_and_how_it_was_verified(tmp_path: Path, monkeypatch: Any) -> None:
     llm = _ScriptedLlm(_reply(vref_v=0.8, dropout_v=0.3, evidence=[_quote(VREF_LINE, page=9)]))
     result = _run_learn(tmp_path, monkeypatch, _datasheet(tmp_path, PAGE_TWO), llm)
     assert result.exit_code == 0, result.output
+    assert llm.closed
     compact = re.sub(r"\s+", "", result.output)
     assert "[Page1]" in compact
     assert "页码已更正" in compact
