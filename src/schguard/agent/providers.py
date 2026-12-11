@@ -553,6 +553,15 @@ class LlmClient:
     def _complete_mock(self, messages: list[dict[str, str]], t0: float) -> LlmResponse:
         """Deterministic rule-based mock response used strictly for offline CI/unit tests."""
         last_user = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
+        # Only the datasheet request carries the excerpt; a later correction turn refers back to it.
+        datasheet_turn = next(
+            (
+                m["content"]
+                for m in reversed(messages)
+                if m.get("role") == "user" and "[STAGE_DATASHEET_LEARN]" in m["content"] and '"""' in m["content"]
+            ),
+            "",
+        )
         if "[STAGE_INTENT]" in last_user:
             m_prompt = re.search(r'"""([\s\S]*?)"""', last_user)
             user_only = m_prompt.group(1) if m_prompt else last_user
@@ -567,23 +576,36 @@ class LlmClient:
                 "dry_run": "仅体检" in user_only or "只检查" in user_only,
             }
             text = json.dumps(payload, ensure_ascii=False)
-        elif "[STAGE_DATASHEET_LEARN]" in last_user:
-            m_excerpt = re.search(r'"""([\s\S]*?)"""', last_user)
-            body = m_excerpt.group(1) if m_excerpt else last_user
-            vref_val = None
-            quote_line = ""
+        elif datasheet_turn:
+            m_excerpt = re.search(r'"""([\s\S]*?)"""', datasheet_turn)
+            body = m_excerpt.group(1) if m_excerpt else datasheet_turn
+            vref_val: float | None = None
+            vin_pair: tuple[str, str] | None = None
+            quotes: list[dict[str, Any]] = []
+            page = 1
             for line in body.splitlines():
-                m_vref = re.search(r"(?:VREF|VFB|Reference Voltage|参考电压)[^0-9]{0,25}(\d+(?:\.\d+)?)\s*V", line, re.IGNORECASE)
-                if m_vref:
+                m_page = re.match(r"---\s*\[Page (\d+)\]\s*---", line.strip())
+                if m_page:
+                    page = int(m_page.group(1))
+                    continue
+                m_vref = re.search(
+                    r"(?:VREF|VFB|Reference Voltage|参考电压)[^0-9]{0,25}(\d+(?:\.\d+)?)\s*V", line, re.IGNORECASE
+                )
+                if m_vref and vref_val is None:
                     vref_val = float(m_vref.group(1))
-                    quote_line = line.strip()[:160]
-                    break
-            m_vin = re.search(r"(\d+(?:\.\d+)?)\s*V?\s*(?:to|~|-)\s*(\d+(?:\.\d+)?)\s*V", body, re.IGNORECASE)
+                    quotes.append({"field": "vref_v", "source": "", "page": page, "quote": line.strip()[:160]})
+                    continue
+                m_vin = re.search(r"(\d+(?:\.\d+)?)\s*V?\s*(?:to|~|-)\s*(\d+(?:\.\d+)?)\s*V", line, re.IGNORECASE)
+                if m_vin and vin_pair is None:
+                    vin_pair = (m_vin.group(1), m_vin.group(2))
+                    quotes.append({"field": "vin_min_v,vin_max_v", "source": "", "page": page, "quote": line.strip()[:160]})
+            # The reference voltage is the headline value: list its quote first.
+            quotes.sort(key=lambda quote: quote["field"] != "vref_v")
             payload = {
                 "vref_v": vref_val,
                 "vref_formula": "VOUT = VREF * (1 + R_top / R_bot)" if vref_val else "",
-                "vin_min_v": float(m_vin.group(1)) if m_vin else None,
-                "vin_max_v": float(m_vin.group(2)) if m_vin else None,
+                "vin_min_v": float(vin_pair[0]) if vin_pair else None,
+                "vin_max_v": float(vin_pair[1]) if vin_pair else None,
                 "dropout_v": None,
                 "output_voltage_v": None,
                 "io_5v_tolerant": None,
@@ -591,7 +613,7 @@ class LlmClient:
                 "reset_needs_external_pullup": None,
                 "boot_pins": [],
                 "special_pin_notes": [],
-                "evidence": [{"source": "datasheet_pdf", "page": 1, "quote": quote_line}] if quote_line else [],
+                "evidence": quotes,
             }
             text = json.dumps(payload, ensure_ascii=False)
         elif "[STAGE_PLAN]" in last_user:

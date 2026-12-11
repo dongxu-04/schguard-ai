@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -79,6 +79,10 @@ class SpecEvidence(BaseModel):
     source: str  # "esch2_lcsc_attr" | "datasheet_pdf" | "datasheet_text" | "curated_verified"
     page: int | None = None
     quote: str = ""
+    # Filled in by datasheet evidence verification (schguard.agent.datasheet).
+    field: str | None = None  # name(s) of the parameter(s) this quote supports, e.g. "vref_v"
+    verified: bool | None = None  # True once the quote was located in the datasheet excerpt
+    match: Literal["exact", "fuzzy", "page_fixed"] | None = None  # how the quote was located
 
 
 class ChipSpecCard(BaseModel):
@@ -98,6 +102,8 @@ class ChipSpecCard(BaseModel):
     boot_pins: list[str] = Field(default_factory=list)
     special_pin_notes: list[str] = Field(default_factory=list)
     evidence: list[SpecEvidence] = Field(default_factory=list)
+    # Why a value the model reported is missing from this card (dropped by evidence verification).
+    verification_notes: list[str] = Field(default_factory=list)
 
     @property
     def primary_source(self) -> str:

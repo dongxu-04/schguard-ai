@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field
 
 from schguard.core.ir import ComponentIR
 from schguard.core.knowledge import ChipSpecCard, SpecEvidence, sanitize_chip_key
 
-from .providers import LlmClient, LlmResponse
+from .providers import LlmClient, LlmResponse, ProviderError
 
 _SPEC_KEYWORDS: tuple[tuple[str, int], ...] = (
     ("reference voltage", 6),
@@ -41,6 +46,13 @@ _SPEC_KEYWORDS: tuple[tuple[str, int], ...] = (
 )
 
 _SUPPORTED_DATASHEET_EXTS = {".pdf", ".txt", ".md"}
+
+# A quote that is not a literal substring still counts as real when its best same-length window
+# on a page is at least this similar. Tolerates broken lines and displaced table cells.
+FUZZY_MATCH_THRESHOLD = 0.85
+
+# Fields of DatasheetLearnOutput that hold a number; all of them are in volts.
+_NUMERIC_SPEC_FIELDS: tuple[str, ...] = ("vref_v", "vin_min_v", "vin_max_v", "dropout_v", "output_voltage_v")
 
 
 class DatasheetLearnOutput(BaseModel):
@@ -218,6 +230,266 @@ def validate_learned_spec(out: DatasheetLearnOutput, source_tag: str) -> list[st
     return errors
 
 
+# ------------------------------------------------------------------
+# Evidence verification: every quote must come from the excerpt, every number from a quote
+# ------------------------------------------------------------------
+
+
+def normalize_datasheet_text(text: str) -> str:
+    """Fold datasheet text for comparison: one Unicode form, lower case, letters and digits only.
+
+    Spaces, line breaks, hyphens and punctuation are dropped, so a quote copied across a PDF
+    line or table break still equals the page text. Digits, the decimal point inside a number
+    and unit letters are kept, which keeps `12.21` and `1.221` apart.
+    """
+    folded = unicodedata.normalize("NFKC", text).lower()
+    kept: list[str] = []
+    for index, ch in enumerate(folded):
+        if ch.isalnum():
+            kept.append(ch)
+        elif ch == "." and kept and kept[-1].isdigit() and index + 1 < len(folded) and folded[index + 1].isdigit():
+            kept.append(ch)
+    return "".join(kept)
+
+
+# Numbers as they appear in normalized text, e.g. `0.800` or `28`.
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def _matches_fuzzily(quote: str, page: str, page_digits: str) -> bool:
+    """True when `quote` is close enough to a window of `page` and states no number the page lacks.
+
+    All three strings are normalized; `page_digits` is `page` without decimal points. Text that
+    is 85% alike may still be an altered quote: one changed digit costs one character. A
+    displaced table cell or a broken line never changes a number, so the numbers settle it.
+    """
+    if _best_window_ratio(quote, page, FUZZY_MATCH_THRESHOLD) < FUZZY_MATCH_THRESHOLD:
+        return False
+    return all(token.replace(".", "") in page_digits for token in _NUMBER_TOKEN_RE.findall(quote))
+
+
+# A quantity: digits (with optional thousands separators and decimals), then an optional unit.
+# A number glued to a preceding letter or digit is part of a code (TPS54332, C41312), not a quantity.
+_QUANTITY_RE = re.compile(
+    r"(?<![A-Za-z\d])(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?P<gap>[-\s]*)(?P<unit>[%°A-Za-zμµ]+)?"
+)
+# `V`, `volts`, `VDC`, `mV`, `millivolt`, `µV`, `kV` ... Anything else (kHz, kOhm, A, C) is not a voltage.
+_VOLT_UNIT_RE = re.compile(r"^(?P<prefix>milli|m|micro|u|μ|µ|kilo|k)?v(?:olts?)?(?:dc|ac|pp|rms)?$")
+_VOLT_PREFIX_SCALE: dict[str, Decimal] = {
+    "m": Decimal("0.001"),
+    "milli": Decimal("0.001"),
+    "u": Decimal("0.000001"),
+    "micro": Decimal("0.000001"),
+    "μ": Decimal("0.000001"),
+    "µ": Decimal("0.000001"),
+    "k": Decimal(1000),
+    "kilo": Decimal(1000),
+}
+
+
+def _numbers_in_volts(text: str) -> set[Decimal]:
+    """Every number that `text` states in volts, converted to volts.
+
+    `0.8`, `0.800`, `0.8 V`, `800 mV` and `1,200 mV` all come back as the same exact decimal.
+    A number that belongs to another unit (`1000 kHz`, `47 kOhm`, `125 C`) is not a voltage and is skipped.
+    """
+    values: set[Decimal] = set()
+    for match in _QUANTITY_RE.finditer(unicodedata.normalize("NFKC", text)):
+        unit = match.group("unit")
+        scale = Decimal(1)
+        if unit is not None:
+            volt = _VOLT_UNIT_RE.match(unit.lower())
+            if volt is None:
+                continue
+            scale = _VOLT_PREFIX_SCALE.get(volt.group("prefix") or "", Decimal(1))
+        values.add(Decimal(match.group("num").replace(",", "")) * scale)
+    return values
+
+
+def _best_window_ratio(quote: str, page: str, threshold: float) -> float:
+    """Highest similarity of `quote` against any same-length window of `page` (both normalized).
+
+    Both strings are already normalized. Only windows that could reach `threshold` are compared
+    with SequenceMatcher: a window can never match more characters than it has in common with
+    the quote, and that bound is maintained in constant time while the window slides.
+    """
+    length, page_length = len(quote), len(page)
+    if not length or not page_length:
+        return 0.0
+    if length >= page_length:
+        return SequenceMatcher(None, quote, page, autojunk=False).ratio()
+
+    needed = Counter(quote)
+    window = Counter(page[:length])
+    common = sum(min(count, window[ch]) for ch, count in needed.items())
+    best = 0.0
+    for start in range(page_length - length + 1):
+        if common + 1e-9 >= threshold * length:
+            ratio = SequenceMatcher(None, quote, page[start : start + length], autojunk=False).ratio()
+            best = max(best, ratio)
+            if best >= threshold:
+                return best
+        if start + length < page_length:
+            leaving, entering = page[start], page[start + length]
+            if leaving in needed:
+                if window[leaving] <= needed[leaving]:
+                    common -= 1
+                window[leaving] -= 1
+            if entering in needed:
+                if window[entering] < needed[entering]:
+                    common += 1
+                window[entering] += 1
+    return best
+
+
+@dataclass(frozen=True)
+class QuoteLocation:
+    """Where a quote was found in the excerpts and how closely it matches."""
+
+    page: int
+    match: Literal["exact", "fuzzy", "page_fixed"]
+
+
+def _normalized_pages(excerpts: Sequence[tuple[int, str]]) -> list[tuple[int, str, str]]:
+    """`(page number, normalized text, normalized text without decimal points)` per excerpt page."""
+    pages: list[tuple[int, str, str]] = []
+    for number, text in excerpts:
+        normalized = normalize_datasheet_text(text)
+        pages.append((number, normalized, normalized.replace(".", "")))
+    return pages
+
+
+def _locate_quote(
+    quote: str,
+    pages: Sequence[tuple[int, str, str]],
+    stated_page: int | None,
+) -> QuoteLocation | None:
+    """Find a normalized quote among normalized pages: its own page first, then the others."""
+    same_page = [page for page in pages if page[0] == stated_page]
+    other_pages = [page for page in pages if page[0] != stated_page]
+
+    for _, text, _ in same_page:
+        if quote in text:
+            return QuoteLocation(stated_page, "exact")
+    for _, text, digits in same_page:
+        if _matches_fuzzily(quote, text, digits):
+            return QuoteLocation(stated_page, "fuzzy")
+    # Not on the page the model named: look everywhere else before calling the quote fabricated.
+    for number, text, _ in other_pages:
+        if quote in text:
+            return QuoteLocation(number, "page_fixed")
+    for number, text, digits in other_pages:
+        if _matches_fuzzily(quote, text, digits):
+            return QuoteLocation(number, "page_fixed")
+    return None
+
+
+def locate_quote(
+    quote: str,
+    excerpts: Sequence[tuple[int, str]],
+    *,
+    stated_page: int | None = None,
+) -> QuoteLocation | None:
+    """Find a quoted line in datasheet excerpts; None when it is in none of them.
+
+    `exact` and `fuzzy` mean the quote is on `stated_page`. `page_fixed` means it was found
+    elsewhere (or the page was not given) and `QuoteLocation.page` is the page it is really on.
+    """
+    folded = normalize_datasheet_text(quote)
+    if not folded:
+        return None
+    return _locate_quote(folded, _normalized_pages(excerpts), stated_page)
+
+
+def verify_evidence(evidence: list[SpecEvidence], excerpts: Sequence[tuple[int, str]]) -> list[str]:
+    """Check every quoted line against the excerpts; return one problem per quote that is not there.
+
+    Each entry is updated in place: `page` becomes the page the quote was found on, `verified`
+    says whether it was found at all and `match` how closely. Empty quotes are left alone
+    (they are dropped when the card is built).
+    """
+    pages = _normalized_pages(excerpts)
+    problems: list[str] = []
+    for index, ev in enumerate(evidence, start=1):
+        quote = ev.quote.strip()
+        folded = normalize_datasheet_text(quote) if quote else ""
+        location = _locate_quote(folded, pages, ev.page) if folded else None
+        if location is None:
+            ev.verified = False
+            ev.match = None
+            problems.append(
+                f"第 {index} 条引文在数据手册切片中找不到（所填页码 {ev.page}）: “{quote[:120]}”。"
+                "引文必须从切片逐字复制，切片中没有的内容请删除。"
+            )
+            continue
+        ev.page, ev.verified, ev.match = location.page, True, location.match
+    return problems
+
+
+def bind_values_to_quotes(out: DatasheetLearnOutput, evidence: Sequence[SpecEvidence]) -> list[str]:
+    """Keep a numeric field only when one of the verified quotes contains the same number.
+
+    Numbers are compared as written in the datasheet, so `0.8`, `0.800` and `800 mV` are equal.
+    A value found in no quote is cleared and reported. When the model did not say which field
+    a quote supports, `field` is filled in from the values that quote contains.
+    """
+    quote_values = [_numbers_in_volts(ev.quote) for ev in evidence]
+    notes: list[str] = []
+    supported: dict[int, list[str]] = defaultdict(list)
+    for name in _NUMERIC_SPEC_FIELDS:
+        value = getattr(out, name)
+        if value is None:
+            continue
+        wanted = Decimal(str(value))
+        hits = [index for index, values in enumerate(quote_values) if wanted in values]
+        if not hits:
+            setattr(out, name, None)
+            notes.append(
+                f"{name}={value} 在已验证的引文中找不到相同数值，已置空。"
+                "请补充包含该数值的原文引文，或把该字段填 null。"
+            )
+            continue
+        for index in hits:
+            supported[index].append(name)
+    for index, ev in enumerate(evidence):
+        if not (ev.field or "").strip() and supported[index]:
+            ev.field = ",".join(supported[index])
+    return notes
+
+
+def _check_learned_output(
+    out: DatasheetLearnOutput,
+    excerpts: list[tuple[int, str]],
+    source_tag: str,
+) -> tuple[list[str], list[str]]:
+    """Run every check on one model answer: `(reasons the card is rejected, values cleared and why)`."""
+    rejections = validate_learned_spec(out, source_tag)
+    rejections += verify_evidence(out.evidence, excerpts)
+    verified = [ev for ev in out.evidence if ev.verified]
+    claimed = [name for name in _NUMERIC_SPEC_FIELDS if getattr(out, name) is not None]
+    notes = bind_values_to_quotes(out, verified)
+    if claimed and not any(getattr(out, name) is not None for name in _NUMERIC_SPEC_FIELDS):
+        rejections.append(
+            f"抽取出的数值（{', '.join(claimed)}）没有一个能在已验证的引文中找到相同数值，没有可采信的参数。"
+        )
+    return rejections, notes
+
+
+def build_datasheet_recheck_message(problems: Sequence[str]) -> str:
+    """Second-round request that lists what failed verification and asks for a corrected JSON object."""
+    listed = "\n".join(f"{index}. {problem}" for index, problem in enumerate(problems, start=1))
+    return (
+        "[STAGE_DATASHEET_LEARN_RECHECK]\n"
+        "你上一轮给出的 JSON 未通过引证校验，问题清单如下：\n"
+        f"{listed}\n"
+        "请修正后重新输出完整的 JSON 对象，要求：\n"
+        "- quote 必须从上方数据手册切片中逐字复制，不要改写、补全或拼接不相邻的文字；page 填写这段文字所在切片的页码。\n"
+        "- 每个数值字段都必须有一条包含相同数值的引文支撑；切片中没有依据的字段填 null。\n"
+        "- 切片中不存在的引文必须删除。\n"
+        "只输出 JSON 对象，不要输出其他文字。"
+    )
+
+
 def learn_chip_spec_card(
     comp: ComponentIR,
     datasheet_path: Path,
@@ -225,18 +497,48 @@ def learn_chip_spec_card(
     *,
     cache_dir: Path | None = None,
 ) -> tuple[ChipSpecCard, LlmResponse]:
-    """Read local datasheet excerpts, extract a quoted ChipSpecCard via LLM, validate, and cache."""
+    """Read local datasheet excerpts, extract a quoted ChipSpecCard via LLM, verify it against the excerpts, and cache.
+
+    A quote that is not in the excerpts rejects the whole card. A number that is in none of
+    the verified quotes is dropped from the card and the reason is kept in `verification_notes`.
+    When anything fails the model is told what went wrong and asked once more; the card is
+    rejected only if the second answer fails as well.
+    """
     excerpts = extract_datasheet_excerpts(datasheet_path)
     if not excerpts:
         raise ValueError(f"未能从数据手册 {datasheet_path} 提取出有效文本。")
 
     source_tag = "datasheet_pdf" if datasheet_path.suffix.lower() == ".pdf" else "datasheet_text"
-    messages = build_datasheet_learn_messages(comp, datasheet_path, excerpts)
-    extracted, resp = llm_client.complete_structured(messages, DatasheetLearnOutput, max_retries=2)
+    convo = build_datasheet_learn_messages(comp, datasheet_path, excerpts)
+    extracted, resp = llm_client.complete_structured(convo, DatasheetLearnOutput, max_retries=2)
+    rejections, notes = _check_learned_output(extracted, excerpts, source_tag)
+    prompt_tokens, completion_tokens, latency_ms = resp.prompt_tokens, resp.completion_tokens, resp.latency_ms
 
-    errs = validate_learned_spec(extracted, source_tag)
-    if errs:
-        raise ValueError(f"数据手册抽取结果未通过物理/引证校验: {'; '.join(errs)}")
+    if rejections or notes:
+        # One correction round: the model is told exactly what failed and asked again.
+        convo.append({"role": "assistant", "content": resp.text})
+        convo.append({"role": "user", "content": build_datasheet_recheck_message([*rejections, *notes])})
+        retried: tuple[DatasheetLearnOutput, LlmResponse] | None
+        try:
+            retried = llm_client.complete_structured(convo, DatasheetLearnOutput, max_retries=2)
+        except ProviderError:
+            if rejections:
+                raise
+            retried = None
+        if retried is not None:
+            retry_out, retry_resp = retried
+            retry_rejections, retry_notes = _check_learned_output(retry_out, excerpts, source_tag)
+            prompt_tokens += retry_resp.prompt_tokens
+            completion_tokens += retry_resp.completion_tokens
+            latency_ms += retry_resp.latency_ms
+            if not retry_rejections:
+                extracted, resp, rejections, notes = retry_out, retry_resp, [], retry_notes
+            elif not rejections:
+                # The correction made things worse: keep the first answer, which was acceptable.
+                notes = [*notes, "重问后的结果未通过校验，已采用首轮结果: " + "；".join(retry_rejections)]
+
+    if rejections:
+        raise ValueError(f"数据手册抽取结果未通过物理/引证校验: {'; '.join(rejections)}")
 
     card = ChipSpecCard(
         mpn=comp.mpn or comp.name or comp.designator,
@@ -253,10 +555,18 @@ def learn_chip_spec_card(
         boot_pins=extracted.boot_pins,
         special_pin_notes=extracted.special_pin_notes,
         evidence=[
-            SpecEvidence(source=ev.source or source_tag, page=ev.page, quote=ev.quote)
+            SpecEvidence(
+                source=source_tag,
+                page=ev.page,
+                quote=ev.quote,
+                field=ev.field or None,
+                verified=True,
+                match=ev.match,
+            )
             for ev in extracted.evidence
-            if ev.quote.strip()
+            if ev.verified
         ],
+        verification_notes=notes,
     )
 
     if cache_dir is not None:
@@ -264,4 +574,11 @@ def learn_chip_spec_card(
         fname = f"{sanitize_chip_key(comp.lcsc_id or comp.mpn or comp.name)}.json"
         (cache_dir / fname).write_text(card.model_dump_json(indent=2), encoding="utf-8")
 
-    return card, resp
+    usage = LlmResponse(
+        text=resp.text,
+        model_reported=resp.model_reported,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        latency_ms=latency_ms,
+    )
+    return card, usage

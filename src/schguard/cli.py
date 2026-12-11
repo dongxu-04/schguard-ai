@@ -91,6 +91,13 @@ def _load_dotenv_if_present() -> None:
 _OUTPUT_MARKER = ".schguard_output"
 _COPY_IGNORE = shutil.ignore_patterns(".schguard_reports_*", ".schguard_agent_*")
 
+# How a datasheet quote was located in the excerpt (SpecEvidence.match), in words.
+_EVIDENCE_MATCH_LABELS: dict[str, str] = {
+    "exact": "逐字匹配",
+    "fuzzy": "近似匹配",
+    "page_fixed": "页码已更正",
+}
+
 
 def _is_within(child: Path, parent: Path) -> bool:
     """True when `child` equals `parent` or lies underneath it (both already resolved)."""
@@ -1377,7 +1384,11 @@ def learn(
     _load_dotenv_if_present()
     cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key=api_key)
     comp = ComponentIR(unique_id="learn_cli", designator="U1", name=mpn, mpn=mpn, lcsc_id=lcsc_id)
-    card, resp = learn_chip_spec_card(comp, datasheet_path, LlmClient(cfg), cache_dir=cache_dir)
+    try:
+        card, resp = learn_chip_spec_card(comp, datasheet_path, LlmClient(cfg), cache_dir=cache_dir)
+    except ValueError as exc:
+        console.print(f"[red]✗ {escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
     if as_json:
         typer.echo(card.model_dump_json(indent=2))
         return
@@ -1385,13 +1396,19 @@ def learn(
     table.add_column("字段", style="cyan")
     table.add_column("数值 / 证据")
     table.add_row("基准电压 Vref", f"{card.vref_v} V" if card.vref_v is not None else "-")
-    table.add_row("反馈公式", card.vref_formula or "-")
+    table.add_row("反馈公式", escape(card.vref_formula) or "-")
     table.add_row("供电范围", f"{card.vin_min_v}V ~ {card.vin_max_v}V" if card.vin_min_v or card.vin_max_v else "-")
     table.add_row("最小压差 Dropout", f"{card.dropout_v} V" if card.dropout_v is not None else "-")
     table.add_row("5V 耐压 IO", str(card.io_5v_tolerant) if card.io_5v_tolerant is not None else "-")
     table.add_row("BOOT 引脚", ", ".join(card.boot_pins) or "-")
     for idx, ev in enumerate(card.evidence, start=1):
-        table.add_row(f"原文引证 #{idx}", f"[Page {ev.page or '?'}] {ev.quote}")
+        how = _EVIDENCE_MATCH_LABELS.get(ev.match or "", "")
+        table.add_row(
+            f"原文引证 #{idx}",
+            f"[Page {ev.page or '?'}] {escape(ev.quote)}" + (f" [dim]({how})[/dim]" if how else ""),
+        )
+    for note in card.verification_notes:
+        console.print(f"[yellow]注意：{escape(note)}[/yellow]")
     console.print(table)
 
 

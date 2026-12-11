@@ -435,6 +435,7 @@ def run_agent(
                                 "datasheet": ds_path.name,
                                 "vref_v": card.vref_v,
                                 "evidence": [e.model_dump() for e in card.evidence],
+                                "verification_notes": list(card.verification_notes),
                             },
                         )
                     )

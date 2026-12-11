@@ -2,10 +2,14 @@
 
 from .datasheet import (
     DatasheetLearnOutput,
+    bind_values_to_quotes,
     extract_datasheet_excerpts,
     find_local_datasheet,
     learn_chip_spec_card,
+    locate_quote,
+    normalize_datasheet_text,
     validate_learned_spec,
+    verify_evidence,
 )
 from .loop import (
     AgentEcoDecision,
@@ -37,11 +41,15 @@ __all__ = [
     "ProviderError",
     "RejectedOpNote",
     "TraceStep",
+    "bind_values_to_quotes",
     "build_provider_config",
     "extract_datasheet_excerpts",
     "extract_json_object",
     "find_local_datasheet",
     "learn_chip_spec_card",
+    "locate_quote",
+    "normalize_datasheet_text",
     "run_agent",
     "validate_learned_spec",
+    "verify_evidence",
 ]
