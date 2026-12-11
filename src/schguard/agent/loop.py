@@ -150,6 +150,15 @@ def _filter_candidates_by_intent(ops: list[EcoOperation], intent: AgentIntent) -
     return filtered
 
 
+def _non_local_attach_error() -> EdaCliError:
+    """Error for a revision request on a window that is not a local `.eprj3` folder project."""
+    return EdaCliError(
+        "当前附着窗口不是本地 .eprj3 文件夹工程，无法启用硬盘 SHA-256 快照与 format validate 回滚保护。"
+        "请先在嘉立创 EDA 中「另存为本地工程 (.eprj3)」后再执行自动改版；只读审查请加 --dry-run 或运行 `schguard check --attach`。",
+        code="NON_LOCAL_EPRJ3_ATTACH",
+    )
+
+
 def run_agent(
     project_path: Path | None,
     user_prompt: str,
@@ -315,6 +324,12 @@ def run_agent(
                 store = ChipKnowledgeStore(cache_dirs=[repo_knowledge, cache_dir])
             else:
                 project_name = handle.display_name
+
+            if not handle.is_local_eprj3 and not intent.dry_run:
+                # Refuse before anything is read: a revision needs the on-disk snapshot and rollback
+                # protection that only a local .eprj3 project provides, so collecting the baseline,
+                # learning datasheets and asking the model for a plan would all be wasted work.
+                raise _non_local_attach_error()
 
             if out_dir is None:
                 safe_proj = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in project_name) or "attached"
@@ -484,11 +499,8 @@ def run_agent(
 
             if not intent.dry_run:
                 if idx_path is None or not handle.is_local_eprj3:
-                    raise EdaCliError(
-                        "当前附着窗口不是本地 .eprj3 文件夹工程，无法启用硬盘 SHA-256 快照与 format validate 回滚保护。"
-                        "请先在嘉立创 EDA 中「另存为本地工程 (.eprj3)」后再执行自动改版；只读审查请加 --dry-run 或运行 `schguard check --attach`。",
-                        code="NON_LOCAL_EPRJ3_ATTACH",
-                    )
+                    # Fallback for anything the early check above did not cover.
+                    raise _non_local_attach_error()
                 t_eco = time.perf_counter()
                 eco_report = execute_eco_transaction(
                     idx_path,
