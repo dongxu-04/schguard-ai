@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
+from schguard.core.ir import ComponentIR, SchematicIR
 from schguard.core.units import (
     format_ohms,
     normalize_footprint,
@@ -103,6 +107,125 @@ def _candidate_dielectric_rank(cand: DeviceRecord) -> int | None:
         if parsed is not None:
             return parsed[1]
     return None
+
+
+# Rated power of a resistor by footprint, assumed for an original part that does not state one.
+FOOTPRINT_POWER_W: dict[str, float] = {"0402": 1 / 16, "0603": 1 / 10, "0805": 1 / 8, "1206": 1 / 4}
+
+# Tolerance required of a replacement for a passive whose own tolerance is unknown. Resistors are
+# held to the usual 1 % of a precision part. Capacitors are held to ±10 %, the grade of a common
+# X7R part; 1 % would turn down every ceramic Basic Part and contradict the dielectric rule below.
+UNKNOWN_TOLERANCE_PCT: dict[str, float] = {"resistor": 1.0, "capacitor": 10.0}
+
+# A replacement capacitor must stand this multiple of the voltage across the original.
+VOLTAGE_HEADROOM = 1.5
+
+
+@dataclass(frozen=True)
+class SpecFloors:
+    """Limits a replacement part must meet, and where each of them came from."""
+
+    max_tolerance_pct: float | None
+    min_voltage_v: float | None
+    min_power_w: float | None
+    min_dielectric_rank: int | None
+    # (limit, where it came from, value as shown to the reader) for every limit that applies.
+    origins: tuple[tuple[str, str, str], ...]
+
+    def describe(self) -> str:
+        return "；".join(f"{label}={source}（{value}）" for label, source, value in self.origins)
+
+
+def _voltage_across(comp: ComponentIR, ir: SchematicIR) -> float | None:
+    """Voltage across the two pins of `comp`; None unless both sit on nets of a known voltage."""
+    nets = [ir.nets.get(name) for name in sorted(comp.pin_nets())]
+    if len(nets) != 2 or any(net is None for net in nets):
+        return None
+    voltages: list[float] = []
+    for net in nets:  # type: ignore[union-attr]
+        if net.is_ground:
+            voltages.append(0.0)
+        elif net.is_power and net.inferred_voltage is not None:
+            voltages.append(net.inferred_voltage)
+        else:
+            return None
+    return abs(voltages[0] - voltages[1])
+
+
+def derive_spec_floors(comp: ComponentIR, ir: SchematicIR, op_params: dict[str, Any]) -> tuple[SpecFloors | None, str]:
+    """Work out the limits a replacement for `comp` has to meet.
+
+    A limit the operation names or the original part states is kept, so a part with complete
+    parameters is judged exactly as before. A missing one is derived: the tolerance of a passive
+    falls back to the usual grade for its kind (1 % for a resistor, ±10 % for a capacitor), a
+    capacitor's voltage rating from the voltage across its pins, a resistor's power rating from its
+    footprint, and a capacitor's dielectric from the lowest grade accepted for a replacement. When a
+    limit that applies to the part can be derived neither way, the replacement cannot be judged and
+    `(None, reason)` is returned.
+    """
+    category = str(op_params.get("category") or comp.category)
+    passive = category in {"resistor", "capacitor"}
+
+    def stated(param: str, original: float | int | None, shown: str, cast: type) -> tuple[float | int | None, str, str]:
+        if op_params.get(param) is not None:
+            return cast(op_params[param]), "操作参数", shown
+        if original is not None:
+            return original, "原件参数", shown
+        return None, "", shown
+
+    max_tol, tol_src, _ = stated("min_tolerance_pct", comp.tolerance_pct, "", float)
+    if max_tol is None and passive:
+        max_tol, tol_src = UNKNOWN_TOLERANCE_PCT[category], "原件未知，取默认值"
+
+    problems: list[str] = []
+
+    min_v, v_src, _ = stated("min_voltage_v", comp.voltage_rating_v, "", float)
+    if min_v is None and category == "capacitor":
+        across = _voltage_across(comp, ir)
+        if across is None:
+            problems.append(f"耐压未知，且两端网络（{', '.join(sorted(comp.pin_nets())) or '未连接'}）的电压无法全部确定")
+        else:
+            min_v, v_src = round(across * VOLTAGE_HEADROOM, 3), "电路推导"
+
+    min_w, w_src, _ = stated("min_power_w", comp.power_rating_w, "", float)
+    if min_w is None and category == "resistor":
+        fp = normalize_footprint(str(op_params.get("footprint") or comp.footprint))
+        if fp in FOOTPRINT_POWER_W:
+            min_w, w_src = FOOTPRINT_POWER_W[fp], f"封装默认（{fp}）"
+        else:
+            problems.append(f"功率未知，封装“{fp or comp.footprint or '未知'}”没有默认额定功率")
+
+    original = comp.dielectric_rank
+    min_diel, d_src, d_shown = stated(
+        "min_dielectric_rank", original[1] if original else None, original[0] if original else "", int
+    )
+    if min_diel is None and category == "capacitor":
+        min_diel, d_src, d_shown = parse_dielectric_rank("X5R")[1], "原件未知，要求不低于", "X5R"
+    if min_diel is not None and not d_shown:
+        d_shown = f"等级 {min_diel}"
+
+    if problems:
+        return None, f"原件的{'；'.join(problems)}，无法确认替换后不降级，已跳过替换。"
+
+    origins = []
+    if max_tol is not None:
+        origins.append(("精度", tol_src, f"{max_tol:g}%"))
+    if min_v is not None:
+        origins.append(("耐压", v_src, f"{min_v:g}V"))
+    if min_w is not None:
+        origins.append(("功率", w_src, f"{min_w:g}W"))
+    if min_diel is not None:
+        origins.append(("介质", d_src, d_shown))
+    return (
+        SpecFloors(
+            max_tolerance_pct=float(max_tol) if max_tol is not None else None,
+            min_voltage_v=float(min_v) if min_v is not None else None,
+            min_power_w=float(min_w) if min_w is not None else None,
+            min_dielectric_rank=int(min_diel) if min_diel is not None else None,
+            origins=tuple(origins),
+        ),
+        "",
+    )
 
 
 def is_candidate_non_degrading(

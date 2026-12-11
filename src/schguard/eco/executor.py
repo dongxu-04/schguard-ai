@@ -24,7 +24,7 @@ from schguard.core.rules import run_audit
 from schguard.core.units import is_ground_net, parse_capacitance_farads
 from schguard.eda import CanvasElement, DrcReport, EdaClient, OverlapReport, PinGeometry, SessionHandle
 
-from .bom_matcher import resolve_basic_part
+from .bom_matcher import derive_spec_floors, resolve_basic_part
 from .layout import (
     DEFAULT_TITLE_BLOCK,
     SchematicLayoutPlanner,
@@ -763,26 +763,21 @@ def execute_eco_transaction(
                                 if op.params.get("farads")
                                 else comp.capacitance_farads
                             )
-                            max_tol = (
-                                float(op.params["min_tolerance_pct"])
-                                if op.params.get("min_tolerance_pct") is not None
-                                else comp.tolerance_pct
-                            )
-                            min_v = (
-                                float(op.params["min_voltage_v"])
-                                if op.params.get("min_voltage_v") is not None
-                                else comp.voltage_rating_v
-                            )
-                            min_w = (
-                                float(op.params["min_power_w"])
-                                if op.params.get("min_power_w") is not None
-                                else comp.power_rating_w
-                            )
-                            min_diel = (
-                                int(op.params["min_dielectric_rank"])
-                                if op.params.get("min_dielectric_rank") is not None
-                                else (comp.dielectric_rank[1] if comp.dielectric_rank else None)
-                            )
+                            # A limit the original part does not state is derived from the circuit or the
+                            # footprint; if that is impossible the replacement is not judged and not made.
+                            floors, floor_problem = derive_spec_floors(comp, ir_before, op.params)
+                            if floors is None:
+                                op_results.append(
+                                    EcoOperationResult(
+                                        op_id=op.op_id,
+                                        rule_id=op.rule_id,
+                                        action_type=op.action_type,
+                                        target=comp.designator,
+                                        status="SKIPPED",
+                                        detail=floor_problem,
+                                    )
+                                )
+                                continue
                             pref = op.params.get("preferred_lcsc")
 
                             cand = resolve_basic_part(
@@ -792,10 +787,10 @@ def execute_eco_transaction(
                                 footprint=fp,
                                 target_ohms=target_ohms,
                                 target_farads=target_farads,
-                                max_tolerance_pct=max_tol,
-                                min_voltage_v=min_v,
-                                min_power_w=min_w,
-                                min_dielectric_rank=min_diel,
+                                max_tolerance_pct=floors.max_tolerance_pct,
+                                min_voltage_v=floors.min_voltage_v,
+                                min_power_w=floors.min_power_w,
+                                min_dielectric_rank=floors.min_dielectric_rank,
                                 preferred_lcsc=str(pref) if pref else None,
                             )
                             if cand is None:
@@ -827,7 +822,7 @@ def execute_eco_transaction(
                                     action_type=op.action_type,
                                     target=comp.designator,
                                     status="APPLIED",
-                                    detail=f"原地无损替换 {comp.designator} ({target_page}) -> {cand.name} ({cand.lcsc_id}, Basic Part)",
+                                    detail=f"原地无损替换 {comp.designator} ({target_page}) -> {cand.name} ({cand.lcsc_id}, Basic Part)；下限来源：{floors.describe()}",
                                     old_lcsc=comp.lcsc_id,
                                     new_lcsc=cand.lcsc_id,
                                     old_value=comp.value,
