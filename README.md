@@ -56,6 +56,11 @@ schguard datasheet fetch C511310 C19271988
 schguard datasheet fetch --attach
 schguard datasheet cache
 
+#    下载的数据手册缓存在 ~/.cache/schguard/datasheets（Windows 下是 C:\Users\<用户名>\.cache\schguard\datasheets）。
+#    C 盘空间紧张时，用环境变量 SCHGUARD_DATASHEET_CACHE 把缓存放到其他盘，例如（PowerShell）：
+#      $env:SCHGUARD_DATASHEET_CACHE = "E:\SchGuardData\datasheets"
+#    设置后重新打开终端，schguard datasheet cache 会显示当前缓存目录。
+
 # 4. 对本地 .eprj3 工程执行 R1–R6 深度电路与 BOM 体检（--with-plan 可一并查看候选 ECO ID）
 schguard check examples/case01_usbc_i2c_sensor --with-plan
 schguard check examples/case03_esp32_minsys_review --lock-component R10 --lock-net LED_NET
