@@ -149,6 +149,10 @@ Before presenting `candidate_eco_ops` to the user:
    - If the open window is `.eprj2` or cloud (`is_local_eprj3: false`), **stop after
      read-only diagnosis** and instruct the user to save as a local `.eprj3` project if
      they want automated edits.
+   - `--output-dir` must be a new or empty directory outside the source project. A
+     directory that already holds files not created by SchGuard is refused rather than
+     overwritten (`OUTPUT_DIR_NOT_OWNED`); one that overlaps the source project is
+     rejected (`OUTPUT_DIR_OVERLAPS_SOURCE`). Pick another empty directory and retry.
 3. **Execute ONLY user-approved `op_id`s** (prefer `--output-dir` first for a safe copy):
    ```bash
    # Safe copy from an already-open local .eprj3 window (flushes edits first):

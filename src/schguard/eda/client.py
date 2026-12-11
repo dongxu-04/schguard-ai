@@ -121,15 +121,32 @@ class EdaClient:
         stdin_text: str | None = None,
         timeout: int | None = None,
     ) -> dict[str, Any]:
-        proc = subprocess.run(
-            [self.executable, *args],
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout or self.default_timeout,
-        )
+        effective_timeout = timeout or self.default_timeout
+        try:
+            proc = subprocess.run(
+                [self.executable, *args],
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=effective_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            # Surface the hang as a typed error instead of leaking subprocess.TimeoutExpired to the CLI.
+            raise EdaCliError(
+                f"调用嘉立创 EDA CLI 超时（{' '.join(args[:2])} 超过 {effective_timeout} 秒未返回）。",
+                code="CLI_TIMEOUT",
+                details={"args": args[:4], "timeout_seconds": effective_timeout},
+            ) from exc
+        except OSError as exc:
+            # Covers a missing executable (FileNotFoundError) and one that cannot be launched.
+            raise EdaCliError(
+                f"无法启动嘉立创 EDA CLI（{self.executable}）: {exc}。"
+                "请确认已安装嘉立创 EDA 专业版（>= 4.1.118），或设置环境变量 LCEDA_PRO_CLI 指向 lceda-pro 可执行文件。",
+                code="CLI_NOT_FOUND",
+                details={"args": args[:4], "executable": self.executable},
+            ) from exc
         return parse_cli_json_envelope(proc.stdout, proc.stderr, proc.returncode)
 
     def invoke_js(

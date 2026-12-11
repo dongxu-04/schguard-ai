@@ -12,6 +12,7 @@ from typing import Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -86,15 +87,51 @@ def _load_dotenv_if_present() -> None:
                 os.environ.setdefault(key, val)
 
 
+_OUTPUT_MARKER = ".schguard_output"
+_COPY_IGNORE = shutil.ignore_patterns(".schguard_reports_*", ".schguard_agent_*")
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    """True when `child` equals `parent` or lies underneath it (both already resolved)."""
+    try:
+        child.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
 def _prepare_target_project(project_path: Path, output_dir: Path | None) -> Path:
-    """Resolve source .eprj3 project, optionally cloning into output_dir to avoid in-place mutation."""
+    """Resolve source .eprj3 project, optionally cloning into output_dir to avoid in-place mutation.
+
+    The clone is only ever written to a directory that is disjoint from the source project and that is
+    either empty or was created by SchGuard itself (it carries `_OUTPUT_MARKER`), so `--output-dir`
+    can never delete the source project or an unrelated directory.
+    """
     idx = resolve_project_index(project_path)
     if output_dir is None:
         return idx
+    src = idx.parent
     dst = output_dir.resolve()
+    if dst == src or _is_within(dst, src) or _is_within(src, dst):
+        raise EdaCliError(
+            f"--output-dir 与源工程目录存在包含关系（源工程: {src}，输出目录: {dst}），已拒绝，以免误删源工程。"
+            "请改用两者之外的新目录。",
+            code="OUTPUT_DIR_OVERLAPS_SOURCE",
+        )
     if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(idx.parent, dst)
+        if not dst.is_dir():
+            raise EdaCliError(f"--output-dir 指向的路径已存在且不是目录: {dst}", code="OUTPUT_DIR_NOT_OWNED")
+        has_content = any(dst.iterdir())
+        if has_content and not (dst / _OUTPUT_MARKER).is_file():
+            raise EdaCliError(
+                f"目标目录已存在且非空，但不是 SchGuard 生成的副本（缺少 {_OUTPUT_MARKER} 标记）: {dst}。"
+                "为避免覆盖其中的文件已拒绝，请换一个空目录。",
+                code="OUTPUT_DIR_NOT_OWNED",
+            )
+        if has_content:
+            shutil.rmtree(dst)
+    shutil.copytree(src, dst, ignore=_COPY_IGNORE, dirs_exist_ok=True)
+    (dst / _OUTPUT_MARKER).write_text(f"{src}\n", encoding="utf-8")
     return resolve_project_index(dst)
 
 
@@ -155,7 +192,48 @@ def _build_coverage_notes(
     return notes
 
 
-app = typer.Typer(
+_ERROR_HINTS: dict[str, str] = {
+    "CLI_NOT_FOUND": "处置：安装嘉立创 EDA 专业版（>= 4.1.118）后重试，或设置环境变量 LCEDA_PRO_CLI 指向 "
+    "lceda-pro 可执行文件；不依赖 EDA 的离线体检可用 `schguard check <工程> --offline`。",
+    "CLI_TIMEOUT": "处置：确认没有残留的无头会话（`schguard sessions`），关闭后重试。",
+    "OUTPUT_DIR_OVERLAPS_SOURCE": "处置：--output-dir 必须是源工程目录之外的新目录。",
+    "OUTPUT_DIR_NOT_OWNED": "处置：换一个空目录作为 --output-dir，或先手动清理该目录。",
+    "NO_ACTIVE_SESSION": "处置：先在嘉立创 EDA 中打开原理图，或去掉 --attach 直接传入 .eprj3 工程路径。",
+    "MULTIPLE_ACTIVE_SESSIONS": "处置：运行 `schguard sessions` 查看窗口列表，再用 `--session <ID>` 指定目标窗口。",
+    "SESSION_NOT_FOUND": "处置：运行 `schguard sessions` 查看当前活跃的会话 ID。",
+    "NON_LOCAL_EPRJ3_ATTACH": "处置：在嘉立创 EDA 中另存为本地 .eprj3 工程后重试；只读审查可加 --dry-run。",
+}
+
+
+def _print_cli_error(exc: EdaCliError, *, stderr: bool = False) -> None:
+    """Report an EDA bridge failure as `[CODE] message` plus a remedy hint.
+
+    The text is escaped because error messages legitimately contain brackets (session listings such as
+    `[user]`), which Rich would otherwise consume as markup and silently drop from the output.
+    """
+    out = Console(stderr=True) if stderr else console
+    out.print(f"[red]✗ [{escape(exc.code)}] {escape(str(exc))}[/red]")
+    hint = _ERROR_HINTS.get(exc.code)
+    if hint:
+        out.print(f"[dim]{escape(hint)}[/dim]")
+
+
+class _SafeTyper(typer.Typer):
+    """Typer app that reports an otherwise unhandled `EdaCliError` as one line on stderr, exit code 2.
+
+    Commands that already handle `EdaCliError` themselves keep their in-command behaviour; this only
+    catches what would otherwise escape as a raw traceback (for example when no EDA client is installed).
+    """
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super().__call__(*args, **kwargs)
+        except EdaCliError as exc:
+            _print_cli_error(exc, stderr=True)
+            sys.exit(2)
+
+
+app = _SafeTyper(
     name="schguard",
     help="SchGuard-AI: 嘉立创 EDA (.eprj3) 原理图深度体检、数据手册学习与可回滚自动改版 AI Agent",
     no_args_is_help=True,
@@ -313,7 +391,7 @@ def inspect(
         with ctx as handle:
             netlist, drc, overlaps = client.collect_baseline(handle, all_pages_overlaps=not no_page_switch)
     except EdaCliError as exc:
-        console.print(f"[red]✗ {exc}[/red]")
+        _print_cli_error(exc)
         raise typer.Exit(1) from exc
 
     components = netlist.get("components") or {}
@@ -478,6 +556,18 @@ def check(
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
 ) -> None:
     """执行 R1–R6 确定性电路与 BOM 深度体检（支持板级作用域、附着已开窗口与离线模式）。"""
+    if rules:
+        # run_audit treats an unknown group as a programming error; at the CLI boundary it is a typo.
+        rules = [rule.strip() for rule in rules]
+        unknown = sorted({rule for rule in rules if rule not in ALL_RULE_GROUPS})
+        if unknown:
+            out = Console(stderr=True) if as_json else console
+            out.print(
+                f"[red]错误：未知的规则组: {escape(', '.join(unknown))}。"
+                f"可选规则组: {escape(', '.join(ALL_RULE_GROUPS))}[/red]"
+            )
+            raise typer.Exit(1)
+
     drc_err = 0
     drc_warn = 0
     overlaps_cnt = 0
@@ -530,7 +620,7 @@ def check(
                     esch2_overlays=overlays,
                 )
         except EdaCliError as exc:
-            console.print(f"[red]✗ {exc}[/red]")
+            _print_cli_error(exc)
             raise typer.Exit(1) from exc
     elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
@@ -760,7 +850,7 @@ def context(
                     if missing_ids:
                         datasheet_url_hints = client.get_datasheet_urls_by_lcsc(handle, missing_ids)
         except EdaCliError as exc:
-            console.print(f"[red]✗ {exc}[/red]")
+            _print_cli_error(exc)
             raise typer.Exit(1) from exc
     elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
@@ -810,7 +900,7 @@ def context(
                     if missing_ids:
                         datasheet_url_hints = client.get_datasheet_urls_by_lcsc(handle, missing_ids)
         except EdaCliError as exc:
-            console.print(f"[red]✗ {exc}[/red]")
+            _print_cli_error(exc)
             raise typer.Exit(1) from exc
 
     coverage_notes = _build_coverage_notes(
@@ -1115,7 +1205,7 @@ def fix(
                         live_handle=live_handle,
                     )
         except EdaCliError as exc:
-            console.print(f"[red]✗ {exc}[/red]")
+            _print_cli_error(exc)
             raise typer.Exit(1) from exc
     else:
         assert project_path is not None
@@ -1333,7 +1423,7 @@ def agent(
                 dry_run_override=dry_run,
             )
     except EdaCliError as exc:
-        console.print(f"[red]✗ {exc}[/red]")
+        _print_cli_error(exc)
         raise typer.Exit(1) from exc
     if as_json:
         typer.echo(res.model_dump_json(indent=2))
@@ -1549,7 +1639,7 @@ def datasheet_fetch(
                         if need_hints:
                             url_hints = client.get_datasheet_urls_by_lcsc(handle, need_hints)
             except EdaCliError as exc:
-                console.print(f"[red]✗ {exc}[/red]")
+                _print_cli_error(exc)
                 raise typer.Exit(1) from exc
         else:
             assert project_path is not None
