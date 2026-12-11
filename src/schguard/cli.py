@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from schguard.core import (
     ComponentIR,
     DatasheetTarget,
     Severity,
+    SchematicIR,
     build_ir_from_eprj3_offline,
     build_ir_from_netlist,
     build_schematic_context,
@@ -51,11 +53,21 @@ from schguard.core import (
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
 from schguard.eco import (
     EcoExecutionReport,
+    EcoOperation,
     compile_eco_plan,
     execute_eco_transaction,
     write_eco_reports,
 )
-from schguard.eda import EdaCliError, EdaClient, check_path_safety, detect_eda_cli, resolve_project_index
+from schguard.eda import (
+    DrcReport,
+    EdaCliError,
+    EdaClient,
+    OverlapReport,
+    SessionHandle,
+    check_path_safety,
+    detect_eda_cli,
+    resolve_project_index,
+)
 
 
 def _load_dotenv_if_present() -> None:
@@ -900,6 +912,110 @@ def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path)
         console.print(gtable)
 
 
+_FixBaseline = tuple[SchematicIR, AuditReport, DrcReport, OverlapReport]
+
+
+def _audit_for_approval(
+    eda: EdaClient,
+    handle: SessionHandle,
+    project_dir: Path,
+    *,
+    project_name: str,
+    locked_components: list[str],
+    locked_nets: list[str],
+    store: ChipKnowledgeStore,
+) -> _FixBaseline:
+    """Collect the baseline and audit that `--approve-op` selection is matched against."""
+    nl, drc, ov = eda.collect_baseline(handle)
+    overlays = load_esch2_overlays(project_dir)
+    ir = build_ir_from_netlist(
+        nl,
+        project_name=project_name,
+        schematic_name=handle.identity.schematic_name,
+        page_name=handle.identity.page_name,
+        esch2_overlays=overlays,
+    )
+    audit = run_audit(
+        ir,
+        locked_components=locked_components,
+        locked_nets=locked_nets,
+        knowledge_store=store,
+        drc_errors=drc.error_count,
+        drc_warnings=drc.warn_count,
+        overlap_count=ov.overlap_count,
+    )
+    return ir, audit, drc, ov
+
+
+def _select_approved_ops(baseline: _FixBaseline, approve_op: list[str]) -> list[EcoOperation]:
+    """Keep only the operations whose op_id was explicitly approved via `--approve-op`."""
+    wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
+    return [op for op in compile_eco_plan(baseline[1]) if op.op_id.upper() in wanted_ids]
+
+
+def _run_fix(
+    eda: EdaClient,
+    target_idx: Path,
+    *,
+    approve_op: list[str],
+    lock_component: list[str],
+    lock_net: list[str],
+    report_dir: Path | None,
+    headless: bool,
+    screenshots: bool,
+    simulate_fault: bool,
+    live_handle: SessionHandle | None = None,
+) -> EcoExecutionReport:
+    """Run exactly one ECO transaction on `target_idx`.
+
+    All `fix` modes converge here:
+    - `live_handle` set: modify the attached window's project in place and reuse that window's session.
+    - `approve_op` set without `live_handle`: open a CLI session on the target, audit it, and run only the approved operations.
+    - otherwise: let the executor open (and close) its own session.
+    """
+    proj_dir = target_idx.parent
+    out_dir = report_dir or (proj_dir.parent / f".schguard_reports_{proj_dir.name}")
+    store = _build_knowledge_store(proj_dir)
+
+    baseline: _FixBaseline | None = None
+    session_ctx: AbstractContextManager[SessionHandle | None] = nullcontext(None)
+    run_headless = headless
+    if live_handle is not None:
+        run_headless = live_handle.headless
+        if approve_op:
+            # Flush pending canvas edits before reading the baseline the approval is matched against.
+            eda.save_and_sync(live_handle)
+    elif approve_op:
+        session_ctx = eda.session(target_idx, headless=headless)
+
+    with session_ctx as cli_handle:
+        if approve_op:
+            assert (live_handle or cli_handle) is not None
+            baseline = _audit_for_approval(
+                eda,
+                live_handle or cli_handle,  # type: ignore[arg-type]
+                proj_dir,
+                project_name=live_handle.display_name if live_handle is not None else proj_dir.name,
+                locked_components=lock_component,
+                locked_nets=lock_net,
+                store=store,
+            )
+        return execute_eco_transaction(
+            target_idx,
+            operations=_select_approved_ops(baseline, approve_op) if baseline is not None else None,
+            locked_components=lock_component,
+            locked_nets=lock_net,
+            knowledge_store=store,
+            headless=run_headless,
+            export_screenshots=screenshots,
+            report_dir=out_dir,
+            simulate_fault=simulate_fault,
+            client=eda,
+            existing_handle=live_handle or cli_handle,
+            precomputed_baseline=baseline,
+        )
+
+
 @app.command()
 def fix(
     project_path: Path | None = typer.Argument(
@@ -974,167 +1090,47 @@ def fix(
                     # Flush latest canvas edits first, then clone cleanly into output_dir without touching open GUI
                     eda.save_and_sync(live_handle)
                     target_idx = _prepare_target_project(live_handle.project_index, output_dir)
-                    out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
-                    store = _build_knowledge_store(target_idx.parent)
-                    if approve_op:
-                        wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
-                        with eda.session(target_idx, headless=headless) as handle:
-                            nl, drc, ov = eda.collect_baseline(handle)
-                            overlays = load_esch2_overlays(target_idx.parent)
-                            ir = build_ir_from_netlist(
-                                nl,
-                                project_name=target_idx.parent.name,
-                                schematic_name=handle.identity.schematic_name,
-                                page_name=handle.identity.page_name,
-                                esch2_overlays=overlays,
-                            )
-                            audit = run_audit(
-                                ir,
-                                locked_components=lock_component,
-                                locked_nets=lock_net,
-                                knowledge_store=store,
-                                drc_errors=drc.error_count,
-                                drc_warnings=drc.warn_count,
-                                overlap_count=ov.overlap_count,
-                            )
-                            selected_ops = [op for op in compile_eco_plan(audit) if op.op_id.upper() in wanted_ids]
-                            result = execute_eco_transaction(
-                                target_idx,
-                                operations=selected_ops,
-                                locked_components=lock_component,
-                                locked_nets=lock_net,
-                                knowledge_store=store,
-                                headless=headless,
-                                export_screenshots=screenshots,
-                                report_dir=out_dir,
-                                simulate_fault=simulate_fault,
-                                client=eda,
-                                existing_handle=handle,
-                                precomputed_baseline=(ir, audit, drc, ov),
-                            )
-                    else:
-                        result = execute_eco_transaction(
-                            target_idx,
-                            locked_components=lock_component,
-                            locked_nets=lock_net,
-                            knowledge_store=store,
-                            headless=headless,
-                            export_screenshots=screenshots,
-                            report_dir=out_dir,
-                            simulate_fault=simulate_fault,
-                            client=eda,
-                        )
+                    result = _run_fix(
+                        eda,
+                        target_idx,
+                        approve_op=approve_op,
+                        lock_component=lock_component,
+                        lock_net=lock_net,
+                        report_dir=report_dir,
+                        headless=headless,
+                        screenshots=screenshots,
+                        simulate_fault=simulate_fault,
+                    )
                 else:
-                    target_idx = live_handle.project_index
-                    out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
-                    store = _build_knowledge_store(target_idx.parent)
-                    if approve_op:
-                        wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
-                        eda.save_and_sync(live_handle)
-                        nl, drc, ov = eda.collect_baseline(live_handle)
-                        overlays = load_esch2_overlays(target_idx.parent)
-                        ir = build_ir_from_netlist(
-                            nl,
-                            project_name=live_handle.display_name,
-                            schematic_name=live_handle.identity.schematic_name,
-                            page_name=live_handle.identity.page_name,
-                            esch2_overlays=overlays,
-                        )
-                        audit = run_audit(
-                            ir,
-                            locked_components=lock_component,
-                            locked_nets=lock_net,
-                            knowledge_store=store,
-                            drc_errors=drc.error_count,
-                            drc_warnings=drc.warn_count,
-                            overlap_count=ov.overlap_count,
-                        )
-                        selected_ops = [op for op in compile_eco_plan(audit) if op.op_id.upper() in wanted_ids]
-                        result = execute_eco_transaction(
-                            target_idx,
-                            operations=selected_ops,
-                            locked_components=lock_component,
-                            locked_nets=lock_net,
-                            knowledge_store=store,
-                            headless=live_handle.headless,
-                            export_screenshots=screenshots,
-                            report_dir=out_dir,
-                            simulate_fault=simulate_fault,
-                            client=eda,
-                            existing_handle=live_handle,
-                            precomputed_baseline=(ir, audit, drc, ov),
-                        )
-                    else:
-                        result = execute_eco_transaction(
-                            target_idx,
-                            locked_components=lock_component,
-                            locked_nets=lock_net,
-                            knowledge_store=store,
-                            headless=live_handle.headless,
-                            export_screenshots=screenshots,
-                            report_dir=out_dir,
-                            simulate_fault=simulate_fault,
-                            client=eda,
-                            existing_handle=live_handle,
-                        )
+                    result = _run_fix(
+                        eda,
+                        live_handle.project_index,  # type: ignore[arg-type]
+                        approve_op=approve_op,
+                        lock_component=lock_component,
+                        lock_net=lock_net,
+                        report_dir=report_dir,
+                        headless=headless,
+                        screenshots=screenshots,
+                        simulate_fault=simulate_fault,
+                        live_handle=live_handle,
+                    )
         except EdaCliError as exc:
             console.print(f"[red]✗ {exc}[/red]")
             raise typer.Exit(1) from exc
     else:
         assert project_path is not None
         target_idx = _prepare_target_project(project_path, output_dir)
-        out_dir = report_dir or (target_idx.parent.parent / f".schguard_reports_{target_idx.parent.name}")
-        store = _build_knowledge_store(target_idx.parent)
-
-        if approve_op:
-            wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
-            with eda.session(target_idx, headless=headless) as handle:
-                nl, drc, ov = eda.collect_baseline(handle)
-                overlays = load_esch2_overlays(target_idx.parent)
-                ir = build_ir_from_netlist(
-                    nl,
-                    project_name=target_idx.parent.name,
-                    schematic_name=handle.identity.schematic_name,
-                    page_name=handle.identity.page_name,
-                    esch2_overlays=overlays,
-                )
-                audit = run_audit(
-                    ir,
-                    locked_components=lock_component,
-                    locked_nets=lock_net,
-                    knowledge_store=store,
-                    drc_errors=drc.error_count,
-                    drc_warnings=drc.warn_count,
-                    overlap_count=ov.overlap_count,
-                )
-                all_ops = compile_eco_plan(audit)
-                selected_ops = [op for op in all_ops if op.op_id.upper() in wanted_ids]
-                result = execute_eco_transaction(
-                    target_idx,
-                    operations=selected_ops,
-                    locked_components=lock_component,
-                    locked_nets=lock_net,
-                    knowledge_store=store,
-                    headless=headless,
-                    export_screenshots=screenshots,
-                    report_dir=out_dir,
-                    simulate_fault=simulate_fault,
-                    client=eda,
-                    existing_handle=handle,
-                    precomputed_baseline=(ir, audit, drc, ov),
-                )
-        else:
-            result = execute_eco_transaction(
-                target_idx,
-                locked_components=lock_component,
-                locked_nets=lock_net,
-                knowledge_store=store,
-                headless=headless,
-                export_screenshots=screenshots,
-                report_dir=out_dir,
-                simulate_fault=simulate_fault,
-                client=eda,
-            )
+        result = _run_fix(
+            eda,
+            target_idx,
+            approve_op=approve_op,
+            lock_component=lock_component,
+            lock_net=lock_net,
+            report_dir=report_dir,
+            headless=headless,
+            screenshots=screenshots,
+            simulate_fault=simulate_fault,
+        )
 
     md_path, html_path, _ = write_eco_reports(result, out_dir)
 
