@@ -10,6 +10,13 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from ..eda.models import DrcReport, OverlapReport
+from .datasheet_fetch import (
+    DatasheetTarget,
+    collect_datasheet_targets,
+    fetch_datasheets_batch,
+    find_cached_datasheet,
+    match_local_datasheet,
+)
 from .ir import ComponentIR, NetIR, SchematicIR
 from .units import is_ground_net
 
@@ -148,6 +155,8 @@ class SchematicContextPack(BaseModel):
     overlaps: list[dict[str, Any]] = Field(default_factory=list)
     page_annotations: dict[str, list[str]] = Field(default_factory=dict)
     local_datasheets: list[str] = Field(default_factory=list)
+    cached_datasheets: dict[str, str] = Field(default_factory=dict)
+    missing_ic_datasheets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def build_schematic_context(
@@ -166,6 +175,10 @@ def build_schematic_context(
     l1_metadata_loaded: bool = False,
     coverage_notes: list[str] | None = None,
     page_uuid_to_name: dict[str, str] | None = None,
+    datasheet_cache_dir: Path | None = None,
+    fetch_datasheets: bool = False,
+    datasheet_url_hints: dict[str, str] | None = None,
+    http_client: Any = None,
 ) -> SchematicContextPack:
     """Build a compact SchematicContextPack from a parsed SchematicIR and live session metadata."""
     comp_page_map = component_pages or {}
@@ -324,6 +337,57 @@ def build_schematic_context(
     overlap_list = list(overlaps.overlaps) if overlaps is not None else []
     local_datasheets = discover_nearby_datasheets(source_path)
 
+    # 6. 3-tier key IC datasheet resolution (Local project -> Global cache -> optional Remote fetch)
+    cached_datasheets: dict[str, str] = {}
+    missing_ic_datasheets: list[dict[str, Any]] = []
+    hint_map = {str(k).strip().upper(): str(v).strip() for k, v in (datasheet_url_hints or {}).items() if v}
+    key_targets = collect_datasheet_targets(ir, ic_only=True, component_pages=comp_page_map)
+    pending_remote: list[DatasheetTarget] = []
+    for tgt in key_targets:
+        if not tgt.direct_url_hint and tgt.lcsc_id in hint_map:
+            tgt.direct_url_hint = hint_map[tgt.lcsc_id]
+        if match_local_datasheet(lcsc_id=tgt.lcsc_id, mpn=tgt.mpn, local_paths=local_datasheets) is not None:
+            continue
+        cached_fp = find_cached_datasheet(tgt.lcsc_id, cache_dir=datasheet_cache_dir)
+        if cached_fp is not None:
+            cached_datasheets[tgt.lcsc_id] = str(cached_fp)
+            continue
+        pending_remote.append(tgt)
+
+    if pending_remote and fetch_datasheets:
+        fetch_results = fetch_datasheets_batch(
+            pending_remote,
+            local_paths=local_datasheets,
+            cache_dir=datasheet_cache_dir,
+            offline=False,
+            client=http_client,
+        )
+        res_by_id = {r.lcsc_id: r for r in fetch_results}
+        for tgt in pending_remote:
+            res = res_by_id.get(tgt.lcsc_id)
+            if res is not None and res.status in {"downloaded", "cache_hit"} and res.path:
+                cached_datasheets[tgt.lcsc_id] = res.path
+            else:
+                entry = {
+                    "lcsc_id": tgt.lcsc_id,
+                    "mpn": (res.mpn if res and res.mpn else tgt.mpn),
+                    "designators": tgt.designators,
+                    "page": tgt.page,
+                }
+                if res and res.error:
+                    entry["fetch_error"] = res.error
+                missing_ic_datasheets.append(entry)
+    else:
+        for tgt in pending_remote:
+            missing_ic_datasheets.append(
+                {
+                    "lcsc_id": tgt.lcsc_id,
+                    "mpn": tgt.mpn,
+                    "designators": tgt.designators,
+                    "page": tgt.page,
+                }
+            )
+
     project_meta: dict[str, Any] = {
         "project_id": ir.project_id,
         "project_name": ir.project_name,
@@ -351,4 +415,6 @@ def build_schematic_context(
         overlaps=overlap_list,
         page_annotations=dict(page_annotations or {}),
         local_datasheets=local_datasheets,
+        cached_datasheets=cached_datasheets,
+        missing_ic_datasheets=missing_ic_datasheets,
     )

@@ -82,6 +82,12 @@ Immediately after Stage 1, fetch the compact full-board topology pack:
 
 ```bash
 schguard context --attach --json
+# Or auto-fetch missing key IC datasheets from LCSC/vendor into global cache:
+schguard context --attach --fetch-datasheets --json
+# Or fetch specific LCSC IDs / inspect the global datasheet cache on demand:
+schguard datasheet fetch C511310 C19271988 --json
+schguard datasheet fetch --attach --json
+schguard datasheet cache
 # Or write to a scratch file if very large:
 schguard context --attach --out <scratch_dir>/context.json
 # Or for a specific board / offline .eprj3 / netlist JSON:
@@ -95,11 +101,19 @@ systematically cross-examine every section of the returned `SchematicContextPack
 1. `power_rails` & `power_path_series_elements`: trace battery/USB/solar inputs through
    every switch, fuse, diode, MOSFET, optocoupler/relay, inductor, and regulator; verify
    current ratings against actual peak loads.
-2. `local_datasheets`: **proactively read** relevant local PDFs/manuals discovered next
-   to the project (e.g., cellular/4G module manuals, ADC/op-amp datasheets) to verify
-   peak burst currents, power-supply rules, pin mappings, and absolute maximum ratings.
-   If Stage 1 emitted `R3_DCDC_VREF_UNKNOWN`, extract the official `Vref` with page quote
-   and save a `ChipSpecCard` JSON under `<project>/.schguard_cache/chips/`.
+2. `local_datasheets`, `cached_datasheets` & `missing_ic_datasheets` (**3-tier datasheet
+   resolution**):
+   - Tier 1 (`local_datasheets`): proactively read local PDFs/manuals discovered next to
+     the project (especially plug-in module manuals connected via generic headers, e.g.,
+     cellular/4G modules, which cannot be identified by a header's LCSC ID).
+   - Tier 2 (`cached_datasheets`): read already-cached official IC PDFs under
+     `~/.cache/schguard/datasheets/` (zero network latency).
+   - Tier 3 (`missing_ic_datasheets`): whenever a key IC's electrical limits, feedback
+     formula, dropout, slew-rate, or pinout is uncertain, run
+     `schguard datasheet fetch <LCSC_ID...>` (or pass `--fetch-datasheets` to `context`)
+     to pull the official PDF directly into the global cache before quoting specs.
+   - If Stage 1 emitted `R3_DCDC_VREF_UNKNOWN`, extract the official `Vref` with page
+     quote and save a `ChipSpecCard` JSON under `<project>/.schguard_cache/chips/`.
 3. `active_components` & `passive_connections`: audit regulator/charger formulas,
    op-amp stability/capacitive loads/slew-rate vs target frequency, RC filter ordering,
    cross-domain clamping, and bus pull-ups/ESD.

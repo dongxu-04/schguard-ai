@@ -12,8 +12,9 @@
 
 ---
 
-## 1. 供电树与主干载流瓶颈（结合 `power_rails`、`power_path_series_elements`、`local_datasheets`）
+## 1. 供电树与主干载流瓶颈（结合 `power_rails`、`power_path_series_elements`、`local_datasheets`、`cached_datasheets`、`missing_ic_datasheets`）
 
+- **三级数据手册核证（绝不凭记忆瞎猜规格）**：先查阅 `local_datasheets`（项目目录 PDF，尤其是通过排针外接的 4G/无线模组手册）与 `cached_datasheets`（本地全局缓存）；若关键电源/运放/充电/光耦/ADC 芯片出现在 `missing_ic_datasheets` 中且涉及耐压、压差、$V_{ref}$、压摆率或绝对最大额定值核算，**先运行 `schguard datasheet fetch <LCSC_ID...>` 自动从立创/原厂拉取 PDF 缓存**再逐页引用原文核账。
 - **串联载流一致性**：沿输入口（USB / 太阳能 / 电池座）→ 开关 → 保险丝 → 防反二极管/MOS → 升压/降压电感 → 光耦继电器 → 负载逐级核算额定电流。警惕小信号开关（如 50mA 拨动开关）串在 1.5A 保险丝或大电流干路上。
 - **峰值突发负载核对**：若板上有 4G/LTE/NB-IoT/Wi-Fi/蓝牙/电机/继电器模块，**必须查阅 `local_datasheets` 中的模块手册**，核对其发射突发峰值电流（如 4G 模块常见 1.5A~2A 脉冲）、电源纹波/电压跌落要求与电源轨上的低 ESR 储能电容余量。
 - **功率通断器件余量**：检查串联 P-MOS/N-MOS 的 $V_{GS(th)}$、导通电阻 $R_{DS(on)}$、体二极管方向（防电池反灌）以及固态继电器/光耦（如 PhotoMOS）的导通压降、负载电流与耐压。

@@ -1290,9 +1290,45 @@ return { netlist, drc, overlaps, pageData };
             args={"lcscId": lcsc_id},
             timeout_ms=30000,
         )
+        if isinstance(raw, list):
+            raw = raw[0] if raw else None
         if not isinstance(raw, dict) or not raw.get("uuid"):
             raise EdaCliError(f"未查到立创器件 {lcsc_id}", code="DEVICE_NOT_FOUND", details=raw)
         return _normalize_device_record(raw)
+
+    def get_datasheet_urls_by_lcsc(
+        self,
+        handle: SessionHandle,
+        lcsc_ids: list[str],
+    ) -> dict[str, str]:
+        """Batch-fetch `Datasheet` property URL hints for multiple LCSC IDs in a single JS call."""
+        deduped = list(dict.fromkeys(str(i).strip().upper() for i in lcsc_ids if str(i).strip()))
+        if not deduped:
+            return {}
+        try:
+            raw = self.invoke_js(
+                handle.session_id,
+                """
+const out = {};
+for (const id of (__CLI__.args.lcscIds || [])) {
+  try {
+    const r = await eda.lib_Device.getByLcscIds(id);
+    const rec = Array.isArray(r) ? r[0] : r;
+    const props = (rec && (rec.otherProperty || rec.attributes)) || {};
+    const ds = props.Datasheet || props.datasheet || '';
+    if (ds) out[id] = String(ds).trim();
+  } catch {}
+}
+return out;
+""",
+                args={"lcscIds": deduped},
+                timeout_ms=45000,
+            )
+            if isinstance(raw, dict):
+                return {str(k).strip().upper(): str(v).strip() for k, v in raw.items() if v}
+        except EdaCliError:
+            pass
+        return {}
 
     def batch_search_devices(
         self,

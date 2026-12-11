@@ -46,9 +46,15 @@ schguard doctor
 # 2. 运行离线单元测试
 pytest tests/unit -v
 
-# 3. 画完原理图直接体检（不关软件！附着当前打开的嘉立创 EDA 窗口，支持云端与本地工程）
+# 3. 画完原理图直接体检（不关软件！附着当前打开的嘉立创 EDA 窗口，自动锁定当前板子全部原理图页）
 schguard sessions
 schguard check --attach --with-plan
+schguard context --attach --json
+
+# 3b. 按需从立创/原厂拉取缺失的关键芯片数据手册并写入全局缓存（本地 -> 缓存 -> 远端三级解析）
+schguard datasheet fetch C511310 C19271988
+schguard datasheet fetch --attach
+schguard datasheet cache
 
 # 4. 对本地 .eprj3 工程执行 R1–R6 深度电路与 BOM 体检（--with-plan 可一并查看候选 ECO ID）
 schguard check examples/case01_usbc_i2c_sensor --with-plan

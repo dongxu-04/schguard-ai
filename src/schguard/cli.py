@@ -33,11 +33,20 @@ from schguard.core import (
     AuditReport,
     ChipKnowledgeStore,
     ComponentIR,
+    DatasheetTarget,
     Severity,
     build_ir_from_eprj3_offline,
     build_ir_from_netlist,
     build_schematic_context,
+    collect_datasheet_targets,
+    default_datasheet_cache_dir,
+    discover_nearby_datasheets,
+    fetch_datasheets_batch,
+    find_cached_datasheet,
+    list_cached_datasheets,
     load_esch2_overlays,
+    match_local_datasheet,
+    normalize_lcsc_id,
 )
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
 from schguard.eco import (
@@ -139,6 +148,12 @@ app = typer.Typer(
     help="SchGuard-AI: 嘉立创 EDA (.eprj3) 原理图深度体检、数据手册学习与可回滚自动改版 AI Agent",
     no_args_is_help=True,
 )
+datasheet_app = typer.Typer(
+    name="datasheet",
+    help="按立创编号（LCSC ID）三级解析、按需下载与管理本地芯片数据手册缓存。",
+    no_args_is_help=True,
+)
+app.add_typer(datasheet_app, name="datasheet")
 console = Console()
 
 
@@ -656,6 +671,16 @@ def context(
         "--no-page-switch",
         help="禁止切页（仅采集当前激活页的重叠与文本注释，网表与 DRC 仍覆盖当前板子全页）",
     ),
+    fetch_datasheets: bool = typer.Option(
+        False,
+        "--fetch-datasheets",
+        help="自动从立创/原厂按需下载缺失的关键芯片数据手册并写入本地全局缓存",
+    ),
+    datasheet_cache_dir: Path | None = typer.Option(
+        None,
+        "--datasheet-cache-dir",
+        help="自定义芯片数据手册全局缓存目录（默认 ~/.cache/schguard/datasheets）",
+    ),
     headless: bool = typer.Option(True, "--headless/--gui", help="非 --attach 时是否无头模式打开工程"),
     out_file: Path | None = typer.Option(None, "--out", help="将上下文包 JSON 写入指定文件"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
@@ -674,6 +699,7 @@ def context(
     other_schematics: list[str] = []
     all_boards: list[str] = []
     page_uuid_map: dict[str, str] = {}
+    datasheet_url_hints: dict[str, str] = {}
     board_name = ""
     is_local_eprj3 = False
     l1_loaded = False
@@ -710,6 +736,17 @@ def context(
                     page_name=handle.identity.page_name,
                     esch2_overlays=overlays,
                 )
+                if fetch_datasheets:
+                    local_found = discover_nearby_datasheets(source_path)
+                    missing_ids = [
+                        t.lcsc_id
+                        for t in collect_datasheet_targets(ir, ic_only=True, component_pages=component_pages)
+                        if not t.direct_url_hint
+                        and match_local_datasheet(lcsc_id=t.lcsc_id, mpn=t.mpn, local_paths=local_found) is None
+                        and find_cached_datasheet(t.lcsc_id, cache_dir=datasheet_cache_dir) is None
+                    ]
+                    if missing_ids:
+                        datasheet_url_hints = client.get_datasheet_urls_by_lcsc(handle, missing_ids)
         except EdaCliError as exc:
             console.print(f"[red]✗ {exc}[/red]")
             raise typer.Exit(1) from exc
@@ -749,6 +786,17 @@ def context(
                     page_name=handle.identity.page_name,
                     esch2_overlays=overlays,
                 )
+                if fetch_datasheets:
+                    local_found = discover_nearby_datasheets(source_path)
+                    missing_ids = [
+                        t.lcsc_id
+                        for t in collect_datasheet_targets(ir, ic_only=True, component_pages=component_pages)
+                        if not t.direct_url_hint
+                        and match_local_datasheet(lcsc_id=t.lcsc_id, mpn=t.mpn, local_paths=local_found) is None
+                        and find_cached_datasheet(t.lcsc_id, cache_dir=datasheet_cache_dir) is None
+                    ]
+                    if missing_ids:
+                        datasheet_url_hints = client.get_datasheet_urls_by_lcsc(handle, missing_ids)
         except EdaCliError as exc:
             console.print(f"[red]✗ {exc}[/red]")
             raise typer.Exit(1) from exc
@@ -779,6 +827,9 @@ def context(
         l1_metadata_loaded=l1_loaded,
         coverage_notes=coverage_notes,
         page_uuid_to_name=page_uuid_map,
+        datasheet_cache_dir=datasheet_cache_dir,
+        fetch_datasheets=fetch_datasheets,
+        datasheet_url_hints=datasheet_url_hints,
     )
     rendered_json = pack.model_dump_json(indent=2)
 
@@ -803,8 +854,15 @@ def context(
         table.add_row("单引脚悬空网", str(len(pack.single_pin_nets)))
         table.add_row("页内文本注释页数", str(len(pack.page_annotations)))
         table.add_row("本地自动发现手册", str(len(pack.local_datasheets)))
+        table.add_row("全局缓存命中手册", str(len(pack.cached_datasheets)))
+        table.add_row("缺失关键 IC 手册", str(len(pack.missing_ic_datasheets)))
         table.add_row("JSON 紧凑体积", f"{len(rendered_json.encode('utf-8')) / 1024:.1f} KB")
         console.print(table)
+        if pack.missing_ic_datasheets and not fetch_datasheets:
+            sample_ids = " ".join(item["lcsc_id"] for item in pack.missing_ic_datasheets[:4] if item.get("lcsc_id"))
+            console.print(
+                f"[dim]提示：如需按需拉取缺失芯片手册，可运行 `schguard datasheet fetch {sample_ids}` 或加 `--fetch-datasheets`。[/dim]"
+            )
         if out_file is not None:
             console.print(f"[green]✓ 上下文包已写入：{out_file}[/green]")
         else:
@@ -1191,6 +1249,16 @@ def agent(
     lock_component: list[str] = typer.Option([], "--lock-component", help="额外显式锁定的器件位号"),
     lock_net: list[str] = typer.Option([], "--lock-net", help="额外显式锁定的网络名称"),
     datasheet: list[Path] = typer.Option([], "--datasheet", help="额外指定的芯片数据手册 PDF/文本路径或目录"),
+    fetch_datasheets: bool = typer.Option(
+        False,
+        "--fetch-datasheets",
+        help="遇到未知关键芯片且本地/缓存无手册时，自动从立创/原厂按需下载 PDF 供现场学习",
+    ),
+    datasheet_cache_dir: Path | None = typer.Option(
+        None,
+        "--datasheet-cache-dir",
+        help="自定义芯片数据手册全局缓存目录（默认 ~/.cache/schguard/datasheets）",
+    ),
     report_dir: Path | None = typer.Option(None, "--report-dir", help="轨迹与 ECO 报告输出目录"),
     dry_run: bool = typer.Option(False, "--dry-run", help="仅体检与 LLM 规划决策，不修改原工程"),
     headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式执行"),
@@ -1224,6 +1292,8 @@ def agent(
                 locked_components=lock_component,
                 locked_nets=lock_net,
                 datasheet_paths=datasheet or None,
+                fetch_datasheets=fetch_datasheets,
+                datasheet_cache_dir=datasheet_cache_dir,
                 headless=headless,
                 export_screenshots=screenshots,
                 report_dir=report_dir,
@@ -1238,6 +1308,8 @@ def agent(
                 locked_components=lock_component,
                 locked_nets=lock_net,
                 datasheet_paths=datasheet or None,
+                fetch_datasheets=fetch_datasheets,
+                datasheet_cache_dir=datasheet_cache_dir,
                 attach=True,
                 session_id=session_id,
                 headless=headless,
@@ -1256,6 +1328,8 @@ def agent(
                 locked_components=lock_component,
                 locked_nets=lock_net,
                 datasheet_paths=datasheet or None,
+                fetch_datasheets=fetch_datasheets,
+                datasheet_cache_dir=datasheet_cache_dir,
                 headless=headless,
                 export_screenshots=screenshots,
                 report_dir=report_dir,
@@ -1360,6 +1434,252 @@ def bench(
         table.add_row(v.display_name, v.model_reported or v.model_requested, f"{v.cases_passed}/{v.cases_total}", st)
     console.print(table)
     console.print(f"[green]✓ 兼容性实测报告已写入：{out}[/green]")
+
+
+@datasheet_app.command("fetch")
+def datasheet_fetch(
+    lcsc_ids: list[str] | None = typer.Argument(
+        None,
+        help="要拉取的立创编号列表（如 C511310 C19271988）；使用 --attach 或 --project 时可省略",
+    ),
+    project_path: Path | None = typer.Option(
+        None,
+        "--project",
+        "-p",
+        exists=True,
+        help="从本地 .eprj3 工程或网表 JSON 自动提取器件并拉取缺失手册",
+    ),
+    attach: bool = typer.Option(
+        False,
+        "--attach",
+        "-a",
+        help="附着已打开的嘉立创 EDA 窗口，提取当前板子关键 IC 并按需补全缺失手册（零切页、不关窗口）",
+    ),
+    session_id: str | None = typer.Option(
+        None,
+        "--session",
+        help="指定附着的会话 ID 或前缀（隐含 --attach）",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        help="显式指定板子名（如 v7）或原理图名；默认锁定当前激活板子",
+    ),
+    all_schematics: bool = typer.Option(
+        False,
+        "--all-schematics",
+        help="跨整个工程提取全部原理图器件（默认仅当前板子）",
+    ),
+    ic_only: bool = typer.Option(
+        True,
+        "--ic-only/--all-parts",
+        help="从工程/窗口提取时仅拉取关键芯片（IC/MCU/稳压/运放/充电/光耦），跳过阻容接插件",
+    ),
+    cache_dir: Path | None = typer.Option(
+        None,
+        "--cache-dir",
+        help="自定义全局数据手册缓存目录（默认 ~/.cache/schguard/datasheets）",
+    ),
+    out_dir: Path | None = typer.Option(
+        None,
+        "--out-dir",
+        "-o",
+        help="同时将命中的 PDF 复制到指定目录（例如 ./datasheets）",
+    ),
+    force: bool = typer.Option(False, "--force", help="忽略本地与全局缓存，强制重新从远端下载"),
+    offline: bool = typer.Option(False, "--offline", help="仅检查本地与全局缓存，不发起任何远端请求"),
+    headless: bool = typer.Option(True, "--headless/--gui", help="从本地 .eprj3 提取时是否使用无头模式"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """按立创编号或当前原理图板级器件，执行三级解析（本地目录 -> 全局缓存 -> 原厂/LCSC 直链 PDF）。"""
+    use_attach = attach or bool(session_id)
+    explicit_ids = [raw.strip() for raw in (lcsc_ids or []) if raw.strip()]
+    if not explicit_ids and not use_attach and project_path is None:
+        console.print(
+            "[red]错误：请传入至少一个立创编号（如 `schguard datasheet fetch C511310`），"
+            "或使用 `--attach` / `--project` 从当前原理图自动提取关键芯片。[/red]"
+        )
+        raise typer.Exit(1)
+
+    targets: list[DatasheetTarget] = []
+    local_paths: list[str] = []
+    effective_cache = cache_dir if cache_dir is not None else default_datasheet_cache_dir()
+
+    if use_attach or project_path is not None:
+        source_path: Path | None = project_path
+        url_hints: dict[str, str] = {}
+        ir = None
+        if use_attach:
+            client = EdaClient()
+            try:
+                with client.attached_session(
+                    session_id=session_id,
+                    project_path=project_path,
+                    board_name=board,
+                    all_schematics=all_schematics,
+                ) as handle:
+                    source_path = handle.source_path
+                    local_paths = discover_nearby_datasheets(source_path)
+                    nl = client.get_netlist(handle)
+                    overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                    ir = build_ir_from_netlist(
+                        nl,
+                        project_name=handle.display_name,
+                        schematic_name=handle.identity.schematic_name,
+                        page_name=handle.identity.page_name,
+                        esch2_overlays=overlays,
+                    )
+                    board_targets = collect_datasheet_targets(ir, ic_only=ic_only)
+                    if explicit_ids:
+                        wanted_set = {normalize_lcsc_id(x) or x.upper() for x in explicit_ids}
+                        by_id = {t.lcsc_id: t for t in board_targets}
+                        targets = [by_id.get(cid, DatasheetTarget(lcsc_id=cid)) for cid in wanted_set]
+                    else:
+                        targets = board_targets
+                    if not offline:
+                        need_hints = [
+                            t.lcsc_id
+                            for t in targets
+                            if normalize_lcsc_id(t.lcsc_id)
+                            and not t.direct_url_hint
+                            and (
+                                force
+                                or (
+                                    match_local_datasheet(lcsc_id=t.lcsc_id, mpn=t.mpn, local_paths=local_paths) is None
+                                    and find_cached_datasheet(t.lcsc_id, cache_dir=effective_cache) is None
+                                )
+                            )
+                        ]
+                        if need_hints:
+                            url_hints = client.get_datasheet_urls_by_lcsc(handle, need_hints)
+            except EdaCliError as exc:
+                console.print(f"[red]✗ {exc}[/red]")
+                raise typer.Exit(1) from exc
+        else:
+            assert project_path is not None
+            local_paths = discover_nearby_datasheets(project_path)
+            if project_path.is_file() and project_path.suffix.lower() == ".json":
+                nl = json.loads(project_path.read_text(encoding="utf-8"))
+                ir = build_ir_from_netlist(nl, project_name=project_path.stem)
+            else:
+                ir = build_ir_from_eprj3_offline(project_path)
+            board_targets = collect_datasheet_targets(ir, ic_only=ic_only)
+            if explicit_ids:
+                wanted_set = {normalize_lcsc_id(x) or x.upper() for x in explicit_ids}
+                by_id = {t.lcsc_id: t for t in board_targets}
+                targets = [by_id.get(cid, DatasheetTarget(lcsc_id=cid)) for cid in wanted_set]
+            else:
+                targets = board_targets
+
+        for tgt in targets:
+            cid = normalize_lcsc_id(tgt.lcsc_id)
+            if cid and not tgt.direct_url_hint and cid in url_hints:
+                tgt.direct_url_hint = url_hints[cid]
+    else:
+        targets = [DatasheetTarget(lcsc_id=raw) for raw in explicit_ids]
+
+    results = fetch_datasheets_batch(
+        targets,
+        local_paths=local_paths,
+        cache_dir=effective_cache,
+        out_dir=out_dir,
+        force=force,
+        offline=offline,
+    )
+
+    if as_json:
+        payload = {
+            "cache_dir": str(effective_cache),
+            "count": len(results),
+            "downloaded": sum(1 for r in results if r.status == "downloaded"),
+            "cache_hit": sum(1 for r in results if r.status == "cache_hit"),
+            "local_hit": sum(1 for r in results if r.status == "local_hit"),
+            "failed": sum(1 for r in results if r.status in {"failed", "invalid_id", "missing_offline"}),
+            "results": [r.model_dump() for r in results],
+        }
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not results:
+        console.print("[yellow]未发现需要拉取的关键芯片 LCSC 编号（可加 `--all-parts` 放宽过滤范围）。[/yellow]")
+        return
+
+    table = Table(title=f"SchGuard-AI 芯片数据手册三级解析结果 · 缓存目录 {effective_cache}")
+    table.add_column("LCSC", style="cyan", no_wrap=True)
+    table.add_column("位号", overflow="fold")
+    table.add_column("型号", overflow="fold")
+    table.add_column("状态", no_wrap=True)
+    table.add_column("体积", justify="right", no_wrap=True)
+    table.add_column("路径 / 说明", overflow="fold")
+
+    status_fmt = {
+        "local_hit": "[green]本地命中[/green]",
+        "cache_hit": "[cyan]缓存命中[/cyan]",
+        "downloaded": "[bold green]已下载[/bold green]",
+        "missing_offline": "[yellow]离线缺失[/yellow]",
+        "invalid_id": "[red]编号无效[/red]",
+        "failed": "[red]获取失败[/red]",
+    }
+    for r in results:
+        size_str = f"{r.size_bytes / 1024:.0f} KB" if r.size_bytes > 0 else "-"
+        detail = r.path if r.path else r.error
+        table.add_row(
+            r.lcsc_id,
+            ",".join(r.designators) or "-",
+            r.mpn or "-",
+            status_fmt.get(r.status, r.status),
+            size_str,
+            detail,
+        )
+    console.print(table)
+
+
+@datasheet_app.command("cache")
+def datasheet_cache(
+    cache_dir: Path | None = typer.Option(
+        None,
+        "--cache-dir",
+        help="自定义全局数据手册缓存目录（默认 ~/.cache/schguard/datasheets）",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """查看本地全局芯片数据手册缓存清单与占用空间。"""
+    effective_cache = cache_dir if cache_dir is not None else default_datasheet_cache_dir()
+    items = list_cached_datasheets(effective_cache)
+    total_bytes = sum(int(item.get("size_bytes") or 0) for item in items)
+
+    if as_json:
+        payload = {
+            "cache_dir": str(effective_cache),
+            "exists": effective_cache.is_dir(),
+            "count": len(items),
+            "total_bytes": total_bytes,
+            "items": items,
+        }
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not items:
+        console.print(f"[yellow]全局数据手册缓存目录暂无有效 PDF：{effective_cache}[/yellow]")
+        console.print("[dim]提示：运行 `schguard datasheet fetch C511310` 或 `schguard datasheet fetch --attach` 即可按需下载并缓存。[/dim]")
+        return
+
+    table = Table(
+        title=f"SchGuard-AI 全局数据手册缓存 ({len(items)} 份, {total_bytes / (1024 * 1024):.2f} MB) · {effective_cache}"
+    )
+    table.add_column("LCSC", style="cyan", no_wrap=True)
+    table.add_column("型号", style="white", overflow="fold")
+    table.add_column("体积", justify="right", no_wrap=True)
+    table.add_column("本地路径", style="dim", overflow="fold")
+    for item in items:
+        size_kb = int(item.get("size_bytes") or 0) / 1024
+        table.add_row(
+            str(item.get("lcsc_id") or "-"),
+            str(item.get("mpn") or "-"),
+            f"{size_kb:.0f} KB",
+            str(item.get("path") or ""),
+        )
+    console.print(table)
 
 
 if __name__ == "__main__":

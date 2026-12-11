@@ -13,6 +13,8 @@ from schguard.core import (
     ChipKnowledgeStore,
     ChipSpecCard,
     build_ir_from_netlist,
+    fetch_datasheet_by_lcsc,
+    find_cached_datasheet,
     load_esch2_overlays,
 )
 from schguard.core.rules import run_audit
@@ -156,6 +158,8 @@ def run_agent(
     locked_components: list[str] | None = None,
     locked_nets: list[str] | None = None,
     datasheet_paths: list[Path] | None = None,
+    fetch_datasheets: bool = False,
+    datasheet_cache_dir: Path | None = None,
     attach: bool = False,
     session_id: str | None = None,
     headless: bool = True,
@@ -366,6 +370,33 @@ def run_agent(
                     continue
                 ds_search_root = proj_dir or Path.cwd()
                 ds_path = find_local_datasheet(ds_search_root, comp, extra_paths=datasheet_paths)
+                if ds_path is None and comp.lcsc_id:
+                    ds_path = find_cached_datasheet(comp.lcsc_id, cache_dir=datasheet_cache_dir)
+                if ds_path is None and fetch_datasheets and comp.lcsc_id:
+                    t_fetch = time.perf_counter()
+                    url_hint = comp.datasheet_url or ""
+                    if not url_hint:
+                        try:
+                            dev = eda.get_device_by_lcsc(handle, comp.lcsc_id)
+                            url_hint = dev.datasheet_url
+                        except Exception:
+                            url_hint = ""
+                    fetch_res = fetch_datasheet_by_lcsc(
+                        comp.lcsc_id,
+                        mpn=comp.mpn or comp.name,
+                        designators=[comp.designator],
+                        direct_url_hint=url_hint,
+                        cache_dir=datasheet_cache_dir,
+                    )
+                    steps.append(
+                        TraceStep(
+                            stage="TOOL_FETCH_DATASHEET",
+                            latency_ms=int((time.perf_counter() - t_fetch) * 1000),
+                            detail=fetch_res.model_dump(),
+                        )
+                    )
+                    if fetch_res.status in {"downloaded", "cache_hit", "local_hit"} and fetch_res.path:
+                        ds_path = Path(fetch_res.path)
                 if ds_path is None:
                     continue
                 try:
