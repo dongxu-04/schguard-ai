@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -34,6 +36,7 @@ from schguard.core import (
     Severity,
     build_ir_from_eprj3_offline,
     build_ir_from_netlist,
+    build_schematic_context,
     load_esch2_overlays,
 )
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
@@ -86,12 +89,62 @@ def _build_knowledge_store(project_dir: Path | None = None) -> ChipKnowledgeStor
     return ChipKnowledgeStore(cache_dirs=dirs)
 
 
+def _ensure_utf8_stdio() -> None:
+    """Force UTF-8 stdout/stderr so Chinese JSON output never mojibakes on Windows PowerShell 5.1."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _build_coverage_notes(
+    *,
+    is_local_eprj3: bool,
+    l1_metadata_loaded: bool,
+    other_schematics: list[str],
+    board_name: str,
+    schematic_name: str,
+    pages_scanned: list[str],
+    no_page_switch: bool,
+    source_path: Path | None,
+) -> list[str]:
+    notes: list[str] = []
+    if not l1_metadata_loaded:
+        if source_path is not None and source_path.suffix.lower() == ".eprj2":
+            notes.append(
+                "当前会话为 .eprj2 单文件工程，未加载本地 .esch2 L1 参数元数据"
+                "（部分芯片压差/供电范围/高级属性依赖网表描述与知识库；如需事务级自动改版请另存为 .eprj3）。"
+            )
+        elif not is_local_eprj3:
+            notes.append("当前会话为非本地 .eprj3 工程，未加载本地 .esch2 L1 参数元数据（仅只读诊断）。")
+        else:
+            notes.append("未加载本地 .esch2 L1 参数元数据。")
+    if other_schematics:
+        board_label = f"板子 {board_name} / " if board_name else ""
+        notes.append(
+            f"已按当前板级作用域隔离扫描（{board_label}原理图 {schematic_name}，共 {len(pages_scanned)} 页），"
+            f"已跳过工程内其他原理图：{', '.join(other_schematics)}。"
+        )
+    if no_page_switch and len(pages_scanned) > 1:
+        notes.append("已启用 --no-page-switch：网表与原生 DRC 仍覆盖当前板子全部图页，重叠与页内注释仅采集当前激活页。")
+    notes.append("确定性引擎覆盖 R1–R6 高频硬伤；复杂模拟环路/运放容性负载/手册参数核对请结合 `schguard context` 进行二阶段深审。")
+    return notes
+
+
 app = typer.Typer(
     name="schguard",
     help="SchGuard-AI: 嘉立创 EDA (.eprj3) 原理图深度体检、数据手册学习与可回滚自动改版 AI Agent",
     no_args_is_help=True,
 )
 console = Console()
+
+
+@app.callback()
+def _cli_init() -> None:
+    _ensure_utf8_stdio()
 
 _SEVERITY_STYLE = {
     Severity.CRITICAL: "[bold red]CRITICAL[/bold red]",
@@ -197,6 +250,9 @@ def inspect(
     ),
     attach: bool = typer.Option(False, "--attach", "-a", help="直接附着到已打开的嘉立创 EDA 窗口（不关窗口）"),
     session_id: str | None = typer.Option(None, "--session", help="指定附着的会话 ID 或前缀（隐含 --attach）"),
+    board: str | None = typer.Option(None, "--board", help="显式指定要扫描的板子名（如 v7）或原理图名；默认锁定当前板子"),
+    all_schematics: bool = typer.Option(False, "--all-schematics", help="跨整个工程扫描全部原理图（默认仅当前板子）"),
+    no_page_switch: bool = typer.Option(False, "--no-page-switch", help="禁止切页（仅检查当前激活页重叠，网表与 DRC 仍覆盖当前板子全页）"),
     headless: bool = typer.Option(True, "--headless/--gui", help="是否无头模式打开工程（非 --attach 时生效）"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
 ) -> None:
@@ -213,12 +269,22 @@ def inspect(
     client = EdaClient()
     try:
         ctx = (
-            client.attached_session(session_id=session_id, project_path=project_path)
+            client.attached_session(
+                session_id=session_id,
+                project_path=project_path,
+                board_name=board,
+                all_schematics=all_schematics,
+            )
             if use_attach
-            else client.session(project_path, headless=headless)  # type: ignore[arg-type]
+            else client.session(
+                project_path,  # type: ignore[arg-type]
+                headless=headless,
+                board_name=board,
+                all_schematics=all_schematics,
+            )
         )
         with ctx as handle:
-            netlist, drc, overlaps = client.collect_baseline(handle)
+            netlist, drc, overlaps = client.collect_baseline(handle, all_pages_overlaps=not no_page_switch)
     except EdaCliError as exc:
         console.print(f"[red]✗ {exc}[/red]")
         raise typer.Exit(1) from exc
@@ -227,17 +293,17 @@ def inspect(
     payload = {
         "project_name": handle.display_name,
         "project_id": handle.identity.project_id,
+        "board_name": handle.identity.board_name,
         "schematic_name": handle.identity.schematic_name,
         "page_name": handle.identity.page_name,
         "pages": [p.page_name for p in handle.pages] or [handle.identity.page_name],
+        "all_boards": handle.all_boards,
+        "other_schematics_in_project": handle.other_schematics,
+        "source_path": str(handle.source_path) if handle.source_path is not None else None,
         "attached": use_attach,
         "local_eprj3": handle.is_local_eprj3,
         "component_count": len(components),
-        "drc": {
-            "errors": drc.error_count,
-            "warnings": drc.warn_count,
-            "total": len(drc.violations),
-        },
+        "drc": drc.summary_by_rule(page_uuid_to_name=handle.page_uuid_map),
         "overlaps": {
             "checked": overlaps.checked_count,
             "count": overlaps.overlap_count,
@@ -250,7 +316,10 @@ def inspect(
         table = Table(title=f"工程体检基线 · {handle.display_name}{mode_tag}")
         table.add_column("指标", style="cyan")
         table.add_column("数值", style="white")
-        table.add_row("原理图 / 图页", f"{handle.identity.schematic_name} / {', '.join(payload['pages'])}")
+        board_prefix = f"{handle.identity.board_name} / " if handle.identity.board_name else ""
+        table.add_row("板子 / 原理图 / 图页", f"{board_prefix}{handle.identity.schematic_name} / {', '.join(payload['pages'])}")
+        if handle.other_schematics:
+            table.add_row("已隔离跳过其他原理图", ", ".join(handle.other_schematics))
         table.add_row("工程形态", "本地 .eprj3" if handle.is_local_eprj3 else "云端 / 非 .eprj3 会话")
         table.add_row("网表器件数", str(len(components)))
         table.add_row("原生 DRC 错误 / 警告", f"{drc.error_count} / {drc.warn_count}")
@@ -262,6 +331,12 @@ def _render_audit_table(report: AuditReport) -> None:
     summary = Table(title=f"SchGuard-AI 深度体检报告 · {report.project_name or 'Schematic'}")
     summary.add_column("指标", style="cyan")
     summary.add_column("结果", style="white")
+    board_prefix = f"{report.board_name} / " if report.board_name else ""
+    pages_str = ", ".join(report.pages_scanned) if report.pages_scanned else report.page_name
+    summary.add_row("扫描作用域", f"{board_prefix}{report.schematic_name} ({len(report.pages_scanned) or 1}页: {pages_str})")
+    if report.other_schematics_in_project:
+        summary.add_row("已跳过其他原理图", ", ".join(report.other_schematics_in_project))
+    summary.add_row("L1 .esch2 元数据", "[green]已加载[/green]" if report.l1_metadata_loaded else "[yellow]未加载（网表降级）[/yellow]")
     summary.add_row("器件数 / 网络数", f"{report.component_count} / {report.net_count}")
     summary.add_row("原生 DRC 错误 / 警告", f"{report.drc_errors} / {report.drc_warnings}")
     summary.add_row("疑似重叠器件数", str(report.overlap_count))
@@ -277,8 +352,11 @@ def _render_audit_table(report: AuditReport) -> None:
         )
     console.print(summary)
 
+    for note in report.coverage_notes:
+        console.print(f"[dim]ℹ {note}[/dim]")
+
     if not report.findings:
-        console.print("[green]✓ 未发现 R1–R6 工程缺陷或降本可优化项。[/green]")
+        console.print("[green]✓ 未发现 R1–R6 确定性规则缺陷或降本可优化项（请继续结合 `schguard context` 做二阶段深度审查）。[/green]")
         return
 
     ftable = Table(title="问题与优化清单", show_lines=True, expand=True)
@@ -326,6 +404,21 @@ def check(
         "--session",
         help="指定附着的会话 ID 或前缀（隐含 --attach，运行 `schguard sessions` 查看）",
     ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        help="显式指定要扫描的板子名（如 v7）或原理图名；默认自动锁定当前激活板子的全部原理图页",
+    ),
+    all_schematics: bool = typer.Option(
+        False,
+        "--all-schematics",
+        help="扫描工程内全部原理图（默认仅扫描当前板子的原理图）",
+    ),
+    no_page_switch: bool = typer.Option(
+        False,
+        "--no-page-switch",
+        help="禁止切页（网表与 DRC 仍覆盖当前板子全页，仅对当前激活页做重叠检测，实现零闪屏）",
+    ),
     netlist_file: Path | None = typer.Option(
         None,
         "--netlist",
@@ -357,10 +450,17 @@ def check(
     out_file: Path | None = typer.Option(None, "--out", help="将结构化 JSON 体检报告写入指定文件"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
 ) -> None:
-    """执行 R1–R6 确定性电路与 BOM 深度体检（支持实机、附着已开窗口与离线模式）。"""
+    """执行 R1–R6 确定性电路与 BOM 深度体检（支持板级作用域、附着已开窗口与离线模式）。"""
     drc_err = 0
     drc_warn = 0
     overlaps_cnt = 0
+    drc_summary: dict[str, Any] = {}
+    board_name = ""
+    pages_scanned: list[str] = []
+    other_schematics: list[str] = []
+    l1_loaded = False
+    is_local_eprj3 = False
+    source_path: Path | None = project_path
     proj_dir: Path | None = None
     use_attach = attach or bool(session_id)
     attached_non_local_note = False
@@ -372,13 +472,28 @@ def check(
     if use_attach:
         client = EdaClient()
         try:
-            with client.attached_session(session_id=session_id, project_path=project_path) as handle:
+            with client.attached_session(
+                session_id=session_id,
+                project_path=project_path,
+                board_name=board,
+                all_schematics=all_schematics,
+            ) as handle:
                 proj_dir = handle.project_dir
-                netlist, drc, overlaps = client.collect_baseline(handle)
+                source_path = handle.source_path
+                is_local_eprj3 = handle.is_local_eprj3
+                board_name = handle.identity.board_name
+                pages_scanned = [p.page_name for p in handle.pages] or [handle.identity.page_name]
+                other_schematics = [] if all_schematics else handle.other_schematics
+                netlist, drc, overlaps = client.collect_baseline(
+                    handle,
+                    all_pages_overlaps=not no_page_switch,
+                )
                 drc_err = drc.error_count
                 drc_warn = drc.warn_count
+                drc_summary = drc.summary_by_rule(page_uuid_to_name=handle.page_uuid_map)
                 overlaps_cnt = overlaps.overlap_count
                 overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                l1_loaded = bool(overlays)
                 attached_non_local_note = not handle.is_local_eprj3
                 ir = build_ir_from_netlist(
                     netlist,
@@ -393,28 +508,51 @@ def check(
     elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
         ir = build_ir_from_netlist(nl, project_name=project_path.stem)
+        pages_scanned = [ir.page_name]
     elif netlist_file is not None and project_path is not None:
         idx = resolve_project_index(project_path)
         proj_dir = idx.parent
+        source_path = idx
+        is_local_eprj3 = True
         nl = json.loads(netlist_file.read_text(encoding="utf-8"))
         overlays = load_esch2_overlays(idx.parent)
+        l1_loaded = bool(overlays)
         ir = build_ir_from_netlist(nl, project_name=idx.parent.name, esch2_overlays=overlays)
+        pages_scanned = [ir.page_name]
     elif offline and project_path is not None:
         proj_dir = project_path.parent if project_path.is_file() else project_path
+        is_local_eprj3 = True
+        l1_loaded = True
         ir = build_ir_from_eprj3_offline(project_path)
+        pages_scanned = [ir.page_name]
     else:
         assert project_path is not None
         for w in check_path_safety(project_path):
             if not as_json:
                 console.print(f"[yellow]⚠ {w}[/yellow]")
         client = EdaClient()
-        with client.session(project_path, headless=headless) as handle:
+        with client.session(
+            project_path,
+            headless=headless,
+            board_name=board,
+            all_schematics=all_schematics,
+        ) as handle:
             proj_dir = handle.project_dir
-            netlist, drc, overlaps = client.collect_baseline(handle)
+            source_path = handle.source_path
+            is_local_eprj3 = handle.is_local_eprj3
+            board_name = handle.identity.board_name
+            pages_scanned = [p.page_name for p in handle.pages] or [handle.identity.page_name]
+            other_schematics = [] if all_schematics else handle.other_schematics
+            netlist, drc, overlaps = client.collect_baseline(
+                handle,
+                all_pages_overlaps=not no_page_switch,
+            )
             drc_err = drc.error_count
             drc_warn = drc.warn_count
+            drc_summary = drc.summary_by_rule(page_uuid_to_name=handle.page_uuid_map)
             overlaps_cnt = overlaps.overlap_count
             overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+            l1_loaded = bool(overlays)
             ir = build_ir_from_netlist(
                 netlist,
                 project_name=handle.display_name,
@@ -422,6 +560,17 @@ def check(
                 page_name=handle.identity.page_name,
                 esch2_overlays=overlays,
             )
+
+    coverage_notes = _build_coverage_notes(
+        is_local_eprj3=is_local_eprj3,
+        l1_metadata_loaded=l1_loaded,
+        other_schematics=other_schematics,
+        board_name=board_name,
+        schematic_name=ir.schematic_name,
+        pages_scanned=pages_scanned,
+        no_page_switch=no_page_switch,
+        source_path=source_path,
+    )
 
     store = _build_knowledge_store(proj_dir)
     report = run_audit(
@@ -433,6 +582,12 @@ def check(
         drc_errors=drc_err,
         drc_warnings=drc_warn,
         overlap_count=overlaps_cnt,
+        board_name=board_name,
+        pages_scanned=pages_scanned,
+        other_schematics_in_project=other_schematics,
+        l1_metadata_loaded=l1_loaded,
+        coverage_notes=coverage_notes,
+        drc_summary=drc_summary,
     )
     compiled_ops = compile_eco_plan(report) if with_plan else None
 
@@ -466,6 +621,194 @@ def check(
             for op in compiled_ops:
                 ptable.add_row(op.op_id, op.rule_id, op.action_type, op.target_designator or op.target_net, op.reason)
             console.print(ptable)
+
+
+@app.command()
+def context(
+    project_path: Path | None = typer.Argument(
+        None,
+        exists=True,
+        help=".eprj3 工程目录、索引文件或 JLCEDA 网表 JSON（使用 --attach 时可省略）",
+    ),
+    attach: bool = typer.Option(
+        False,
+        "--attach",
+        "-a",
+        help="直接附着到已打开的嘉立创 EDA 窗口导出当前板子的紧凑拓扑上下文包（不关窗口）",
+    ),
+    session_id: str | None = typer.Option(
+        None,
+        "--session",
+        help="指定附着的会话 ID 或前缀（隐含 --attach）",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        help="显式指定板子名（如 v7）或原理图名；默认自动锁定当前激活板子",
+    ),
+    all_schematics: bool = typer.Option(
+        False,
+        "--all-schematics",
+        help="导出工程内全部原理图（默认仅当前板子）",
+    ),
+    no_page_switch: bool = typer.Option(
+        False,
+        "--no-page-switch",
+        help="禁止切页（仅采集当前激活页的重叠与文本注释，网表与 DRC 仍覆盖当前板子全页）",
+    ),
+    headless: bool = typer.Option(True, "--headless/--gui", help="非 --attach 时是否无头模式打开工程"),
+    out_file: Path | None = typer.Option(None, "--out", help="将上下文包 JSON 写入指定文件"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
+) -> None:
+    """导出面向宿主大模型深度硬件审查的紧凑电路拓扑包（供电树、串联载流器件、有源/无源网表、文本注释与本地手册）。"""
+    use_attach = attach or bool(session_id)
+    if not use_attach and project_path is None:
+        console.print("[red]错误：请传入 .eprj3 / 网表 JSON 路径，或使用 `--attach` 附着已打开的嘉立创 EDA 窗口。[/red]")
+        raise typer.Exit(1)
+
+    drc = None
+    overlaps = None
+    page_annotations: dict[str, list[str]] = {}
+    component_pages: dict[str, str] = {}
+    pages_scanned: list[str] = []
+    other_schematics: list[str] = []
+    all_boards: list[str] = []
+    page_uuid_map: dict[str, str] = {}
+    board_name = ""
+    is_local_eprj3 = False
+    l1_loaded = False
+    source_path: Path | None = project_path
+
+    if use_attach:
+        client = EdaClient()
+        try:
+            with client.attached_session(
+                session_id=session_id,
+                project_path=project_path,
+                board_name=board,
+                all_schematics=all_schematics,
+            ) as handle:
+                source_path = handle.source_path
+                is_local_eprj3 = handle.is_local_eprj3
+                board_name = handle.identity.board_name
+                pages_scanned = [p.page_name for p in handle.pages] or [handle.identity.page_name]
+                other_schematics = [] if all_schematics else handle.other_schematics
+                all_boards = list(handle.all_boards)
+                page_uuid_map = handle.page_uuid_map
+                netlist, drc, overlaps, page_ctx = client.collect_context_bundle(
+                    handle,
+                    switch_pages=not no_page_switch,
+                )
+                page_annotations = page_ctx.get("page_annotations") or {}
+                component_pages = page_ctx.get("component_pages") or {}
+                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                l1_loaded = bool(overlays)
+                ir = build_ir_from_netlist(
+                    netlist,
+                    project_name=handle.display_name,
+                    schematic_name=handle.identity.schematic_name,
+                    page_name=handle.identity.page_name,
+                    esch2_overlays=overlays,
+                )
+        except EdaCliError as exc:
+            console.print(f"[red]✗ {exc}[/red]")
+            raise typer.Exit(1) from exc
+    elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
+        nl = json.loads(project_path.read_text(encoding="utf-8"))
+        ir = build_ir_from_netlist(nl, project_name=project_path.stem)
+        pages_scanned = [ir.page_name]
+    else:
+        assert project_path is not None
+        client = EdaClient()
+        try:
+            with client.session(
+                project_path,
+                headless=headless,
+                board_name=board,
+                all_schematics=all_schematics,
+            ) as handle:
+                source_path = handle.source_path
+                is_local_eprj3 = handle.is_local_eprj3
+                board_name = handle.identity.board_name
+                pages_scanned = [p.page_name for p in handle.pages] or [handle.identity.page_name]
+                other_schematics = [] if all_schematics else handle.other_schematics
+                all_boards = list(handle.all_boards)
+                page_uuid_map = handle.page_uuid_map
+                netlist, drc, overlaps, page_ctx = client.collect_context_bundle(
+                    handle,
+                    switch_pages=not no_page_switch,
+                )
+                page_annotations = page_ctx.get("page_annotations") or {}
+                component_pages = page_ctx.get("component_pages") or {}
+                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                l1_loaded = bool(overlays)
+                ir = build_ir_from_netlist(
+                    netlist,
+                    project_name=handle.display_name,
+                    schematic_name=handle.identity.schematic_name,
+                    page_name=handle.identity.page_name,
+                    esch2_overlays=overlays,
+                )
+        except EdaCliError as exc:
+            console.print(f"[red]✗ {exc}[/red]")
+            raise typer.Exit(1) from exc
+
+    coverage_notes = _build_coverage_notes(
+        is_local_eprj3=is_local_eprj3,
+        l1_metadata_loaded=l1_loaded,
+        other_schematics=other_schematics,
+        board_name=board_name,
+        schematic_name=ir.schematic_name,
+        pages_scanned=pages_scanned,
+        no_page_switch=no_page_switch,
+        source_path=source_path,
+    )
+
+    pack = build_schematic_context(
+        ir,
+        board_name=board_name,
+        drc_report=drc,
+        overlaps=overlaps,
+        page_annotations=page_annotations,
+        component_pages=component_pages,
+        pages_scanned=pages_scanned,
+        other_schematics=other_schematics,
+        all_boards=all_boards,
+        is_local_eprj3=is_local_eprj3,
+        source_path=source_path,
+        l1_metadata_loaded=l1_loaded,
+        coverage_notes=coverage_notes,
+        page_uuid_to_name=page_uuid_map,
+    )
+    rendered_json = pack.model_dump_json(indent=2)
+
+    if out_file is not None:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(rendered_json, encoding="utf-8")
+
+    if as_json:
+        typer.echo(rendered_json)
+    else:
+        table = Table(title=f"SchGuard-AI 电路深度审查上下文包 · {ir.project_name or 'Schematic'}")
+        table.add_column("模块", style="cyan")
+        table.add_column("统计 / 内容", style="white")
+        board_prefix = f"{board_name} / " if board_name else ""
+        table.add_row("板子 / 原理图 / 图页", f"{board_prefix}{ir.schematic_name} ({', '.join(pages_scanned)})")
+        if other_schematics:
+            table.add_row("已跳过其他原理图", ", ".join(other_schematics))
+        table.add_row("电源/地轨数量", str(len(pack.power_rails)))
+        table.add_row("电源干路串联器件", str(len(pack.power_path_series_elements)))
+        table.add_row("有源/非阻容器件", str(len(pack.active_components)))
+        table.add_row("阻容连接表项", str(len(pack.passive_connections)))
+        table.add_row("单引脚悬空网", str(len(pack.single_pin_nets)))
+        table.add_row("页内文本注释页数", str(len(pack.page_annotations)))
+        table.add_row("本地自动发现手册", str(len(pack.local_datasheets)))
+        table.add_row("JSON 紧凑体积", f"{len(rendered_json.encode('utf-8')) / 1024:.1f} KB")
+        console.print(table)
+        if out_file is not None:
+            console.print(f"[green]✓ 上下文包已写入：{out_file}[/green]")
+        else:
+            console.print("[dim]提示：添加 `--json` 或 `--out context.json` 导出完整拓扑包供深度电路审查。[/dim]")
 
 
 def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path) -> None:

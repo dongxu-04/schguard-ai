@@ -14,6 +14,7 @@ from .units import (
     is_signal_like_net,
     normalize_footprint,
     parse_capacitance_farads,
+    parse_current_amps,
     parse_dielectric_rank,
     parse_power_watts,
     parse_resistance_ohms,
@@ -32,6 +33,14 @@ _DIODE_DES_RE = re.compile(r"^(?:D|TVS|ESD|ZD|CR)(?:\d+|_)")
 _TRANSISTOR_DES_RE = re.compile(r"^(?:Q|M)(?:\d+|_)")
 _IC_DES_RE = re.compile(r"^(?:U|IC|REG|MCU)(?:\d+|_)")
 _NON_GENERIC_DES_RE = re.compile(r"^(?:RT|RV|RN|RY|RL|CLK|CP|LS|LCD|Y|X|SW|KEY|BT|BAT|F|FB)\d+")
+_FUSE_CURRENT_LABEL_RE = re.compile(
+    r"(?:保持电流(?:\([^)]*\))?|Ihold|Hold\s*Current|额定电流)\s*[:：=]?\s*([0-9]+(?:\.[0-9]+)?\s*(?:uA|μA|µA|mA|A))",
+    re.IGNORECASE,
+)
+_GENERAL_CURRENT_LABEL_RE = re.compile(
+    r"(?:触点电流|额定电流(?:\s*-\s*电源)?|连续负载电流|连续漏极电流(?:\([^)]*\))?|整流电流|输出电流|最大充电电流|Current\s*Rating|Contact\s*Current)\s*[:：=]?\s*([0-9]+(?:\.[0-9]+)?\s*(?:uA|μA|µA|mA|A))",
+    re.IGNORECASE,
+)
 
 
 class Severity(str, Enum):
@@ -121,6 +130,37 @@ class ComponentIR(BaseModel):
             or parse_power_watts(self.raw_props.get("Power(Watts)"))
             or parse_power_watts(self.description)
         )
+
+    @property
+    def current_rating_a(self) -> float | None:
+        """Rated continuous/contact/hold current in Amperes from LCSC properties or description."""
+        for key in (
+            "Hold Current",
+            "Current - Hold",
+            "Contact Current",
+            "Current Rating",
+            "Current - Rating",
+            "Continuous Current",
+            "Current - Output",
+            "Current - Max",
+        ):
+            val = parse_current_amps(self.raw_props.get(key))
+            if val is not None:
+                return val
+
+        desc = str(self.description or "")
+        des_upper = self.designator.strip().upper()
+        is_fuse = (des_upper.startswith("F") and not des_upper.startswith("FB")) or any(
+            k in desc.lower() for k in ("保险丝", "fuse", "ihold", "保持电流")
+        )
+        if is_fuse:
+            m_fuse = _FUSE_CURRENT_LABEL_RE.search(desc)
+            if m_fuse:
+                return parse_current_amps(m_fuse.group(1))
+        m_gen = _GENERAL_CURRENT_LABEL_RE.search(desc)
+        if m_gen:
+            return parse_current_amps(m_gen.group(1))
+        return parse_current_amps(desc)
 
     @property
     def dielectric_rank(self) -> tuple[str, int] | None:
@@ -435,14 +475,20 @@ class AuditReport(BaseModel):
 
     project_id: str = ""
     project_name: str = ""
+    board_name: str = ""
     schematic_name: str = "Schematic1"
     page_name: str = "P1"
+    pages_scanned: list[str] = Field(default_factory=list)
+    other_schematics_in_project: list[str] = Field(default_factory=list)
+    l1_metadata_loaded: bool = False
+    coverage_notes: list[str] = Field(default_factory=list)
     component_count: int = 0
     net_count: int = 0
     locked_components: list[str] = Field(default_factory=list)
     locked_nets: list[str] = Field(default_factory=list)
     drc_errors: int = 0
     drc_warnings: int = 0
+    drc_summary: dict[str, Any] = Field(default_factory=dict)
     overlap_count: int = 0
     findings: list[Finding] = Field(default_factory=list)
 

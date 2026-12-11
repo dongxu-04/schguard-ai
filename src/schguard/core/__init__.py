@@ -1,5 +1,10 @@
 """Core schematic intermediate representation, knowledge pyramid, parser, and deterministic audit rules."""
 
+from .context import (
+    SchematicContextPack,
+    build_schematic_context,
+    discover_nearby_datasheets,
+)
 from .ir import (
     AuditReport,
     ComponentIR,
@@ -29,11 +34,14 @@ __all__ = [
     "NetIR",
     "NetPinRef",
     "PinConnection",
+    "SchematicContextPack",
     "SchematicIR",
     "Severity",
     "SpecEvidence",
     "build_ir_from_eprj3_offline",
     "build_ir_from_netlist",
+    "build_schematic_context",
+    "discover_nearby_datasheets",
     "load_esch2_overlays",
     "parse_esch2_components",
 ]

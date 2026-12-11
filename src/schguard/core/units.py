@@ -55,6 +55,7 @@ _VOLT_RANGE_RE = re.compile(
 )
 _POWER_FRAC_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)\s*/\s*(\d+)\s*W\b", re.IGNORECASE)
 _POWER_STD_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(mW|W)\b", re.IGNORECASE)
+_CURRENT_STD_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(uA|μA|µA|mA|A)(?![A-Za-z0-9])")
 
 _VOLT_SHORTHAND_RE = re.compile(r"(?:^|[^A-Za-z0-9])(\d+)V(\d+)(?:[^A-Za-z0-9]|$)", re.IGNORECASE)
 _VOLT_DECIMAL_RE = re.compile(r"(?:^|[^A-Za-z0-9])(\d+(?:\.\d+)?)V(?:[^A-Za-z0-9]|$)", re.IGNORECASE)
@@ -265,6 +266,22 @@ def parse_power_watts(text: str | None) -> float | None:
         val = float(m_std.group(1))
         return val * 1e-3 if m_std.group(2).lower() == "mw" else val
     return None
+
+
+def parse_current_amps(text: str | None) -> float | None:
+    """Parse rated current like '50mA', '1.5A', '500uA', '50mA@30VDC' into Amperes."""
+    if not text:
+        return None
+    m = _CURRENT_STD_RE.search(str(text))
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    if unit in {"uA", "μA", "µA"}:
+        return val * 1e-6
+    if unit == "mA":
+        return val * 1e-3
+    return val
 
 
 def parse_dielectric_rank(text: str | None) -> tuple[str, int] | None:

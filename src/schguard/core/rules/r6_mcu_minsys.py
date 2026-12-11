@@ -9,6 +9,7 @@ from schguard.core.units import is_ground_net
 _MCU_FAMILIES = ("ESP32-C3", "ESP32-S3", "ESP32-S2", "ESP32", "ESP8266", "STM32", "GD32", "RP2040", "NRF52", "CH32", "ATMEGA")
 _RESET_PIN_NAMES = {"EN", "NRST", "NRESET", "RESET", "RST", "CHIP_PU", "CHIP_EN", "RUN"}
 _DEFAULT_BOOT_PIN_NAMES = {"BOOT0", "BOOT", "IO0", "GPIO0", "BOOT_SEL"}
+_AUX_POWER_PIN_NAMES = {"VBAT", "VDDA", "VSSA", "AVCC", "AVDD", "AVSS", "VREF+", "VREF-", "VDDIO", "VDD_IO"}
 
 
 def _identify_mcu_family(comp: ComponentIR) -> str | None:
@@ -168,6 +169,66 @@ def check_r6_mcu_minsys(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = 
                         net_names=[bnet_name] if bnet_name else [],
                         evidence={"mcu": comp.designator, "family": fam_label, "pin": bpin.name, "net": bnet_name},
                         auto_fixable=False,
+                    )
+                )
+
+        # --- 3. Floating auxiliary power / analog reference pins (VBAT, VDDA, VSSA, VREF+, etc.) ---
+        aux_pins = [p for p in comp.pins.values() if p.name.strip().upper() in _AUX_POWER_PIN_NAMES]
+        for apin in aux_pins:
+            anet_name = apin.net
+            anet = ir.nets.get(anet_name) if anet_name else None
+            is_floating = (not anet_name) or (anet is not None and len(anet.pins) <= 1)
+            if is_floating:
+                pin_upper = apin.name.strip().upper()
+                rail_name, _ = ir.preferred_power_rail(comp, fallback_voltage=3.3)
+                if pin_upper == "VBAT":
+                    detail_hint = (
+                        f"例如 STM32/GD32 数据手册（ST AN2586）明确要求：即使不使用外部纽扣电池，"
+                        f"VBAT 也必须连接至 {rail_name}（并建议就近加 100nF 去耦），悬空会导致备份域/RTC 异常甚至上电异常。"
+                    )
+                    fix_reason = f"将 {comp.designator}.{apin.name} 接至 {rail_name} 或外部备份电池（加防倒灌二极管/100nF 去耦）。"
+                elif pin_upper in {"VSSA", "AVSS", "VREF-"}:
+                    detail_hint = (
+                        f"模拟地/负参考引脚 {apin.name} 悬空将导致片内 ADC/模拟外设无参考回路或损坏。"
+                    )
+                    fix_reason = f"将 {comp.designator}.{apin.name} 接至 {gnd_net}/模拟地。"
+                else:
+                    detail_hint = (
+                        f"辅助供电/模拟参考引脚 {apin.name} 悬空会导致 ADC、PLL、复位移位或 IO 域供电异常，违反芯片上电规范。"
+                    )
+                    fix_reason = f"将 {comp.designator}.{apin.name} 接至对应供电轨 {rail_name} 并就近放置 100nF 去耦电容。"
+
+                net_desc = f"单引脚悬空网络 {anet_name}" if anet_name else "未连接任何网络"
+                findings.append(
+                    Finding(
+                        rule_id="R6_MCU_AUX_POWER_FLOATING",
+                        rule_group="R6_MCU",
+                        severity=Severity.ERROR,
+                        title=f"MCU {comp.designator} ({fam_label}) 辅助供电/参考脚 {apin.name} 悬空 ({net_desc})",
+                        description=(
+                            f"MCU {comp.designator} 的电源/参考引脚 {apin.name}（Pin {apin.number}）当前处于{net_desc}状态。"
+                            f"{detail_hint}"
+                        ),
+                        component_designators=[comp.designator],
+                        net_names=[anet_name] if anet_name else [],
+                        evidence={
+                            "mcu": comp.designator,
+                            "family": fam_label,
+                            "pin_number": apin.number,
+                            "pin_name": apin.name,
+                            "net": anet_name,
+                            "net_pin_count": len(anet.pins) if anet is not None else 0,
+                        },
+                        auto_fixable=False,
+                        blocked_reason="补接 MCU 辅助供电/参考轨涉及电源域拓扑连接，已拦截自动修改，请人工确认并连线。",
+                        suggested_actions=[
+                            EcoActionHint(
+                                action_type="manual_tradeoff",
+                                target_designator=comp.designator,
+                                target_net=anet_name or rail_name,
+                                reason=fix_reason,
+                            )
+                        ],
                     )
                 )
 

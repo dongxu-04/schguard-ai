@@ -49,6 +49,7 @@ class ProjectIdentity(BaseModel):
     page_name: str
     page_uuid: str = ""
     schematic_uuid: str = ""
+    board_name: str = ""
 
 
 class ActiveSessionInfo(BaseModel):
@@ -81,13 +82,27 @@ class SessionHandle(BaseModel):
     session_id: str
     project_index: Path | None = None
     project_dir: Path | None = None
+    source_path: Path | None = None
     project_name: str = ""
     headless: bool = True
     owned_by_cli: bool = True
     origin: Literal["user", "cli", "unknown"] = "cli"
     window_title: str = ""
+    original_doc_uuid: str = ""
     identity: ProjectIdentity
     pages: list[PageIdentity] = Field(default_factory=list)
+    all_boards: list[str] = Field(default_factory=list)
+    all_schematics: list[str] = Field(default_factory=list)
+
+    @property
+    def other_schematics(self) -> list[str]:
+        """Return schematic names in the project other than the currently active schematic."""
+        cur = self.identity.schematic_name
+        return [name for name in self.all_schematics if name and name != cur]
+
+    @property
+    def page_uuid_map(self) -> dict[str, str]:
+        return {p.page_uuid: p.page_name for p in self.pages if p.page_uuid}
 
     @property
     def is_local_eprj3(self) -> bool:
@@ -168,6 +183,14 @@ class DrcViolation(BaseModel):
         return (self.type.lower(), self.rule.strip(), self.message.strip())
 
 
+_NOISE_DRC_RULES = frozenset({
+    "NETOBJECTONGRID",
+    "OBJECTONGRID",
+    "OFFGRID",
+    "TEXTONGRID",
+})
+
+
 class DrcReport(BaseModel):
     """Structured result from eda.sch_Drc.check(true, false, true)."""
 
@@ -187,6 +210,77 @@ class DrcReport(BaseModel):
 
     def error_violations(self) -> list[DrcViolation]:
         return [v for v in self.violations if v.type.lower() in {"error", "fatalerror"}]
+
+    def summary_by_rule(
+        self,
+        *,
+        max_detail_per_rule: int = 25,
+        page_uuid_to_name: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Group DRC violations by rule, preserving errors and high-signal warnings while collapsing grid noise."""
+        page_map = page_uuid_to_name or {}
+        counts_by_rule: dict[str, int] = {}
+        collapsed_noise_rules: dict[str, int] = {}
+        errors: list[dict[str, Any]] = []
+        actionable_warnings: dict[str, list[dict[str, Any]]] = {}
+        truncated_warnings: dict[str, int] = {}
+
+        def _compact_violation(v: DrcViolation) -> dict[str, Any]:
+            prims: list[dict[str, Any]] = []
+            for p in v.primitives[:6]:
+                if not isinstance(p, dict):
+                    continue
+                entry: dict[str, Any] = {}
+                for k in ("name", "designator", "net", "pinName", "primitiveId"):
+                    val = p.get(k)
+                    if val is not None and str(val).strip():
+                        entry[k] = str(val)
+                sheet = str(p.get("sheet") or "").strip()
+                if sheet:
+                    entry["page"] = page_map.get(sheet, sheet)
+                if entry:
+                    prims.append(entry)
+            item: dict[str, Any] = {
+                "type": v.type,
+                "rule": v.rule,
+            }
+            if v.message.strip():
+                item["message"] = v.message.strip()
+            if prims:
+                item["primitives"] = prims
+            return item
+
+        for v in self.violations:
+            rule = (v.rule or "UNKNOWN").strip() or "UNKNOWN"
+            rule_upper = rule.upper()
+            counts_by_rule[rule] = counts_by_rule.get(rule, 0) + 1
+
+            v_type = v.type.lower()
+            if v_type in {"error", "fatalerror"}:
+                errors.append(_compact_violation(v))
+            elif rule_upper in _NOISE_DRC_RULES:
+                collapsed_noise_rules[rule] = collapsed_noise_rules.get(rule, 0) + 1
+            else:
+                bucket = actionable_warnings.setdefault(rule, [])
+                if len(bucket) < max_detail_per_rule:
+                    bucket.append(_compact_violation(v))
+                else:
+                    truncated_warnings[rule] = truncated_warnings.get(rule, 0) + 1
+
+        summary: dict[str, Any] = {
+            "total": len(self.violations),
+            "fatal_count": self.fatal_count,
+            "error_count": self.error_count,
+            "warn_count": self.warn_count,
+            "counts_by_rule": counts_by_rule,
+            "errors": errors,
+            "actionable_warnings": actionable_warnings,
+        }
+        if collapsed_noise_rules:
+            summary["collapsed_noise_rules"] = collapsed_noise_rules
+        if truncated_warnings:
+            summary["truncated_warnings"] = truncated_warnings
+        return summary
 
 
 class OverlapReport(BaseModel):

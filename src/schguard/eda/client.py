@@ -303,18 +303,29 @@ class EdaClient:
         *,
         session_id: str | None = None,
         project_path: Path | None = None,
+        board_name: str | None = None,
+        all_schematics: bool = False,
         ready_timeout_s: float = 15.0,
     ) -> SessionHandle:
-        """Attach to an already-open JLCEDA Pro GUI/CLI window without closing it on exit."""
+        """Attach to an already-open JLCEDA Pro GUI/CLI window without closing it on exit.
+
+        By default scopes `handle.pages` strictly to the active board's schematic pages (or the
+        explicitly requested `--board`), isolating other boards and legacy schematics in the same
+        project. Set `all_schematics=True` to include every schematic in the project.
+        """
         target = self.resolve_attach_session(session_id=session_id, project_path=project_path)
         init_js = r"""
 const maxPolls = Number(__CLI__.args.maxPolls || 20);
+const requestedBoard = String(__CLI__.args.boardName || '').trim();
+const allSchematicsFlag = Boolean(__CLI__.args.allSchematics);
 let pinfo = null;
 let schs = [];
+let allBoards = [];
+let curBoard = null;
 for (let i = 0; i < maxPolls; i++) {
   try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
   try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
-  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && Array.isArray(schs[0].page) && schs[0].page.length > 0) {
+  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && schs.some(s => Array.isArray(s.page) && s.page.length > 0)) {
     break;
   }
   await new Promise(r => setTimeout(r, 300));
@@ -322,12 +333,35 @@ for (let i = 0; i < maxPolls; i++) {
 if (!pinfo || !pinfo.uuid) {
   throw new Error('NO_OPEN_PROJECT: 当前窗口尚未打开工程，请先打开原理图工程后再执行 --attach');
 }
+try {
+  const b = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(b)) allBoards = b;
+} catch {}
+if (!allBoards.length && Array.isArray(pinfo.data)) {
+  allBoards = pinfo.data.filter(item => item && item.itemType === 'Board');
+}
+try { curBoard = await eda.dmt_Board.getCurrentBoardInfo(); } catch {}
+
+const schToBoard = {};
+const allBoardNames = [];
+for (const b of allBoards) {
+  const bName = String(b?.name || '').trim();
+  if (bName && !allBoardNames.includes(bName)) allBoardNames.push(bName);
+  const bSchUuid = b?.schematic?.uuid;
+  if (bSchUuid && bName) schToBoard[bSchUuid] = bName;
+}
+
+const allSchNames = [];
 const allPages = [];
 for (const s of (schs || [])) {
+  const sName = String(s?.name || '').trim();
+  if (sName && !allSchNames.includes(sName)) allSchNames.push(sName);
+  const bName = String(s?.parentBoardName || schToBoard[s?.uuid] || '').trim();
   for (const p of (s.page || [])) {
     allPages.push({
       schematicUuid: s.uuid,
       schematicName: s.name,
+      boardName: bName,
       pageUuid: p.uuid,
       pageName: p.name,
     });
@@ -336,44 +370,136 @@ for (const s of (schs || [])) {
 if (!allPages.length) {
   throw new Error('NO_SCHEMATIC_PAGE: 当前打开的工程中未找到原理图图页');
 }
+
 let curDoc = null;
 try { curDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo(); } catch {}
+const originalDocUuid = String(curDoc?.uuid || '');
+
 let activePage = null;
-if (curDoc && curDoc.uuid) {
-  activePage = allPages.find(p => p.pageUuid === curDoc.uuid) || null;
+let targetBoardName = '';
+
+if (requestedBoard) {
+  const reqLower = requestedBoard.toLowerCase();
+  const matchedBoard =
+    allBoards.find(b => String(b?.name || '').trim() === requestedBoard) ||
+    allBoards.find(b => String(b?.name || '').trim().toLowerCase() === reqLower) ||
+    null;
+  let targetSchUuid = '';
+  if (matchedBoard && matchedBoard.schematic && matchedBoard.schematic.uuid) {
+    targetSchUuid = matchedBoard.schematic.uuid;
+    targetBoardName = String(matchedBoard.name || '').trim();
+  } else {
+    const matchedSch =
+      (schs || []).find(s => String(s?.name || '').trim() === requestedBoard) ||
+      (schs || []).find(s => String(s?.name || '').trim().toLowerCase() === reqLower) ||
+      null;
+    if (matchedSch) {
+      targetSchUuid = matchedSch.uuid;
+      targetBoardName = String(matchedSch.parentBoardName || schToBoard[matchedSch.uuid] || '').trim();
+    }
+  }
+  if (!targetSchUuid) {
+    throw new Error(
+      `BOARD_NOT_FOUND: 未找到目标板子或原理图 '${requestedBoard}'。可用板子: [${allBoardNames.join(', ')}]，原理图: [${allSchNames.join(', ')}]`
+    );
+  }
+  const boardPages = allPages.filter(p => p.schematicUuid === targetSchUuid);
+  if (!boardPages.length) {
+    throw new Error(`BOARD_NO_PAGES: 板子 '${requestedBoard}' 的原理图没有图页`);
+  }
+  activePage = boardPages.find(p => p.pageUuid === originalDocUuid) || boardPages[0];
+} else if (originalDocUuid) {
+  const matchedPage = allPages.find(p => p.pageUuid === originalDocUuid) || null;
+  if (matchedPage) {
+    activePage = matchedPage;
+    targetBoardName = matchedPage.boardName || (curBoard?.schematic?.uuid === matchedPage.schematicUuid ? String(curBoard?.name || '') : '');
+  }
 }
+
+if (!activePage && curBoard && curBoard.schematic && curBoard.schematic.uuid) {
+  const boardPages = allPages.filter(p => p.schematicUuid === curBoard.schematic.uuid);
+  if (boardPages.length) {
+    activePage = boardPages[0];
+    targetBoardName = String(curBoard.name || activePage.boardName || '').trim();
+  }
+}
+
 if (!activePage) {
   activePage = allPages[0];
+  targetBoardName = activePage.boardName || '';
+}
+
+if (activePage.pageUuid && activePage.pageUuid !== originalDocUuid) {
   const tabId = await eda.dmt_EditorControl.openDocument(activePage.pageUuid);
   if (tabId) {
     await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
   }
 }
+
+const scopedPages = allSchematicsFlag
+  ? allPages
+  : allPages.filter(p => p.schematicUuid === activePage.schematicUuid);
+
 return {
   projectId: pinfo.uuid,
   projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
+  boardName: targetBoardName,
   schematicUuid: activePage.schematicUuid,
   schematicName: activePage.schematicName,
   pageUuid: activePage.pageUuid,
   pageName: activePage.pageName,
-  pages: allPages,
+  originalDocUuid,
+  pages: scopedPages,
+  allBoards: allBoardNames,
+  allSchematics: allSchNames,
 };
 """
         meta = self.invoke_js(
             target.session_id,
             init_js,
-            args={"maxPolls": max(5, int(ready_timeout_s * 3))},
+            args={
+                "maxPolls": max(5, int(ready_timeout_s * 3)),
+                "boardName": board_name or "",
+                "allSchematics": all_schematics,
+            },
             timeout_ms=int(ready_timeout_s * 1000) + 30000,
         )
-        pages = [
-            PageIdentity(
-                schematic_uuid=str(p.get("schematicUuid") or ""),
-                schematic_name=str(p.get("schematicName") or meta["schematicName"]),
-                page_uuid=str(p.get("pageUuid") or ""),
-                page_name=str(p.get("pageName") or meta["pageName"]),
-            )
-            for p in (meta.get("pages") or [])
+        raw_pages = meta.get("pages") or []
+        active_sch_uuid = str(meta.get("schematicUuid") or "")
+        active_sch_name = str(meta.get("schematicName") or "")
+
+        resolved_all_schematics = [
+            str(x).strip() for x in (meta.get("allSchematics") or []) if str(x).strip()
         ]
+        if not resolved_all_schematics:
+            for p in raw_pages:
+                sn = str(p.get("schematicName") or "").strip()
+                if sn and sn not in resolved_all_schematics:
+                    resolved_all_schematics.append(sn)
+            if not resolved_all_schematics and active_sch_name:
+                resolved_all_schematics.append(active_sch_name)
+
+        resolved_all_boards = [
+            str(x).strip() for x in (meta.get("allBoards") or []) if str(x).strip()
+        ]
+
+        pages: list[PageIdentity] = []
+        for p in raw_pages:
+            p_sch_uuid = str(p.get("schematicUuid") or "")
+            p_sch_name = str(p.get("schematicName") or active_sch_name)
+            if not all_schematics:
+                if active_sch_uuid and p_sch_uuid and p_sch_uuid != active_sch_uuid:
+                    continue
+                if not active_sch_uuid and active_sch_name and p_sch_name != active_sch_name:
+                    continue
+            pages.append(
+                PageIdentity(
+                    schematic_uuid=p_sch_uuid,
+                    schematic_name=p_sch_name,
+                    page_uuid=str(p.get("pageUuid") or ""),
+                    page_name=str(p.get("pageName") or meta["pageName"]),
+                )
+            )
 
         idx_path: Path | None = None
         proj_dir: Path | None = None
@@ -391,19 +517,41 @@ return {
             session_id=target.session_id,
             project_index=idx_path,
             project_dir=proj_dir,
+            source_path=candidate_path,
             project_name=friendly_name,
             headless=target.headless,
             owned_by_cli=False,
             origin=target.origin,
             window_title=target.title,
+            original_doc_uuid=str(meta.get("originalDocUuid") or ""),
             identity=ProjectIdentity(
                 project_id=meta["projectId"],
-                schematic_uuid=meta["schematicUuid"],
-                schematic_name=meta["schematicName"],
+                schematic_uuid=active_sch_uuid,
+                schematic_name=active_sch_name,
                 page_uuid=meta["pageUuid"],
                 page_name=meta["pageName"],
+                board_name=str(meta.get("boardName") or ""),
             ),
             pages=pages,
+            all_boards=resolved_all_boards,
+            all_schematics=resolved_all_schematics,
+        )
+
+    def restore_document(self, handle: SessionHandle, doc_uuid: str) -> None:
+        """Restore a previously active schematic page or PCB tab inside an open window."""
+        if not doc_uuid:
+            return
+        self.invoke_js(
+            handle.session_id,
+            """
+const tabId = await eda.dmt_EditorControl.openDocument(__CLI__.args.docUuid);
+if (tabId) {
+  await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+}
+return { ok: true };
+""",
+            args={"docUuid": doc_uuid},
+            timeout_ms=45000,
         )
 
     @contextmanager
@@ -412,23 +560,36 @@ return {
         *,
         session_id: str | None = None,
         project_path: Path | None = None,
+        board_name: str | None = None,
+        all_schematics: bool = False,
         ready_timeout_s: float = 15.0,
     ) -> Iterator[SessionHandle]:
         """Attach to an already-open GUI/CLI window without EVER closing or destroying it."""
         handle = self.attach_session(
             session_id=session_id,
             project_path=project_path,
+            board_name=board_name,
+            all_schematics=all_schematics,
             ready_timeout_s=ready_timeout_s,
         )
-        yield handle
+        try:
+            yield handle
+        finally:
+            if handle.original_doc_uuid and handle.original_doc_uuid != handle.identity.page_uuid:
+                try:
+                    self.restore_document(handle, handle.original_doc_uuid)
+                except Exception:
+                    pass
 
     def open_project(
         self,
         project_path: Path,
         headless: bool = True,
         ready_timeout_s: float = 25.0,
+        board_name: str | None = None,
+        all_schematics: bool = False,
     ) -> SessionHandle:
-        """Open a local .eprj3 folder project, enumerate all schematic pages, and activate page 0."""
+        """Open a local .eprj3 folder project, resolve target board schematic pages, and activate page 0."""
         idx_path = resolve_project_index(project_path)
         res = self._run_cli(
             ["open", "--path", str(idx_path), "--headless", "true" if headless else "false"],
@@ -448,77 +609,172 @@ return {
         try:
             init_js = r"""
 const maxPolls = Number(__CLI__.args.maxPolls || 40);
+const requestedBoard = String(__CLI__.args.boardName || '').trim();
+const allSchematicsFlag = Boolean(__CLI__.args.allSchematics);
 let pinfo = null;
 let schs = [];
+let allBoards = [];
 for (let i = 0; i < maxPolls; i++) {
   try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
   try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
-  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && Array.isArray(schs[0].page) && schs[0].page.length > 0) {
+  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && schs.some(s => Array.isArray(s.page) && s.page.length > 0)) {
     break;
   }
   await new Promise(r => setTimeout(r, 500));
 }
-if (!pinfo || !pinfo.uuid || !Array.isArray(schs) || !schs.length || !schs[0].page?.length) {
+if (!pinfo || !pinfo.uuid || !Array.isArray(schs) || !schs.length || !schs.some(s => s.page?.length)) {
   throw new Error('PROJECT_TREE_TIMEOUT: schematic pages not ready');
 }
+try {
+  const b = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(b)) allBoards = b;
+} catch {}
+if (!allBoards.length && Array.isArray(pinfo.data)) {
+  allBoards = pinfo.data.filter(item => item && item.itemType === 'Board');
+}
+
+const schToBoard = {};
+const allBoardNames = [];
+for (const b of allBoards) {
+  const bName = String(b?.name || '').trim();
+  if (bName && !allBoardNames.includes(bName)) allBoardNames.push(bName);
+  const bSchUuid = b?.schematic?.uuid;
+  if (bSchUuid && bName) schToBoard[bSchUuid] = bName;
+}
+
+const allSchNames = [];
 const allPages = [];
 for (const s of schs) {
+  const sName = String(s?.name || '').trim();
+  if (sName && !allSchNames.includes(sName)) allSchNames.push(sName);
+  const bName = String(s?.parentBoardName || schToBoard[s?.uuid] || '').trim();
   for (const p of (s.page || [])) {
     allPages.push({
       schematicUuid: s.uuid,
       schematicName: s.name,
+      boardName: bName,
       pageUuid: p.uuid,
       pageName: p.name,
     });
   }
 }
-const sch = schs[0];
-const page = sch.page[0];
+
+let targetSch = null;
+let targetBoardName = '';
+if (requestedBoard) {
+  const reqLower = requestedBoard.toLowerCase();
+  const matchedBoard =
+    allBoards.find(b => String(b?.name || '').trim() === requestedBoard) ||
+    allBoards.find(b => String(b?.name || '').trim().toLowerCase() === reqLower) ||
+    null;
+  if (matchedBoard && matchedBoard.schematic && matchedBoard.schematic.uuid) {
+    targetSch = schs.find(s => s.uuid === matchedBoard.schematic.uuid) || null;
+    targetBoardName = String(matchedBoard.name || '').trim();
+  } else {
+    targetSch =
+      schs.find(s => String(s?.name || '').trim() === requestedBoard) ||
+      schs.find(s => String(s?.name || '').trim().toLowerCase() === reqLower) ||
+      null;
+    if (targetSch) {
+      targetBoardName = String(targetSch.parentBoardName || schToBoard[targetSch.uuid] || '').trim();
+    }
+  }
+  if (!targetSch || !targetSch.page?.length) {
+    throw new Error(
+      `BOARD_NOT_FOUND: 未找到目标板子或原理图 '${requestedBoard}'。可用板子: [${allBoardNames.join(', ')}]，原理图: [${allSchNames.join(', ')}]`
+    );
+  }
+} else {
+  targetSch = schs.find(s => Array.isArray(s.page) && s.page.length > 0) || schs[0];
+  targetBoardName = String(targetSch.parentBoardName || schToBoard[targetSch.uuid] || '').trim();
+}
+
+const page = targetSch.page[0];
 const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
 if (tabId) {
   await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
 }
+const scopedPages = allSchematicsFlag
+  ? allPages
+  : allPages.filter(p => p.schematicUuid === targetSch.uuid);
+
 return {
   projectId: pinfo.uuid,
   projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
-  schematicUuid: sch.uuid,
-  schematicName: sch.name,
+  boardName: targetBoardName,
+  schematicUuid: targetSch.uuid,
+  schematicName: targetSch.name,
   pageUuid: page.uuid,
   pageName: page.name,
-  pages: allPages,
+  pages: scopedPages,
+  allBoards: allBoardNames,
+  allSchematics: allSchNames,
 };
 """
             meta = self.invoke_js(
                 session_id,
                 init_js,
-                args={"maxPolls": max(10, int(ready_timeout_s * 2))},
+                args={
+                    "maxPolls": max(10, int(ready_timeout_s * 2)),
+                    "boardName": board_name or "",
+                    "allSchematics": all_schematics,
+                },
                 timeout_ms=int(ready_timeout_s * 1000) + 30000,
             )
-            pages = [
-                PageIdentity(
-                    schematic_uuid=str(p.get("schematicUuid") or ""),
-                    schematic_name=str(p.get("schematicName") or meta["schematicName"]),
-                    page_uuid=str(p.get("pageUuid") or ""),
-                    page_name=str(p.get("pageName") or meta["pageName"]),
-                )
-                for p in (meta.get("pages") or [])
+            raw_pages = meta.get("pages") or []
+            active_sch_uuid = str(meta.get("schematicUuid") or "")
+            active_sch_name = str(meta.get("schematicName") or "")
+            resolved_all_schematics = [
+                str(x).strip() for x in (meta.get("allSchematics") or []) if str(x).strip()
             ]
+            if not resolved_all_schematics:
+                for p in raw_pages:
+                    sn = str(p.get("schematicName") or "").strip()
+                    if sn and sn not in resolved_all_schematics:
+                        resolved_all_schematics.append(sn)
+                if not resolved_all_schematics and active_sch_name:
+                    resolved_all_schematics.append(active_sch_name)
+            resolved_all_boards = [
+                str(x).strip() for x in (meta.get("allBoards") or []) if str(x).strip()
+            ]
+
+            pages: list[PageIdentity] = []
+            for p in raw_pages:
+                p_sch_uuid = str(p.get("schematicUuid") or "")
+                p_sch_name = str(p.get("schematicName") or active_sch_name)
+                if not all_schematics:
+                    if active_sch_uuid and p_sch_uuid and p_sch_uuid != active_sch_uuid:
+                        continue
+                    if not active_sch_uuid and active_sch_name and p_sch_name != active_sch_name:
+                        continue
+                pages.append(
+                    PageIdentity(
+                        schematic_uuid=p_sch_uuid,
+                        schematic_name=p_sch_name,
+                        page_uuid=str(p.get("pageUuid") or ""),
+                        page_name=str(p.get("pageName") or meta["pageName"]),
+                    )
+                )
             return SessionHandle(
                 session_id=session_id,
                 project_index=idx_path,
                 project_dir=idx_path.parent,
+                source_path=idx_path,
                 project_name=str(meta.get("projectName") or idx_path.parent.name),
                 headless=headless,
                 owned_by_cli=True,
                 origin="cli",
                 identity=ProjectIdentity(
                     project_id=meta["projectId"],
-                    schematic_uuid=meta["schematicUuid"],
-                    schematic_name=meta["schematicName"],
+                    schematic_uuid=active_sch_uuid,
+                    schematic_name=active_sch_name,
                     page_uuid=meta["pageUuid"],
                     page_name=meta["pageName"],
+                    board_name=str(meta.get("boardName") or ""),
                 ),
                 pages=pages,
+                all_boards=resolved_all_boards,
+                all_schematics=resolved_all_schematics,
             )
         except Exception:
             self.close_session(session_id, destroy=True)
@@ -556,9 +812,21 @@ return { ok: true };
             pass
 
     @contextmanager
-    def session(self, project_path: Path, headless: bool = True) -> Iterator[SessionHandle]:
+    def session(
+        self,
+        project_path: Path,
+        headless: bool = True,
+        *,
+        board_name: str | None = None,
+        all_schematics: bool = False,
+    ) -> Iterator[SessionHandle]:
         """Context manager ensuring session cleanup even on exception."""
-        handle = self.open_project(project_path, headless=headless)
+        handle = self.open_project(
+            project_path,
+            headless=headless,
+            board_name=board_name,
+            all_schematics=all_schematics,
+        )
         try:
             yield handle
         finally:
@@ -667,51 +935,10 @@ return { pageUuid: restoreUuid, checkedCount, overlaps, uncheckedComponents };
             unchecked_components=raw.get("uncheckedComponents") or [],
         )
 
-    def collect_baseline(self, handle: SessionHandle) -> tuple[dict[str, Any], DrcReport, OverlapReport]:
-        """Collect netlist, verbose DRC, and overlap report (multi-page aware) in minimal CLI calls."""
-        multi_pages = [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in handle.pages]
-        raw = self.invoke_js(
-            handle.session_id,
-            """
-await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
-const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
-const drc = await eda.sch_Drc.check(true, false, true);
-const pages = __CLI__.args.pages || [];
-let overlaps = { pageUuid: '', checkedCount: 0, overlaps: [], uncheckedComponents: [] };
-if (pages.length <= 1) {
-  overlaps = (await eda.sch_Document.checkComponentOverlaps()) || overlaps;
-} else {
-  let prevUuid = '';
-  try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
-  for (const p of pages) {
-    if (p.pageUuid) {
-      const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
-      if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
-    }
-    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
-    const r = await eda.sch_Document.checkComponentOverlaps();
-    if (r) {
-      overlaps.checkedCount += Number(r.checkedCount || 0);
-      for (const o of (r.overlaps || [])) overlaps.overlaps.push({ ...o, pageName: p.pageName });
-      for (const u of (r.uncheckedComponents || [])) overlaps.uncheckedComponents.push(u);
-    }
-  }
-  const restoreUuid = prevUuid || pages[0]?.pageUuid || '';
-  if (restoreUuid) {
-    const t0 = await eda.dmt_EditorControl.openDocument(restoreUuid);
-    if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
-    overlaps.pageUuid = restoreUuid;
-  }
-}
-return { netlist, drc, overlaps };
-""",
-            args={"pages": multi_pages},
-            timeout_ms=90000,
-        )
-        nl_raw = raw.get("netlist")
-        netlist = json.loads(nl_raw) if isinstance(nl_raw, str) and nl_raw else (nl_raw or {})
+    @staticmethod
+    def _parse_drc_violations(raw_drc: Any) -> DrcReport:
         violations: list[DrcViolation] = []
-        for item in raw.get("drc") or []:
+        for item in raw_drc or []:
             if isinstance(item, dict):
                 violations.append(
                     DrcViolation(
@@ -723,6 +950,89 @@ return { netlist, drc, overlaps };
                 )
             else:
                 violations.append(DrcViolation(type="warn", message=str(item)))
+        return DrcReport(violations=violations)
+
+    @staticmethod
+    def _clean_page_annotations(raw_texts: Any) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw_texts or []:
+            text = str(item.get("content") if isinstance(item, dict) else item or "")
+            text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+            if not text:
+                continue
+            if len(text) == 1 and not text.isalnum():
+                continue
+            if text not in seen:
+                seen.add(text)
+                cleaned.append(text)
+        return cleaned
+
+    def collect_baseline(
+        self,
+        handle: SessionHandle,
+        *,
+        all_pages_overlaps: bool = True,
+    ) -> tuple[dict[str, Any], DrcReport, OverlapReport]:
+        """Collect netlist, verbose DRC, and overlap report (board-scoped) in minimal CLI calls."""
+        multi_pages = [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in handle.pages]
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
+const drc = await eda.sch_Drc.check(true, false, true);
+const pages = __CLI__.args.pages || [];
+const allPagesOverlaps = Boolean(__CLI__.args.allPagesOverlaps);
+const activePageName = String(__CLI__.args.activePageName || '');
+let overlaps = { pageUuid: '', checkedCount: 0, overlaps: [], uncheckedComponents: [] };
+if (!allPagesOverlaps || pages.length <= 1) {
+  const r = await eda.sch_Document.checkComponentOverlaps();
+  if (r) {
+    overlaps.pageUuid = String(r.pageUuid || '');
+    overlaps.checkedCount = Number(r.checkedCount || 0);
+    for (const o of (r.overlaps || [])) {
+      overlaps.overlaps.push(activePageName ? { ...o, pageName: activePageName } : o);
+    }
+    for (const u of (r.uncheckedComponents || [])) overlaps.uncheckedComponents.push(u);
+  }
+} else {
+  let prevUuid = '';
+  try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+  let curUuid = prevUuid;
+  for (const p of pages) {
+    if (p.pageUuid && p.pageUuid !== curUuid) {
+      const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
+      if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+      curUuid = p.pageUuid;
+    }
+    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+    const r = await eda.sch_Document.checkComponentOverlaps();
+    if (r) {
+      overlaps.checkedCount += Number(r.checkedCount || 0);
+      for (const o of (r.overlaps || [])) overlaps.overlaps.push({ ...o, pageName: p.pageName });
+      for (const u of (r.uncheckedComponents || [])) overlaps.uncheckedComponents.push(u);
+    }
+  }
+  const restoreUuid = prevUuid || pages[0]?.pageUuid || '';
+  if (restoreUuid && restoreUuid !== curUuid) {
+    const t0 = await eda.dmt_EditorControl.openDocument(restoreUuid);
+    if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+  }
+  overlaps.pageUuid = restoreUuid;
+}
+return { netlist, drc, overlaps };
+""",
+            args={
+                "pages": multi_pages,
+                "allPagesOverlaps": all_pages_overlaps,
+                "activePageName": handle.identity.page_name,
+            },
+            timeout_ms=90000,
+        )
+        nl_raw = raw.get("netlist")
+        netlist = json.loads(nl_raw) if isinstance(nl_raw, str) and nl_raw else (nl_raw or {})
+        drc_report = self._parse_drc_violations(raw.get("drc"))
         ov = raw.get("overlaps") or {}
         overlaps = OverlapReport(
             page_uuid=str(ov.get("pageUuid") or ""),
@@ -730,7 +1040,174 @@ return { netlist, drc, overlaps };
             overlaps=ov.get("overlaps") or [],
             unchecked_components=ov.get("uncheckedComponents") or [],
         )
-        return netlist, DrcReport(violations=violations), overlaps
+        return netlist, drc_report, overlaps
+
+    def collect_page_context(
+        self,
+        handle: SessionHandle,
+        *,
+        switch_pages: bool = True,
+    ) -> dict[str, Any]:
+        """Collect per-page text annotations and component-to-page mapping across scoped pages."""
+        target_pages = (
+            [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in handle.pages]
+            if (switch_pages and len(handle.pages) > 1)
+            else [{"pageUuid": handle.identity.page_uuid, "pageName": handle.identity.page_name}]
+        )
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+const pages = __CLI__.args.pages || [];
+const switchPages = Boolean(__CLI__.args.switchPages);
+let prevUuid = '';
+try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+let curUuid = prevUuid;
+const pageData = [];
+
+for (const p of pages) {
+  if (switchPages && p.pageUuid && p.pageUuid !== curUuid) {
+    const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
+    if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+    curUuid = p.pageUuid;
+  }
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+  let texts = [];
+  try {
+    const rawTexts = await eda.sch_PrimitiveText.getAll();
+    texts = (rawTexts || []).map(t => ({
+      content: t.getState_Content ? t.getState_Content() : (t.content || ''),
+    }));
+  } catch {}
+  let designators = [];
+  try {
+    const rawComps = await eda.sch_PrimitiveComponent.getAll();
+    designators = (rawComps || [])
+      .map(c => c.getState_Designator ? c.getState_Designator() : (c.designator || ''))
+      .filter(d => d && String(d).trim().length > 0);
+  } catch {}
+  pageData.push({ pageName: p.pageName, pageUuid: p.pageUuid, texts, designators });
+}
+
+if (switchPages && prevUuid && prevUuid !== curUuid) {
+  const t0 = await eda.dmt_EditorControl.openDocument(prevUuid);
+  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+}
+return { pages: pageData };
+""",
+            args={"pages": target_pages, "switchPages": switch_pages},
+            timeout_ms=90000,
+        )
+        page_annotations: dict[str, list[str]] = {}
+        component_pages: dict[str, str] = {}
+        for pg in (raw or {}).get("pages") or []:
+            pname = str(pg.get("pageName") or "").strip() or handle.identity.page_name
+            texts = self._clean_page_annotations(pg.get("texts"))
+            if texts:
+                page_annotations[pname] = texts
+            for des in pg.get("designators") or []:
+                d_str = str(des).strip()
+                if d_str and d_str not in component_pages:
+                    component_pages[d_str] = pname
+        return {
+            "page_annotations": page_annotations,
+            "component_pages": component_pages,
+        }
+
+    def collect_context_bundle(
+        self,
+        handle: SessionHandle,
+        *,
+        switch_pages: bool = True,
+    ) -> tuple[dict[str, Any], DrcReport, OverlapReport, dict[str, Any]]:
+        """Collect netlist, DRC, overlaps, page annotations, and component pages in a single pass."""
+        pages_payload = (
+            [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in handle.pages]
+            if (switch_pages and len(handle.pages) > 1)
+            else [{"pageUuid": handle.identity.page_uuid, "pageName": handle.identity.page_name}]
+        )
+        raw = self.invoke_js(
+            handle.session_id,
+            """
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
+const drc = await eda.sch_Drc.check(true, false, true);
+const pages = __CLI__.args.pages || [];
+const switchPages = Boolean(__CLI__.args.switchPages);
+let prevUuid = '';
+try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+let curUuid = prevUuid;
+const overlaps = { pageUuid: prevUuid, checkedCount: 0, overlaps: [], uncheckedComponents: [] };
+const pageData = [];
+
+for (const p of pages) {
+  if (switchPages && p.pageUuid && p.pageUuid !== curUuid) {
+    const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
+    if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+    curUuid = p.pageUuid;
+  }
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+  const r = await eda.sch_Document.checkComponentOverlaps();
+  if (r) {
+    overlaps.checkedCount += Number(r.checkedCount || 0);
+    for (const o of (r.overlaps || [])) overlaps.overlaps.push({ ...o, pageName: p.pageName });
+    for (const u of (r.uncheckedComponents || [])) overlaps.uncheckedComponents.push(u);
+  }
+  let texts = [];
+  try {
+    const rawTexts = await eda.sch_PrimitiveText.getAll();
+    texts = (rawTexts || []).map(t => ({
+      content: t.getState_Content ? t.getState_Content() : (t.content || ''),
+    }));
+  } catch {}
+  let designators = [];
+  try {
+    const rawComps = await eda.sch_PrimitiveComponent.getAll();
+    designators = (rawComps || [])
+      .map(c => c.getState_Designator ? c.getState_Designator() : (c.designator || ''))
+      .filter(d => d && String(d).trim().length > 0);
+  } catch {}
+  pageData.push({ pageName: p.pageName, pageUuid: p.pageUuid, texts, designators });
+}
+
+if (switchPages && prevUuid && prevUuid !== curUuid) {
+  const t0 = await eda.dmt_EditorControl.openDocument(prevUuid);
+  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+}
+return { netlist, drc, overlaps, pageData };
+""",
+            args={"pages": pages_payload, "switchPages": switch_pages},
+            timeout_ms=90000,
+        )
+        nl_raw = raw.get("netlist")
+        netlist = json.loads(nl_raw) if isinstance(nl_raw, str) and nl_raw else (nl_raw or {})
+        drc_report = self._parse_drc_violations(raw.get("drc"))
+        ov = raw.get("overlaps") or {}
+        overlaps = OverlapReport(
+            page_uuid=str(ov.get("pageUuid") or ""),
+            checked_count=int(ov.get("checkedCount") or 0),
+            overlaps=ov.get("overlaps") or [],
+            unchecked_components=ov.get("uncheckedComponents") or [],
+        )
+        page_annotations: dict[str, list[str]] = {}
+        component_pages: dict[str, str] = {}
+        for pg in raw.get("pageData") or []:
+            pname = str(pg.get("pageName") or "").strip() or handle.identity.page_name
+            texts = self._clean_page_annotations(pg.get("texts"))
+            if texts:
+                page_annotations[pname] = texts
+            for des in pg.get("designators") or []:
+                d_str = str(des).strip()
+                if d_str and d_str not in component_pages:
+                    component_pages[d_str] = pname
+        return (
+            netlist,
+            drc_report,
+            overlaps,
+            {
+                "page_annotations": page_annotations,
+                "component_pages": component_pages,
+            },
+        )
 
     def get_component(
         self,

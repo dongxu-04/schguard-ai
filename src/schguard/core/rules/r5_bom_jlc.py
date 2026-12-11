@@ -9,6 +9,12 @@ from schguard.core.knowledge import ChipKnowledgeStore
 from schguard.core.units import format_ohms
 
 _COMMON_SMD_FOOTPRINTS = {"0402", "0603", "0805", "1206"}
+_STANDARD_SMD_POWER_W: dict[str, float] = {
+    "0402": 0.0625,
+    "0603": 0.1,
+    "0805": 0.125,
+    "1206": 0.25,
+}
 _NON_BOM_PAD_RE = re.compile(
     r"(?:TEST[\s_-]*POINT|TEST[\s_-]*PAD|TESTPOINT|TESTPAD|测试点|FIDUCIAL|MARK点|MOUNTING[\s_-]*HOLE|定位孔|安装孔|\bLOGO\b)",
     re.IGNORECASE,
@@ -39,11 +45,67 @@ def _precision_protection_reason(comp: ComponentIR) -> str | None:
         return f"高精度容差约束 ({comp.tolerance or f'±{comp.tolerance_pct}%'} <= 0.5%)"
     if comp.tempco_ppm is not None and comp.tempco_ppm <= 25.0:
         return f"低温漂约束 ({comp.tempco or f'±{comp.tempco_ppm:g}ppm'} <= 25ppm/℃)"
+    if comp.category == "resistor":
+        if comp.resistance_ohms is not None and 0.0 < comp.resistance_ohms <= 1.0:
+            return f"低阻值采样/分流电阻保护 ({format_ohms(comp.resistance_ohms)} <= 1Ω)"
+        fp = comp.normalized_footprint
+        std_w = _STANDARD_SMD_POWER_W.get(fp)
+        if std_w is not None and comp.power_rating_w is not None and comp.power_rating_w > std_w * 1.25:
+            return (
+                f"超封装常规功率约束 ({fp} {comp.power_rating_w * 1000:g}mW > "
+                f"标准 {std_w * 1000:g}mW)"
+            )
     text = f"{comp.name} {comp.mpn} {comp.description} {comp.value}".upper()
     for kw in _SPECIALTY_KEYWORDS:
         if kw.upper() in text:
             return f"特种/精密规格关键字命中 ({kw})"
     return None
+
+
+def _find_board_basic_reuse(comp: ComponentIR, board_basics: list[ComponentIR]) -> ComponentIR | None:
+    """Find an existing non-degrading JLCPCB Basic Part already used on this board to consolidate feeders."""
+    fp = comp.normalized_footprint
+    if not fp:
+        return None
+    target_val = comp.resistance_ohms if comp.category == "resistor" else comp.capacitance_farads
+    if target_val is None or target_val <= 0:
+        return None
+
+    c_tol = comp.tolerance_pct
+    c_volt = comp.voltage_rating_v
+    c_pwr = comp.power_rating_w
+    c_diel = comp.dielectric_rank[1] if comp.dielectric_rank else None
+
+    matches: list[ComponentIR] = []
+    for cand in board_basics:
+        if cand.category != comp.category or cand.normalized_footprint != fp:
+            continue
+        if cand.lcsc_id == comp.lcsc_id:
+            continue
+        cand_val = cand.resistance_ohms if cand.category == "resistor" else cand.capacitance_farads
+        if cand_val is None or cand_val <= 0:
+            continue
+        if abs(cand_val - target_val) / target_val > 0.02:
+            continue
+        # Fail-closed non-degradation checks when specs are known on both sides
+        if c_tol is not None and cand.tolerance_pct is not None and cand.tolerance_pct > c_tol + 1e-6:
+            continue
+        if c_volt is not None and cand.voltage_rating_v is not None and cand.voltage_rating_v < c_volt - 1e-6:
+            continue
+        if c_pwr is not None and cand.power_rating_w is not None and cand.power_rating_w < c_pwr - 1e-6:
+            continue
+        if c_diel is not None and cand.dielectric_rank is not None and cand.dielectric_rank[1] < c_diel:
+            continue
+        matches.append(cand)
+
+    if not matches:
+        return None
+    # Prefer the Basic LCSC part used most frequently on this board
+    counts: dict[str, int] = {}
+    for m in matches:
+        counts[m.lcsc_id] = counts.get(m.lcsc_id, 0) + 1
+    matches.sort(key=lambda m: (-counts[m.lcsc_id], m.lcsc_id, m.designator))
+    return matches[0]
 
 
 def _is_non_bom_mechanical_or_pad(comp: ComponentIR) -> bool:
@@ -61,6 +123,15 @@ def check_r5_bom_jlc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = Non
     del knowledge
     findings: list[Finding] = []
     seen_extended_lcsc: set[str] = set()
+    board_basics = [
+        c
+        for c in ir.components
+        if c.add_into_bom
+        and c.is_basic_part
+        and c.lcsc_id
+        and c.category in {"resistor", "capacitor"}
+        and c.is_two_pin
+    ]
 
     for comp in ir.components:
         if not comp.add_into_bom:
@@ -158,6 +229,50 @@ def check_r5_bom_jlc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = Non
         )
         search_wd = f"{val_label} {fp} basic".strip()
         diel = comp.dielectric_rank
+        reuse_part = _find_board_basic_reuse(comp, board_basics)
+
+        evidence_dict: dict[str, object] = {
+            "designator": comp.designator,
+            "lcsc_id": comp.lcsc_id,
+            "category": comp.category,
+            "value": val_label,
+            "footprint": fp,
+            "tolerance_pct": comp.tolerance_pct,
+            "voltage_rating_v": comp.voltage_rating_v,
+            "power_rating_w": comp.power_rating_w,
+            "dielectric": diel[0] if diel else "",
+            "connected_nets": comp_nets,
+            "estimated_smt_fee_saved_cny": est_fee_saved,
+        }
+        action_params: dict[str, object] = {
+            "search_wd": search_wd,
+            "category": comp.category,
+            "footprint": fp,
+            "ohms": comp.resistance_ohms,
+            "farads": comp.capacitance_farads,
+            "min_tolerance_pct": comp.tolerance_pct,
+            "min_voltage_v": comp.voltage_rating_v,
+            "min_power_w": comp.power_rating_w,
+            "min_dielectric_rank": diel[1] if diel else None,
+            "connected_nets": comp_nets,
+        }
+        reuse_note = ""
+        action_reason = f"检索 {search_wd} 电气不降级基础库物料并原地 replace {comp.designator}。"
+        if reuse_part is not None:
+            evidence_dict["preferred_lcsc"] = reuse_part.lcsc_id
+            evidence_dict["reuses_existing_board_part"] = True
+            evidence_dict["reused_from_designator"] = reuse_part.designator
+            action_params["preferred_lcsc"] = reuse_part.lcsc_id
+            action_params["reuses_existing_board_part"] = True
+            reuse_note = (
+                f" 检测到本板已使用同规格基础库料号 {reuse_part.lcsc_id}（如 {reuse_part.designator}），"
+                "建议优先合并复用以减少贴片飞达种类。"
+            )
+            action_reason = (
+                f"优先复用本板已有基础库料号 {reuse_part.lcsc_id}（见 {reuse_part.designator}）"
+                f"原地 replace {comp.designator}。"
+            )
+
         findings.append(
             Finding(
                 rule_id="R5_BOM_EXTENDED_TO_BASIC",
@@ -167,40 +282,18 @@ def check_r5_bom_jlc(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = Non
                 description=(
                     f"{comp.designator} 当前为常规封装 {fp} 的扩展库通用{'电阻' if comp.category == 'resistor' else '电容'}，"
                     "在不降低阻容值、封装、精度、耐压、功率与介质规格前提下可原地替换为嘉立创基础库（Basic Part），节省 SMT 扩展库换料费。"
+                    f"{reuse_note}"
                 ),
                 component_designators=[comp.designator],
                 net_names=comp_nets,
-                evidence={
-                    "designator": comp.designator,
-                    "lcsc_id": comp.lcsc_id,
-                    "category": comp.category,
-                    "value": val_label,
-                    "footprint": fp,
-                    "tolerance_pct": comp.tolerance_pct,
-                    "voltage_rating_v": comp.voltage_rating_v,
-                    "power_rating_w": comp.power_rating_w,
-                    "dielectric": diel[0] if diel else "",
-                    "connected_nets": comp_nets,
-                    "estimated_smt_fee_saved_cny": est_fee_saved,
-                },
+                evidence=evidence_dict,
                 auto_fixable=True,
                 suggested_actions=[
                     EcoActionHint(
                         action_type="replace_component",
                         target_designator=comp.designator,
-                        params={
-                            "search_wd": search_wd,
-                            "category": comp.category,
-                            "footprint": fp,
-                            "ohms": comp.resistance_ohms,
-                            "farads": comp.capacitance_farads,
-                            "min_tolerance_pct": comp.tolerance_pct,
-                            "min_voltage_v": comp.voltage_rating_v,
-                            "min_power_w": comp.power_rating_w,
-                            "min_dielectric_rank": diel[1] if diel else None,
-                            "connected_nets": comp_nets,
-                        },
-                        reason=f"检索 {search_wd} 电气不降级基础库物料并原地 replace {comp.designator}。",
+                        params=action_params,
+                        reason=action_reason,
                     )
                 ],
             )

@@ -45,6 +45,28 @@ _POWER_IC_HINTS = (
 )
 _POWER_IN_PIN_NAMES = {"IN", "VIN", "VI", "VCC", "VBUS", "INPUT"}
 _DEDICATED_POWER_OUT_PIN_NAMES = {"VOUT", "VO", "BAT", "VBAT", "VREG", "VSYS", "LDO_OUT"}
+_SWITCHING_PIN_NAMES = {"SW", "LX", "SWC", "SWE", "SWITCH"}
+_SWITCHING_IC_HINTS = (
+    "MT3608",
+    "MC34063",
+    "SY80",
+    "SY81",
+    "MP1584",
+    "MP23",
+    "TPS54",
+    "TPS56",
+    "TPS62",
+    "TPS63",
+    "XL40",
+    "XL1509",
+    "LM2596",
+    "LM2576",
+    "BUCK",
+    "BOOST",
+    "升压",
+    "降压",
+)
+_MAIN_POWER_NET_HINTS = ("BAT", "VBAT", "VBUS", "VIN", "VSYS", "VCC", "5V", "12V", "24V")
 
 
 def _is_power_delivery_ic(comp: ComponentIR, store: ChipKnowledgeStore) -> bool:
@@ -85,21 +107,222 @@ def _find_similar_named_nets(ir: SchematicIR, target_net: str) -> list[str]:
     return matches[:3]
 
 
-def _has_decoupling_cap(ir: SchematicIR, rail_net_name: str) -> bool:
+def _ground_caps_on_rail(ir: SchematicIR, rail_net_name: str) -> list[ComponentIR]:
+    caps: list[ComponentIR] = []
     for peer in ir.components_on_net(rail_net_name):
         if peer.category != "capacitor":
             continue
         other = ir.other_net_of_two_pin(peer, rail_net_name)
         if other and is_ground_net(other):
+            caps.append(peer)
+    return caps
+
+
+def _has_decoupling_cap(ir: SchematicIR, rail_net_name: str) -> bool:
+    return bool(_ground_caps_on_rail(ir, rail_net_name))
+
+
+def _is_switching_regulator(comp: ComponentIR) -> bool:
+    if comp.category != "ic":
+        return False
+    if any(p.name.strip().upper() in _SWITCHING_PIN_NAMES for p in comp.pins.values()):
+        return True
+    text_upper = f"{comp.name} {comp.mpn} {comp.description}".upper()
+    return any(h in text_upper for h in _SWITCHING_IC_HINTS)
+
+
+def _is_inverting_topology(comp: ComponentIR, vout_net_name: str) -> bool:
+    if vout_net_name.strip().startswith("-"):
+        return True
+    for pin in comp.pins.values():
+        if pin.name.strip().upper() in {"GND", "VSS"} and pin.net and not is_ground_net(pin.net):
             return True
     return False
 
 
+def _collect_switching_output_rails(ir: SchematicIR, comp: ComponentIR, fb_vout_net: str = "") -> list[str]:
+    """Identify DC output rails directly rectified/fed by a switching regulator."""
+    rails: list[str] = []
+    if fb_vout_net and not is_ground_net(fb_vout_net):
+        rails.append(fb_vout_net)
+    for pin in comp.pins.values():
+        if pin.name.strip().upper() not in _SWITCHING_PIN_NAMES or not pin.net or is_ground_net(pin.net):
+            continue
+        for peer in ir.components_on_net(pin.net):
+            if peer.category != "diode":
+                continue
+            other = ir.other_net_of_two_pin(peer, pin.net)
+            if not other or is_ground_net(other):
+                continue
+            other_net = ir.nets.get(other)
+            if other_net and (other_net.is_power or other_net.inferred_voltage is not None or not other.startswith("$")):
+                if other not in rails:
+                    rails.append(other)
+    return rails
+
+
+def _is_fuse_component(comp: ComponentIR) -> bool:
+    des = comp.designator.strip().upper()
+    if des.startswith("F") and not des.startswith("FB"):
+        return True
+    desc = f"{comp.name} {comp.mpn} {comp.description}".lower()
+    return any(k in desc for k in ("保险丝", "fuse", "pptc", "自恢复"))
+
+
+def _is_mechanical_switch(comp: ComponentIR) -> bool:
+    if comp.category in {"ic", "resistor", "capacitor", "inductor", "diode", "led", "transistor"}:
+        return False
+    des = comp.designator.strip().upper()
+    if des.startswith(("SW", "K", "S")) and not des.startswith(("SD", "SIM", "SMA")):
+        if des.startswith("SW"):
+            return True
+    desc = f"{comp.name} {comp.mpn} {comp.description}".lower()
+    return any(k in desc for k in ("拨动开关", "滑块开关", "船型开关", "翘板开关", "slide switch", "toggle switch", "双刀双掷", "单刀双掷", "电源开关"))
+
+
+def _check_power_series_current_bottlenecks(ir: SchematicIR, store: ChipKnowledgeStore) -> list[Finding]:
+    """Detect series mechanical switches on power/battery paths severely undersized relative to fuses or rails."""
+    findings: list[Finding] = []
+    for comp in ir.components:
+        if not _is_mechanical_switch(comp):
+            continue
+        sw_amps = comp.current_rating_a
+        if sw_amps is None or sw_amps <= 0:
+            continue
+
+        sw_nets = sorted(n for n in comp.pin_nets() if n and not is_ground_net(n))
+        # Must sit in series between at least 2 distinct non-ground nets (excludes button-to-GND reset switches)
+        if len(sw_nets) < 2:
+            continue
+
+        # 1. Check direct series fuse on any connected net
+        series_fuses: list[tuple[ComponentIR, float, str]] = []
+        touched_power_rails: list[str] = []
+        for net_name in sw_nets:
+            net_obj = ir.nets.get(net_name)
+            net_up = net_name.strip().upper()
+            if (net_obj and net_obj.is_power) or any(
+                net_up == h or net_up.startswith(f"{h}_") or net_up.startswith(f"+{h}") or net_up.startswith(f"{h}1")
+                for h in _MAIN_POWER_NET_HINTS
+            ):
+                touched_power_rails.append(net_name)
+
+            for peer in ir.components_on_net(net_name):
+                if peer.designator == comp.designator:
+                    continue
+                if _is_fuse_component(peer):
+                    f_amps = peer.current_rating_a
+                    if f_amps is not None and f_amps > 0:
+                        series_fuses.append((peer, f_amps, net_name))
+                    # Also look 1 hop past the fuse for the power rail name
+                    other_f = ir.other_net_of_two_pin(peer, net_name)
+                    if other_f and not is_ground_net(other_f):
+                        other_up = other_f.strip().upper()
+                        other_obj = ir.nets.get(other_f)
+                        if (other_obj and other_obj.is_power) or any(
+                            other_up == h or other_up.startswith(f"{h}_") or other_up.startswith(f"{h}1")
+                            for h in _MAIN_POWER_NET_HINTS
+                        ):
+                            touched_power_rails.append(other_f)
+                elif peer.category == "ic" and _is_power_delivery_ic(peer, store):
+                    touched_power_rails.append(net_name)
+
+        touched_power_rails = sorted(set(touched_power_rails))
+
+        # Trigger A: series fuse has significantly higher rated hold current than the switch
+        undersized_fuses = [(f, fa, n) for f, fa, n in series_fuses if sw_amps < fa * 0.8]
+        if undersized_fuses:
+            fuse_comp, fuse_amps, bridge_net = max(undersized_fuses, key=lambda x: x[1])
+            ratio = round(fuse_amps / sw_amps, 1)
+            findings.append(
+                Finding(
+                    rule_id="R3_POWER_SERIES_CURRENT_BOTTLENECK",
+                    rule_group="R3_POWER",
+                    severity=Severity.CRITICAL,
+                    title=(
+                        f"电源主干串联开关载流严重不足：{comp.designator} ({sw_amps * 1000:g}mA) "
+                        f"串联 {fuse_comp.designator} ({fuse_amps:g}A)"
+                    ),
+                    description=(
+                        f"机械开关 {comp.designator} ({comp.mpn or comp.name}，额定电流 {sw_amps * 1000:g}mA) "
+                        f"经网络 {bridge_net} 直接串联在保险丝 {fuse_comp.designator} ({fuse_comp.mpn or fuse_comp.name}，"
+                        f"保持电流 {fuse_amps:g}A) 所在的供电干路上，开关载流能力仅为同路径保险丝的 1/{ratio}。"
+                        "在充电、升压启动或大电流负载脉冲下，开关触点会严重发热、压降过大甚至粘连烧毁。"
+                    ),
+                    component_designators=[comp.designator, fuse_comp.designator],
+                    net_names=sorted(set(sw_nets + touched_power_rails)),
+                    evidence={
+                        "switch": comp.designator,
+                        "switch_mpn": comp.mpn or comp.name,
+                        "switch_lcsc": comp.lcsc_id,
+                        "switch_current_a": sw_amps,
+                        "fuse": fuse_comp.designator,
+                        "fuse_current_a": fuse_amps,
+                        "ratio_fuse_to_switch": ratio,
+                        "bridge_net": bridge_net,
+                        "power_rails": touched_power_rails,
+                    },
+                    auto_fixable=False,
+                    blocked_reason="更换大电流电源开关或改用 P-MOS 软开关涉及封装与拓扑变更，已拦截自动修改。",
+                    suggested_actions=[
+                        EcoActionHint(
+                            action_type="manual_tradeoff",
+                            target_designator=comp.designator,
+                            target_net=bridge_net,
+                            reason=(
+                                f"将 {comp.designator} 替换为额定电流 >= {fuse_amps:g}A（建议 >= 2A~3A）的电源拨动/船型开关，"
+                                "或改用低内阻 P-MOSFET 主开关并由小开关仅控制栅极。"
+                            ),
+                        )
+                    ],
+                )
+            )
+            continue
+
+        # Trigger B: directly on a main power rail feeding power/charger circuitry with <= 250mA switch rating
+        if touched_power_rails and sw_amps <= 0.25:
+            findings.append(
+                Finding(
+                    rule_id="R3_POWER_SERIES_CURRENT_BOTTLENECK",
+                    rule_group="R3_POWER",
+                    severity=Severity.CRITICAL,
+                    title=(
+                        f"电源主干串联开关载流偏低：{comp.designator} ({sw_amps * 1000:g}mA) 位于 {', '.join(touched_power_rails)}"
+                    ),
+                    description=(
+                        f"开关 {comp.designator} ({comp.mpn or comp.name}) 串接在主供电路径 ({', '.join(touched_power_rails)})，"
+                        f"但其额定电流仅 {sw_amps * 1000:g}mA（<= 250mA），存在触点过流发热或烧毁风险。"
+                    ),
+                    component_designators=[comp.designator],
+                    net_names=sorted(set(sw_nets + touched_power_rails)),
+                    evidence={
+                        "switch": comp.designator,
+                        "switch_mpn": comp.mpn or comp.name,
+                        "switch_lcsc": comp.lcsc_id,
+                        "switch_current_a": sw_amps,
+                        "power_rails": touched_power_rails,
+                    },
+                    auto_fixable=False,
+                    blocked_reason="更换大电流电源开关或改用 P-MOS 软开关涉及封装与拓扑变更，已拦截自动修改。",
+                    suggested_actions=[
+                        EcoActionHint(
+                            action_type="manual_tradeoff",
+                            target_designator=comp.designator,
+                            target_net=touched_power_rails[0],
+                            reason="核对整板最大峰值电流，更换匹配额定电流的电源开关或采用 MOSFET 功率通断方案。",
+                        )
+                    ],
+                )
+            )
+    return findings
+
+
 def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None) -> list[Finding]:
-    """Audit DCDC FB divider math, LDO dropout margin, IC supply limits, and rail decoupling caps."""
+    """Audit DCDC FB divider math, LDO dropout margin, IC supply limits, decoupling, bulk cap, and series bottlenecks."""
     store = knowledge or ChipKnowledgeStore()
     findings: list[Finding] = []
     checked_decouple_rails: set[str] = set()
+    checked_bulk_cap_rails: set[str] = set()
     gnd_net = ir.preferred_ground_net()
 
     for comp in ir.components:
@@ -107,9 +330,14 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
             continue
 
         spec = store.resolve_spec(comp)
+        comp_text_upper = f"{comp.name} {comp.mpn} {comp.description}".upper()
+        fb_vout_net = ""
 
         # --- 1. DCDC / Regulator FB feedback divider math (zero blind Vref guessing) ---
-        fb_pins = [p for p in comp.pins.values() if p.name.upper() in {"FB", "VFB", "ADJ", "FEEDBACK", "VSENSE"}]
+        fb_pin_names = {"FB", "VFB", "ADJ", "FEEDBACK", "VSENSE"}
+        if "MC34063" in comp_text_upper:
+            fb_pin_names = fb_pin_names | {"CII", "COMP"}
+        fb_pins = [p for p in comp.pins.values() if p.name.upper() in fb_pin_names]
         if fb_pins and fb_pins[0].net:
             fb_net = fb_pins[0].net
             r_top: ComponentIR | None = None
@@ -130,7 +358,17 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                         r_top = peer
                         vout_net_name = other
 
-            if r_top and r_bot and r_top.resistance_ohms and r_bot.resistance_ohms and vout_net_name:
+            if vout_net_name:
+                fb_vout_net = vout_net_name
+
+            if (
+                r_top
+                and r_bot
+                and r_top.resistance_ohms
+                and r_bot.resistance_ohms
+                and vout_net_name
+                and not _is_inverting_topology(comp, vout_net_name)
+            ):
                 vout_net = ir.nets.get(vout_net_name)
                 vtarget = vout_net.inferred_voltage if vout_net else None
 
@@ -290,6 +528,74 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                                 ],
                             )
                         )
+
+        # --- 1b. Switching regulator output bulk capacitance check (< 1uF warning) ---
+        if _is_switching_regulator(comp):
+            for sw_rail in _collect_switching_output_rails(ir, comp, fb_vout_net=fb_vout_net):
+                if sw_rail in checked_bulk_cap_rails:
+                    continue
+                checked_bulk_cap_rails.add(sw_rail)
+                g_caps = _ground_caps_on_rail(ir, sw_rail)
+                if not g_caps:
+                    continue
+                cap_vals = [c.capacitance_farads for c in g_caps if c.capacitance_farads is not None]
+                if not cap_vals:
+                    continue
+                max_cap_f = max(cap_vals)
+                total_cap_f = sum(cap_vals)
+                if max_cap_f < 1e-6 and total_cap_f < 1e-6:
+                    cap_labels = [f"{c.designator}({c.value or '?'})" for c in g_caps]
+                    series_inds = [
+                        p.designator
+                        for p in ir.components_on_net(sw_rail)
+                        if p.category == "inductor"
+                    ]
+                    ind_hint = (
+                        f" 检测到该节点后串接滤波电感 ({', '.join(sorted(series_inds))})，"
+                        "将大容量电解/陶瓷储能电容放在后级电感之后会导致开关整流环路缺少紧邻的低 ESR 储能电容，"
+                        "引起剧烈纹波、过冲及反馈采样失真。"
+                        if series_inds
+                        else " 开关电源输出端仅挂小容量高频旁路电容无法吸收开关脉冲电流，会导致输出纹波过大或环路振荡。"
+                    )
+                    findings.append(
+                        Finding(
+                            rule_id="R3_SWITCHING_OUTPUT_LOW_BULK_CAP",
+                            rule_group="R3_POWER",
+                            severity=Severity.WARNING,
+                            title=(
+                                f"开关电源 {comp.designator} 输出节点 {sw_rail} 缺少大容量储能电容 "
+                                f"(当前总容值仅 {total_cap_f * 1e9:g}nF < 1uF)"
+                            ),
+                            description=(
+                                f"开关稳压器 {comp.designator} ({comp.mpn or comp.name}) 的整流/反馈输出节点 {sw_rail} "
+                                f"对地仅检测到 {', '.join(cap_labels)}（单颗最大 {max_cap_f * 1e6:g}uF，合计 {total_cap_f * 1e6:g}uF）。"
+                                f"{ind_hint}"
+                            ),
+                            component_designators=[comp.designator, *[c.designator for c in g_caps]],
+                            net_names=[sw_rail, gnd_net],
+                            evidence={
+                                "regulator": comp.designator,
+                                "rail": sw_rail,
+                                "caps": cap_labels,
+                                "max_cap_uf": round(max_cap_f * 1e6, 4),
+                                "total_cap_uf": round(total_cap_f * 1e6, 4),
+                                "series_inductors": sorted(series_inds),
+                            },
+                            auto_fixable=False,
+                            blocked_reason="补充开关电源主储能电容需结合纹波电流、耐压与环路补偿选型，已拦截自动修改。",
+                            suggested_actions=[
+                                EcoActionHint(
+                                    action_type="manual_tradeoff",
+                                    target_designator=comp.designator,
+                                    target_net=sw_rail,
+                                    reason=(
+                                        f"在 {sw_rail} 与 {gnd_net} 间紧邻整流二极管增加至少 22uF~220uF 低 ESR 储能电容"
+                                        "（如在 Pi 型 LC 滤波电感之前加主滤波电容）。"
+                                    ),
+                                )
+                            ],
+                        )
+                    )
 
         # --- 2. LDO dropout margin check (L1 .esch2 'Voltage Dropout' + L2/L3 spec + curated) ---
         if spec.dropout_v is not None and spec.dropout_v > 0:
@@ -519,5 +825,8 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                         ],
                     )
                 )
+
+    # --- 5. Power-path series mechanical switch current bottleneck checks ---
+    findings.extend(_check_power_series_current_bottlenecks(ir, store))
 
     return findings

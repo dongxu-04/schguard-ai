@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from typing import Any
 
 from schguard.core.ir import AuditReport, Finding, SchematicIR
 from schguard.core.knowledge import ChipKnowledgeStore
@@ -36,6 +37,12 @@ def run_audit(
     drc_errors: int = 0,
     drc_warnings: int = 0,
     overlap_count: int = 0,
+    board_name: str = "",
+    pages_scanned: list[str] | None = None,
+    other_schematics_in_project: list[str] | None = None,
+    l1_metadata_loaded: bool = False,
+    coverage_notes: list[str] | None = None,
+    drc_summary: dict[str, Any] | None = None,
 ) -> AuditReport:
     """Execute deterministic R1-R6 rules on SchematicIR and enforce locked-constraint guardrails."""
     lock_comps = {c.strip().upper() for c in locked_components if c.strip()}
@@ -76,14 +83,20 @@ def run_audit(
     return AuditReport(
         project_id=ir.project_id,
         project_name=ir.project_name,
+        board_name=board_name,
         schematic_name=ir.schematic_name,
         page_name=ir.page_name,
+        pages_scanned=list(pages_scanned) if pages_scanned is not None else [ir.page_name],
+        other_schematics_in_project=list(other_schematics_in_project or []),
+        l1_metadata_loaded=l1_metadata_loaded,
+        coverage_notes=list(coverage_notes or []),
         component_count=len(ir.components),
         net_count=len(ir.nets),
         locked_components=sorted(lock_comps),
         locked_nets=sorted(lock_nets),
         drc_errors=drc_errors,
         drc_warnings=drc_warnings,
+        drc_summary=dict(drc_summary or {}),
         overlap_count=overlap_count,
         findings=findings,
     )

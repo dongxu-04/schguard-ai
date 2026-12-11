@@ -37,6 +37,7 @@ CURATED_DCDC_VREF: dict[str, tuple[float, str]] = {
     "LM2576": (1.23, "TI LM2576-ADJ datasheet: VFB = 1.23V"),
     "XL1509": (1.23, "XLSEMI XL1509-ADJ datasheet: VFB = 1.23V"),
     "XL4015": (1.25, "XLSEMI XL4015 datasheet: VFB = 1.25V"),
+    "MC34063": (1.25, "ON/TI MC34063A datasheet: Vref = 1.25V at CII/COMP pin 5"),
     "AMS1117-ADJ": (1.25, "AMS1117-ADJ datasheet: VREF = 1.25V"),
     "LM317": (1.25, "TI LM317 datasheet: VREF = 1.25V"),
 }
