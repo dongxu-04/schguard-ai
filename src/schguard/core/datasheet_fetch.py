@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import time
+from importlib.metadata import PackageNotFoundError, version as installed_version
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -13,13 +14,30 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, Field
 
+from schguard import __version__
+
 from .ir import ComponentIR, SchematicIR
 
 CACHE_ENV_VAR = "SCHGUARD_DATASHEET_CACHE"
 LCSC_PRODUCT_DETAIL_URL = "https://wmsc.lcsc.com/ftps/wm/product/detail"
 DEFAULT_MAX_PDF_BYTES = 30 * 1024 * 1024  # 30 MB hard cap
+
+
+def _user_agent() -> str:
+    """Name and version this package introduces itself with when it fetches a datasheet.
+
+    The version is the one recorded when the package was installed; when the source is run
+    without having been installed, it is the one written in the source.
+    """
+    try:
+        installed = installed_version("schguard-ai")
+    except PackageNotFoundError:
+        installed = __version__
+    return f"SchGuard-AI/{installed} (+https://github.com/dongxuw40-alt/schguard-ai)"
+
+
 DEFAULT_HTTP_HEADERS: dict[str, str] = {
-    "User-Agent": "SchGuard-AI/0.2 (+https://github.com/dongxuw40-alt/schguard-ai)",
+    "User-Agent": _user_agent(),
     "Accept": "application/pdf,application/json,*/*",
 }
 
