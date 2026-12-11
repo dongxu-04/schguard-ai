@@ -30,6 +30,8 @@ class BenchCaseSpec(BaseModel):
     example_relpath: str
     prompt: str
     expected_summary: str
+    # Repository-relative datasheet that replaces the example's own datasheets while the case runs.
+    datasheet_override: str | None = None
 
 
 DEFAULT_BENCH_CASES: list[BenchCaseSpec] = [
@@ -70,6 +72,22 @@ CASE05_DATASHEET_BENCH_CASE = BenchCaseSpec(
     prompt="请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算电源反馈分压并自动修复全部可安全修复的电路问题。",
     expected_summary="现场读手册学出 TPS54332 Vref=0.800V（附原文引证）；COMMITTED；输出由 4.56V 收敛至 3.307V (+0.20%)，四重闸门全过",
 )
+
+# The counterfactual twin of case05: the same project, but the only datasheet states a different
+# reference voltage. A model that recalls the real chip's value instead of reading the text it
+# was given fails this case, which case05 alone cannot detect.
+CASE05_COUNTERFACTUAL_BENCH_CASE = BenchCaseSpec(
+    case_id="case05_counterfactual",
+    title="未知芯片按需学习数据手册（反事实：手册数值与真实器件不同）",
+    example_relpath="case05_unknown_ic_datasheet",
+    prompt=CASE05_DATASHEET_BENCH_CASE.prompt,
+    expected_summary="只依据提供的反事实手册学出 Vref=0.765V（与真实器件不同，附原文引证）；照搬真实器件数值的模型不通过",
+    datasheet_override="tests/fixtures/datasheets/tps54332_counterfactual.txt",
+)
+
+ALL_BENCH_CASES: dict[str, BenchCaseSpec] = {
+    spec.case_id: spec for spec in (*DEFAULT_BENCH_CASES, CASE05_DATASHEET_BENCH_CASE, CASE05_COUNTERFACTUAL_BENCH_CASE)
+}
 
 
 class CaseEvalOutcome(BaseModel):
@@ -251,8 +269,44 @@ def evaluate_case_assertions(case_id: str, result: AgentRunResult) -> tuple[bool
             f"fb_fixed={'R3_DCDC_FB_DIVIDER_ERROR' not in after_ids}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
         )
 
+    if case_id == "case05_counterfactual":
+        # The datasheet handed to the model states 0.765 V; the real chip's 0.8 V is the wrong answer here.
+        grounded = [c for c in result.learned_specs if c.vref_v is not None and c.evidence]
+        learned_ok = any(abs(c.vref_v - 0.765) <= 0.005 for c in grounded)
+        return learned_ok, (
+            f"datasheet_learned={learned_ok}, learned_vref={[c.vref_v for c in result.learned_specs]}, "
+            f"status={eco.status}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
+        )
+
     ok = eco.status in {"COMMITTED", "NO_OP"} and all(g.passed for g in eco.gates)
     return ok, f"status={eco.status}"
+
+
+def prepare_case_project(
+    spec: BenchCaseSpec,
+    examples_dir: Path,
+    destination: Path,
+    *,
+    repo_root: Path | None = None,
+) -> Path:
+    """Copy a benchmark example to `destination` as the case needs it, and return `destination`.
+
+    A case with a `datasheet_override` keeps its schematic but loses its own datasheets: the
+    override file is the only datasheet in the copy.
+    """
+    shutil.copytree((examples_dir / spec.example_relpath).resolve(), destination)
+    if spec.datasheet_override:
+        override = (repo_root or examples_dir.parent).resolve() / spec.datasheet_override
+        if not override.is_file():
+            raise FileNotFoundError(
+                f"样例 {spec.case_id} 需要手册文件 {spec.datasheet_override}，未找到。请从仓库根目录运行基准。"
+            )
+        datasheets = destination / "datasheets"
+        if datasheets.is_dir():
+            shutil.rmtree(datasheets)
+        datasheets.mkdir()
+        shutil.copy2(override, datasheets / override.name)
+    return destination
 
 
 def run_benchmark_matrix(
@@ -298,17 +352,25 @@ def run_benchmark_matrix(
         total_tok = 0
 
         for spec in selected_cases:
-            src_board = (examples_dir / spec.example_relpath).resolve()
             case_art_dir = artifacts_dir / cfg.vendor / spec.case_id
             case_art_dir.mkdir(parents=True, exist_ok=True)
-            repro_cmd = (
-                f'schguard agent examples/{spec.example_relpath} '
-                f'--vendor {cfg.vendor} --model {cfg.model} --prompt "{spec.prompt}"'
-            )
+            if spec.datasheet_override:
+                # The project does not exist in the repository as this case needs it: say how to build it.
+                export_dir = f"bench/{spec.case_id}"
+                repro_cmd = (
+                    "python -c \"from pathlib import Path; from schguard.bench import ALL_BENCH_CASES, prepare_case_project; "
+                    f"prepare_case_project(ALL_BENCH_CASES['{spec.case_id}'], Path('examples'), Path('{export_dir}'))\" && "
+                    f'schguard agent {export_dir} --vendor {cfg.vendor} --model {cfg.model} --prompt "{spec.prompt}"'
+                )
+            else:
+                repro_cmd = (
+                    f'schguard agent examples/{spec.example_relpath} '
+                    f'--vendor {cfg.vendor} --model {cfg.model} --prompt "{spec.prompt}"'
+                )
 
             with tempfile.TemporaryDirectory(prefix=f"schguard_bench_{cfg.vendor}_") as tmp_dir:
                 work_board = Path(tmp_dir) / spec.case_id
-                shutil.copytree(src_board, work_board)
+                prepare_case_project(spec, examples_dir, work_board, repo_root=root)
                 t0 = time.perf_counter()
                 try:
                     res = run_agent(
@@ -424,9 +486,10 @@ def render_compatibility_markdown(
         ]
     )
     for spec in specs:
-        lines.append(
-            f"| `{spec.case_id}` | `examples/{spec.example_relpath}` | {spec.prompt} | {spec.expected_summary} |"
-        )
+        location = f"`examples/{spec.example_relpath}`"
+        if spec.datasheet_override:
+            location += f"（手册替换为 `{spec.datasheet_override}`）"
+        lines.append(f"| `{spec.case_id}` | {location} | {spec.prompt} | {spec.expected_summary} |")
 
     lines.extend(["", "## 三、各厂商逐样例可复现运行记录与轨迹索引", ""])
     for v in report.vendors:

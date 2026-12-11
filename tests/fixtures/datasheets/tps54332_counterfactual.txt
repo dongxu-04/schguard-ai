@@ -1,0 +1,24 @@
+[SYNTHETIC TEST FIXTURE - not a real vendor datasheet]
+The text below is derived from examples/case05_unknown_ic_datasheet/datasheets/TPS54332_datasheet_excerpt.pdf
+for a benchmark case. Never use it as a specification of a real device.
+
+Texas Instruments TPS54332 (SLVS893B) - Technical Datasheet Excerpt
+3.5-V to 28-V Input, 3.5-A, 1-MHz Step-Down Eco-mode DC-DC Converter
+Package: 8-Pin SO PowerPAD (TPS54332DDAR, LCSC C41312)
+1. Features:
+- Wide Input Supply Voltage Range: 3.5 V to 28 V
+- 3.5-A Continuous Output Current, Integrated 80-mOhm High-Side MOSFET
+- High Efficiency at Light Loads with Pulse Skipping Eco-mode
+- Adjustable Output Voltage down to 0.765 V
+- Pin 5 (VSENSE): Inverting input of the gm error amplifier (Feedback pin).
+
+2. Electrical Characteristics (TJ = -40 C to 125 C, VIN = 3.5 V to 28 V):
+- Operating Input Voltage Range (VIN): Min 3.5 V, Max 28.0 V
+- VSENSE Reference Voltage (VREF): Typ 0.765 V (Min 0.754 V, Max 0.776 V)
+- Switching Frequency: 1000 kHz typical
+3. Typical Application - Adjusting Output Voltage:
+The output voltage is set with a resistor divider from the output node to
+the VSENSE pin (Pin 5). Use 1% tolerance resistors for accuracy.
+Formula: VOUT = VREF * (1 + R_top / R_bot), where VREF = 0.765 V.
+Example for 3.3V rail: with R_top = 47 kOhm and R_bot = 15 kOhm,
+VOUT = 0.765 V * (1 + 47 / 15) = 3.162 V (-4.18%).

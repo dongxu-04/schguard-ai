@@ -26,7 +26,9 @@ from schguard.agent import (
     run_agent,
 )
 from schguard.bench import (
+    ALL_BENCH_CASES,
     CASE05_DATASHEET_BENCH_CASE,
+    CASE05_COUNTERFACTUAL_BENCH_CASE,
     DEFAULT_BENCH_CASES,
     load_providers_from_yaml,
     render_compatibility_markdown,
@@ -1615,7 +1617,7 @@ def bench(
     include_datasheet_case: bool = typer.Option(
         False,
         "--include-datasheet-case",
-        help="额外纳入第 5 样例 case05_unknown_ic_datasheet（验证按需读手册 PDF 能力）",
+        help="额外纳入 case05_unknown_ic_datasheet 及其反事实变体 case05_counterfactual（验证模型按需读手册，而不是照搬记忆中的数值）",
     ),
     skip_missing_keys: bool = typer.Option(
         True,
@@ -1633,11 +1635,10 @@ def bench(
 
     cases = list(DEFAULT_BENCH_CASES)
     if include_datasheet_case:
-        cases.append(CASE05_DATASHEET_BENCH_CASE)
+        cases.extend([CASE05_DATASHEET_BENCH_CASE, CASE05_COUNTERFACTUAL_BENCH_CASE])
     if only_case:
         wanted_c = {c.strip() for c in only_case}
-        all_pool = [*DEFAULT_BENCH_CASES, CASE05_DATASHEET_BENCH_CASE]
-        cases = [c for c in all_pool if c.case_id in wanted_c]
+        cases = [c for c in ALL_BENCH_CASES.values() if c.case_id in wanted_c]
 
     matrix = run_benchmark_matrix(
         provider_list,
