@@ -56,6 +56,7 @@ from schguard.core import (
 )
 from schguard.core.rules import ALL_RULE_GROUPS, run_audit
 from schguard.eco import (
+    WINDOW_STALE_WARNING,
     EcoExecutionReport,
     EcoOperation,
     compile_eco_plan,
@@ -1008,6 +1009,9 @@ def _render_eco_summary(rep: EcoExecutionReport, md_path: Path, html_path: Path)
     table.add_row("报告输出", f"{md_path}\n{html_path}")
     console.print(table)
 
+    if rep.window_state_stale:
+        console.print(Panel(escape(WINDOW_STALE_WARNING), title="[bold red]窗口与磁盘不一致[/bold red]", border_style="red"))
+
     if rep.gates:
         gtable = Table(title="四重确定性质量闸门")
         gtable.add_column("闸门", style="magenta")
@@ -1583,6 +1587,8 @@ def agent(
             border_style="green" if (not res.eco_report or res.eco_report.status != "ROLLED_BACK") else "red",
         )
     )
+    if res.eco_report is not None and res.eco_report.window_state_stale:
+        console.print(Panel(escape(WINDOW_STALE_WARNING), title="[bold red]窗口与磁盘不一致[/bold red]", border_style="red"))
     if res.learned_specs:
         learned_str = ", ".join(f"{c.mpn}(Vref={c.vref_v}V)" for c in res.learned_specs)
         console.print(f"[cyan]📘 本次现场学习芯片数据手册: {learned_str}[/cyan]")

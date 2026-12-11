@@ -272,7 +272,32 @@ def test_live_attach_preserves_open_session_for_check_and_rollback(tmp_path: Pat
         )
         assert rb.status == "ROLLED_BACK"
         assert rb.final_digest == rb.baseline_digest == initial_digest
+        # The files are restored, but the window still shows the component the fault injected.
+        assert rb.window_state_stale is True
         alive_after_rb = {s.session_id for s in eda.list_sessions(alive_only=True)}
         assert outer.session_id in alive_after_rb, "Rollback unexpectedly closed an attached window!"
+    finally:
+        eda.close_session(outer.session_id, destroy=True)
+
+
+@pytest.mark.eda
+def test_live_attached_window_is_clean_after_a_committed_transaction(tmp_path: Path) -> None:
+    """A committed change is meant to stay in the attached window, so the window is not reported as stale."""
+    board = tmp_path / "case01_attached_commit"
+    shutil.copytree(EXAMPLES_ROOT / "case01_usbc_i2c_sensor", board)
+
+    eda = EdaClient()
+    outer = eda.open_project(board, headless=True)
+    try:
+        attached_handle = eda.attach_session(session_id=outer.session_id)
+        res = execute_eco_transaction(
+            board,
+            export_screenshots=False,
+            report_dir=tmp_path / "rep_attach_commit",
+            client=eda,
+            existing_handle=attached_handle,
+        )
+        assert res.status == "COMMITTED"
+        assert res.window_state_stale is False
     finally:
         eda.close_session(outer.session_id, destroy=True)

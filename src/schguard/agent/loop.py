@@ -530,6 +530,7 @@ def run_agent(
                             "gates_passed": all(g.passed for g in eco_report.gates),
                             "estimated_smt_fee_saved_cny": eco_report.estimated_smt_fee_saved_cny,
                             "rollback_reason": eco_report.rollback_reason,
+                            "window_state_stale": eco_report.window_state_stale,
                         },
                     )
                 )

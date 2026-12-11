@@ -6,7 +6,7 @@ import base64
 import html
 from pathlib import Path
 
-from .executor import EcoExecutionReport
+from .executor import WINDOW_STALE_WARNING, EcoExecutionReport
 
 
 def render_markdown_report(rep: EcoExecutionReport) -> str:
@@ -25,6 +25,8 @@ def render_markdown_report(rep: EcoExecutionReport) -> str:
         )
     if rep.rollback_reason:
         lines.append(f"- **回滚原因**：{rep.rollback_reason}")
+    if rep.window_state_stale:
+        lines.append(f"- **窗口与磁盘不一致**：{WINDOW_STALE_WARNING}")
 
     lines.extend(
         [
@@ -145,6 +147,7 @@ def render_html_report(rep: EcoExecutionReport) -> str:
   <h1>SchGuard-AI 工程改版（ECO）量化对照报告 · {html.escape(rep.project_name)} <span class="badge">{html.escape(rep.status)}</span></h1>
   <p>基线 SHA-256: <code>{html.escape(rep.baseline_digest)}</code><br/>最终 SHA-256: <code>{html.escape(rep.final_digest)}</code></p>
   {"<p style='color:#dc2626'><strong>回滚原因：</strong>" + html.escape(rep.rollback_reason) + "</p>" if rep.rollback_reason else ""}
+  {"<p style='color:#dc2626'><strong>窗口与磁盘不一致：</strong>" + html.escape(WINDOW_STALE_WARNING) + "</p>" if rep.window_state_stale else ""}
   <div class="kpi">
     <div class="card"><h4>严重/错误缺陷</h4><div class="val">{rep.audit_before.critical_or_error_count} &rarr; {after.critical_or_error_count}</div></div>
     <div class="card"><h4>扩展库阻容种数</h4><div class="val">{rep.extended_parts_before} &rarr; {rep.extended_parts_after}</div></div>

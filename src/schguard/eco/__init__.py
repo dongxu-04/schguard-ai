@@ -8,6 +8,7 @@ from .bom_matcher import (
     resolve_basic_part,
 )
 from .executor import (
+    WINDOW_STALE_WARNING,
     EcoExecutionReport,
     EcoOperation,
     EcoOperationResult,
@@ -17,6 +18,7 @@ from .executor import (
     check_netlist_invariance,
     compile_eco_plan,
     execute_eco_transaction,
+    netlist_fingerprint,
 )
 from .layout import (
     DEFAULT_SHEET_BOUNDS,
@@ -48,6 +50,7 @@ __all__ = [
     "SnapshotDiff",
     "VERIFIED_BASIC_CAPACITORS",
     "VERIFIED_BASIC_RESISTORS",
+    "WINDOW_STALE_WARNING",
     "attach_net_endpoint",
     "check_drc_no_new_errors",
     "check_netlist_invariance",
@@ -59,6 +62,7 @@ __all__ = [
     "is_candidate_non_degrading",
     "lookup_curated_basic_lcsc",
     "manifest_digest",
+    "netlist_fingerprint",
     "render_html_report",
     "render_markdown_report",
     "resolve_basic_part",

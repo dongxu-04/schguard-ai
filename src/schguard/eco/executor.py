@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -53,6 +54,30 @@ def _canonical(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return str(value)
+
+
+def netlist_fingerprint(netlist: dict[str, Any]) -> str:
+    """Digest of what a JLCEDA netlist says about its components, independent of the order it lists them.
+
+    Every component contributes all of its properties and its pins (number, name and net). Two readings
+    of the same circuit therefore give the same digest even when the editor returns components or pins
+    in a different order, while any change to a component, its properties or its connections does not.
+    """
+
+    payload = json.dumps(
+        _canonical(netlist.get("components") or {}),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+# Shown after a rollback when the attached window still holds the rejected changes.
+WINDOW_STALE_WARNING = (
+    "附着的嘉立创 EDA 窗口里仍保留着已被回滚的改动，请勿保存该窗口。"
+    "关闭这个工程时选择“不保存”，然后重新打开，窗口内容才会与磁盘上已恢复的工程一致。"
+)
 
 
 class EcoOperation(BaseModel):
@@ -150,6 +175,10 @@ class EcoExecutionReport(BaseModel):
     before_png: str = ""
     after_png: str = ""
     rollback_reason: str = ""
+    # After a rollback on an attached user window: that window still shows changes which are not in
+    # the restored files, or its live state could not be read. Saving the window would write the
+    # rejected changes back.
+    window_state_stale: bool = False
 
 
 def _rects_overlap(
@@ -446,6 +475,14 @@ def _count_unique_extended_passives(ir: SchematicIR) -> int:
     )
 
 
+def _live_fingerprint(eda: EdaClient, handle: SessionHandle) -> str:
+    """Fingerprint of what a window shows right now; empty when the window cannot be read."""
+    try:
+        return netlist_fingerprint(eda.get_netlist(handle))
+    except Exception:
+        return ""
+
+
 def execute_eco_transaction(
     project_path: Path,
     *,
@@ -466,6 +503,9 @@ def execute_eco_transaction(
     lock_comps = {c.strip().upper() for c in (locked_components or []) if c.strip()}
     lock_nets = {n.strip().upper() for n in (locked_nets or []) if n.strip()}
     store = knowledge_store or ChipKnowledgeStore()
+    # Only a window the user opened outlives a rollback, so only its live state has to be compared
+    # with the restored files afterwards.
+    attached_user_window = existing_handle is not None and not existing_handle.owned_by_cli
 
     from schguard.eda import resolve_project_index
 
@@ -494,6 +534,7 @@ def execute_eco_transaction(
             )
             with session_ctx as handle:
                 assert handle is not None
+                nl_before: dict[str, Any] | None = None
                 if precomputed_baseline is not None:
                     ir_before, audit_before, drc_before, ov_before = precomputed_baseline
                 else:
@@ -516,6 +557,14 @@ def execute_eco_transaction(
                         overlap_count=ov_before.overlap_count,
                     )
                 ext_before = _count_unique_extended_passives(ir_before)
+                if attached_user_window:
+                    # Reference for the comparison made after a rollback. An empty digest means the
+                    # window could not be read and is later treated as not matching the files.
+                    baseline_fingerprint = (
+                        netlist_fingerprint(nl_before) if nl_before is not None else _live_fingerprint(eda, handle)
+                    )
+                else:
+                    baseline_fingerprint = ""
 
                 plan = operations if operations is not None else compile_eco_plan(audit_before)
 
@@ -1301,6 +1350,12 @@ def execute_eco_transaction(
                 failed_reasons = [f"{g.gate_id}({g.detail})" for g in gates if not g.passed]
                 failed_reasons.extend(f"{o.op_id}({o.detail})" for o in failed_ops)
                 restored_digest = snap.restore()
+                window_stale = False
+                if attached_user_window:
+                    # The files are back at the baseline. A window that no longer matches them still
+                    # shows the rejected changes, and saving it would write them over the restore.
+                    live_fingerprint = _live_fingerprint(eda, existing_handle)
+                    window_stale = not baseline_fingerprint or live_fingerprint != baseline_fingerprint
                 return EcoExecutionReport(
                     project_name=proj_dir.name,
                     project_dir=str(proj_dir),
@@ -1322,6 +1377,7 @@ def execute_eco_transaction(
                     before_png=before_png_str,
                     after_png=after_png_str,
                     rollback_reason=" | ".join(failed_reasons),
+                    window_state_stale=window_stale,
                 )
 
             final_digest = manifest_digest(compute_manifest(proj_dir))
@@ -1355,4 +1411,7 @@ def execute_eco_transaction(
                 if existing_handle.owned_by_cli:
                     eda.close_session(existing_handle.session_id, destroy=True)
             snap.restore()
+            if attached_user_window:
+                # No report is returned on this path, so the warning goes to the terminal directly.
+                print(f"⚠ {WINDOW_STALE_WARNING}", file=sys.stderr)
             raise
