@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .ir import ComponentIR
 
@@ -104,15 +104,70 @@ class ChipSpecCard(BaseModel):
     evidence: list[SpecEvidence] = Field(default_factory=list)
     # Why a value the model reported is missing from this card (dropped by evidence verification).
     verification_notes: list[str] = Field(default_factory=list)
+    # Set by ChipKnowledgeStore.resolve_spec: the source that ended up supplying each field.
+    _field_sources: dict[str, str] = PrivateAttr(default_factory=dict)
 
     @property
     def primary_source(self) -> str:
         return self.evidence[0].source if self.evidence else "unknown"
 
+    def source_for(self, field: str) -> str:
+        """The source behind one field of this card.
+
+        A spec fused by `ChipKnowledgeStore.resolve_spec` records which layer supplied each field,
+        because a later layer replaces the value of an earlier one. On a plain card the last piece
+        of evidence naming the field is used; when no evidence names it, the first piece of
+        evidence stands for the whole card.
+        """
+        if field in self._field_sources:
+            return self._field_sources[field]
+        for ev in reversed(self.evidence):
+            if ev.field and field in {name.strip() for name in ev.field.split(",")}:
+                return ev.source
+        return self.primary_source
+
+
+# How a reader knows each `SpecEvidence.source` code. The built-in tables carry no datasheet
+# document number or page, so they are reported as 内置资料 rather than as datasheet evidence.
+SOURCE_LABELS: dict[str, str] = {
+    "curated_verified": "内置资料",
+    "datasheet_pdf": "数据手册 PDF",
+    "datasheet_text": "数据手册文本",
+    "esch2_lcsc_attr": "LCSC 参数",
+    "esch2_explicit_attr": "原理图标注",
+    "unknown": "来源未知",
+}
+
+
+def describe_source(source: str) -> str:
+    """Name a `SpecEvidence.source` code the way a reader knows it; an unknown code is returned as is."""
+    return SOURCE_LABELS.get(source, source)
+
 
 def sanitize_chip_key(text: str) -> str:
     """Convert an MPN or LCSC ID into a safe lowercase filename stem."""
     return re.sub(r"[^a-z0-9_.\-]+", "_", text.strip().lower()).strip("_") or "unknown_chip"
+
+
+# The fields a cached card can supply to a fused spec.
+_CARD_SPEC_FIELDS = (
+    "vref_v",
+    "vref_formula",
+    "vin_min_v",
+    "vin_max_v",
+    "dropout_v",
+    "output_voltage_v",
+    "io_5v_tolerant",
+    "reset_pin",
+    "reset_needs_external_pullup",
+    "boot_pins",
+    "special_pin_notes",
+)
+
+
+def _has_value(value: Any) -> bool:
+    """A card supplies a field unless it is None, an empty string or an empty list; 0 and False count."""
+    return value is not None and value != "" and value != []
 
 
 class ChipKnowledgeStore:
@@ -179,6 +234,7 @@ class ChipKnowledgeStore:
                     val = float(str(raw).upper().replace("V", "").strip())
                     if 0.1 <= val <= 5.0:
                         card.vref_v = val
+                        card._field_sources["vref_v"] = "esch2_explicit_attr"
                         evidence.append(SpecEvidence(source="esch2_explicit_attr", quote=f"{key}={raw}"))
                         break
                 except ValueError:
@@ -187,6 +243,7 @@ class ChipKnowledgeStore:
         # --- Layer 1: Embedded .esch2 LCSC parametric metadata (0ms, covers entire LCSC catalog) ---
         if comp.supply_range_v is not None:
             card.vin_min_v, card.vin_max_v = comp.supply_range_v
+            card._field_sources.update(vin_min_v="esch2_lcsc_attr", vin_max_v="esch2_lcsc_attr")
             evidence.append(
                 SpecEvidence(
                     source="esch2_lcsc_attr",
@@ -195,6 +252,7 @@ class ChipKnowledgeStore:
             )
         elif comp.max_supply_v is not None:
             card.vin_max_v = comp.max_supply_v
+            card._field_sources["vin_max_v"] = "esch2_lcsc_attr"
             evidence.append(
                 SpecEvidence(
                     source="esch2_lcsc_attr",
@@ -204,6 +262,7 @@ class ChipKnowledgeStore:
 
         if comp.dropout_v is not None:
             card.dropout_v = comp.dropout_v
+            card._field_sources["dropout_v"] = "esch2_lcsc_attr"
             evidence.append(
                 SpecEvidence(
                     source="esch2_lcsc_attr",
@@ -213,6 +272,7 @@ class ChipKnowledgeStore:
 
         if comp.output_voltage_v is not None:
             card.output_voltage_v = comp.output_voltage_v
+            card._field_sources["output_voltage_v"] = "esch2_lcsc_attr"
             evidence.append(
                 SpecEvidence(
                     source="esch2_lcsc_attr",
@@ -223,28 +283,12 @@ class ChipKnowledgeStore:
         # --- Layer 2/3: Cached or on-demand learned Datasheet Spec Card (highest semantic authority) ---
         cached = self.find_cached_card(comp)
         if cached is not None:
-            if cached.vref_v is not None:
-                card.vref_v = cached.vref_v
-            if cached.vref_formula:
-                card.vref_formula = cached.vref_formula
-            if cached.vin_min_v is not None:
-                card.vin_min_v = cached.vin_min_v
-            if cached.vin_max_v is not None:
-                card.vin_max_v = cached.vin_max_v
-            if cached.dropout_v is not None:
-                card.dropout_v = cached.dropout_v
-            if cached.output_voltage_v is not None:
-                card.output_voltage_v = cached.output_voltage_v
-            if cached.io_5v_tolerant is not None:
-                card.io_5v_tolerant = cached.io_5v_tolerant
-            if cached.reset_pin:
-                card.reset_pin = cached.reset_pin
-            if cached.reset_needs_external_pullup is not None:
-                card.reset_needs_external_pullup = cached.reset_needs_external_pullup
-            if cached.boot_pins:
-                card.boot_pins = list(cached.boot_pins)
-            if cached.special_pin_notes:
-                card.special_pin_notes = list(cached.special_pin_notes)
+            for name in _CARD_SPEC_FIELDS:
+                value = getattr(cached, name)
+                if not _has_value(value):
+                    continue
+                setattr(card, name, list(value) if isinstance(value, list) else value)
+                card._field_sources[name] = cached.source_for(name)
             evidence.extend(cached.evidence)
 
         # --- Verified curated fallback tables (only fill still-missing fields; NEVER blind-guess Vref) ---
@@ -256,6 +300,7 @@ class ChipKnowledgeStore:
                 if model in text:
                     vref_val, quote = CURATED_DCDC_VREF[model]
                     card.vref_v = vref_val
+                    card._field_sources["vref_v"] = "curated_verified"
                     evidence.append(SpecEvidence(source="curated_verified", quote=quote))
                     break
 
@@ -263,6 +308,7 @@ class ChipKnowledgeStore:
             for model in sorted(CURATED_LDO_DROPOUT, key=len, reverse=True):
                 if model in text:
                     card.dropout_v = CURATED_LDO_DROPOUT[model]
+                    card._field_sources["dropout_v"] = "curated_verified"
                     evidence.append(
                         SpecEvidence(
                             source="curated_verified",
@@ -276,8 +322,10 @@ class ChipKnowledgeStore:
                 mspec = CURATED_MCU_SPECS[fam]
                 if card.reset_needs_external_pullup is None:
                     card.reset_needs_external_pullup = mspec["reset_needs_external_pullup"]
+                    card._field_sources["reset_needs_external_pullup"] = "curated_verified"
                 if not card.boot_pins and mspec["boot_pins"]:
                     card.boot_pins = list(mspec["boot_pins"])
+                    card._field_sources["boot_pins"] = "curated_verified"
                 break
 
         card.evidence = evidence

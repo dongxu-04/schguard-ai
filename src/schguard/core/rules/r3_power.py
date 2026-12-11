@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
-from schguard.core.knowledge import CURATED_DCDC_VREF, CURATED_LDO_DROPOUT, ChipKnowledgeStore
+from schguard.core.knowledge import (
+    CURATED_DCDC_VREF,
+    CURATED_LDO_DROPOUT,
+    ChipKnowledgeStore,
+    describe_source,
+)
 from schguard.core.units import format_ohms, is_ground_net, solve_optimal_feedback_fix
 
 # Backward-compatible aliases
@@ -455,7 +460,7 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                                 evidence={
                                     "regulator": comp.designator,
                                     "vref": vref,
-                                    "vref_source": spec.primary_source,
+                                    "vref_source": spec.source_for("vref_v"),
                                     "vref_evidence": vref_ev[:2],
                                     "r_top_designator": r_top.designator,
                                     "r_top_ohms": r_top.resistance_ohms,
@@ -623,7 +628,7 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                                     f"{in_net.name}({in_net.inferred_voltage}V) -> {out_net.name}({out_net.inferred_voltage}V)"
                                 ),
                                 description=(
-                                    f"{comp.mpn or comp.name} 典型最小压差约 {min_drop}V（来源：{spec.primary_source}），"
+                                    f"{comp.mpn or comp.name} 典型最小压差约 {min_drop}V（来源：{describe_source(spec.source_for('dropout_v'))}），"
                                     f"当前输入输出压差仅 {headroom}V，满载时输出电压将无法稳压而跌落。"
                                 ),
                                 component_designators=[comp.designator],
@@ -635,7 +640,7 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                                     "vout": out_net.inferred_voltage,
                                     "headroom": headroom,
                                     "min_dropout": min_drop,
-                                    "source": spec.primary_source,
+                                    "source": spec.source_for("dropout_v"),
                                 },
                                 auto_fixable=False,
                                 blocked_reason="解决 LDO 压差不足需更换低压差型号（如 ME6211/AP2112，引脚可能不同）或提高输入电压。",
@@ -701,7 +706,7 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                             title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电过压：{snet.name}({v_actual}V) > 上限 {spec.vin_max_v}V",
                             description=(
                                 f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
-                                f"超过器件允许最大工作电压 {spec.vin_max_v}V（来源：{spec.primary_source}），上电将直接损坏芯片。"
+                                f"超过器件允许最大工作电压 {spec.vin_max_v}V（来源：{describe_source(spec.source_for('vin_max_v'))}），上电将直接损坏芯片。"
                             ),
                             component_designators=[comp.designator],
                             net_names=[snet.name],
@@ -727,7 +732,7 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                             title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电欠压：{snet.name}({v_actual}V) < 下限 {spec.vin_min_v}V",
                             description=(
                                 f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
-                                f"低于器件最低工作电压 {spec.vin_min_v}V（来源：{spec.primary_source}），芯片将无法启动。"
+                                f"低于器件最低工作电压 {spec.vin_min_v}V（来源：{describe_source(spec.source_for('vin_min_v'))}），芯片将无法启动。"
                             ),
                             component_designators=[comp.designator],
                             net_names=[snet.name],
