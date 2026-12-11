@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import subprocess
 import time
@@ -10,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .detector import detect_eda_cli
+from .detector import resolve_eda_executable
 from .models import (
     ActiveSessionInfo,
     CanvasElement,
@@ -102,17 +103,32 @@ def _normalize_device_record(raw: dict[str, Any]) -> DeviceRecord:
     )
 
 
+_CLI_NOT_FOUND_MESSAGE = (
+    "未检测到嘉立创 EDA 专业版 / EasyEDA Pro 客户端（需 >= 4.1.118）。"
+    "请安装后重试，或设置环境变量 LCEDA_PRO_CLI 指向 lceda-pro 可执行文件；"
+    "不依赖 EDA 的离线体检可用 `schguard check <工程> --offline`。"
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _default_executable() -> str:
+    """Resolve, once per process, the executable used by `EdaClient()` when none is given.
+
+    Resolution is a pure path lookup (see `resolve_eda_executable`); failures are not cached.
+    """
+    executable = resolve_eda_executable()
+    if not executable:
+        raise EdaCliError(_CLI_NOT_FOUND_MESSAGE, code="CLI_NOT_FOUND")
+    return executable
+
+
 class EdaClient:
     """Deterministic Python bridge over `lceda-pro` / `easyeda-pro` CLI."""
 
     def __init__(self, executable: str | None = None, default_timeout: int = 90) -> None:
-        if executable:
-            self.executable = executable
-        else:
-            info = detect_eda_cli()
-            if not info.ok:
-                raise EdaCliError("; ".join(info.warnings) or "未检测到 EDA CLI", code="CLI_NOT_FOUND")
-            self.executable = info.executable
+        # Deliberately no probing here: it used to run `--help`, `doctor` and `mode query` (about 5 s)
+        # on every construction while only the path was kept. `schguard doctor` still does the probes.
+        self.executable = executable or _default_executable()
         self.default_timeout = default_timeout
 
     def _run_cli(

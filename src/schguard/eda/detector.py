@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 from .models import EdaCliInfo
@@ -26,19 +27,21 @@ def parse_version_tuple(text: str) -> tuple[str, tuple[int, int, int]]:
     return ver_str, ver_tuple
 
 
-def _candidate_executables() -> list[tuple[str, str]]:
-    """Return ordered list of (edition, executable_path) candidates."""
-    candidates: list[tuple[str, str]] = []
+def _iter_candidates() -> Iterator[tuple[str, str]]:
+    """Yield (edition, executable_path) candidates in priority order.
 
+    Order: environment variables, then PATH, then default install locations. Yielding lazily lets the
+    plain resolver stop at the first hit instead of scanning PATH for an edition that is not installed.
+    """
     for env_key, edition in (("LCEDA_PRO_CLI", "mainland"), ("EASYEDA_PRO_CLI", "international")):
         val = os.environ.get(env_key, "").strip()
         if val and Path(val).is_file():
-            candidates.append((edition, val))
+            yield edition, val
 
     for cmd, edition in (("lceda-pro", "mainland"), ("easyeda-pro", "international")):
         resolved = shutil.which(cmd)
         if resolved:
-            candidates.append((edition, resolved))
+            yield edition, resolved
 
     system = platform.system()
     if system == "Windows":
@@ -48,14 +51,13 @@ def _candidate_executables() -> list[tuple[str, str]]:
         win_paths = [
             ("mainland", Path(prog_files) / "lceda-pro" / "lceda-pro.exe"),
             ("mainland", Path(local_app) / "Programs" / "lceda-pro" / "lceda-pro.exe"),
-            ("mainland", Path(r"D:\lceda-pro\lceda-pro.exe")),
             ("mainland", Path(prog_x86) / "lceda-pro" / "lceda-pro.exe"),
             ("international", Path(prog_files) / "easyeda-pro" / "easyeda-pro.exe"),
             ("international", Path(local_app) / "Programs" / "easyeda-pro" / "easyeda-pro.exe"),
         ]
         for edition, path in win_paths:
             if path.is_file():
-                candidates.append((edition, str(path)))
+                yield edition, str(path)
     elif system == "Darwin":
         mac_paths = [
             ("mainland", Path("/Applications/JLCEDA Pro.app/Contents/MacOS/lceda-pro")),
@@ -63,7 +65,7 @@ def _candidate_executables() -> list[tuple[str, str]]:
         ]
         for edition, path in mac_paths:
             if path.is_file():
-                candidates.append((edition, str(path)))
+                yield edition, str(path)
     else:
         linux_paths = [
             ("mainland", Path("/opt/lceda-pro/lceda-pro")),
@@ -71,16 +73,18 @@ def _candidate_executables() -> list[tuple[str, str]]:
         ]
         for edition, path in linux_paths:
             if path.is_file():
-                candidates.append((edition, str(path)))
+                yield edition, str(path)
 
-    # Deduplicate preserving order
+def _candidate_executables() -> list[tuple[str, str]]:
+    """Return ordered list of (edition, executable_path) candidates, deduplicated."""
     seen: set[str] = set()
     unique: list[tuple[str, str]] = []
-    for edition, exe in candidates:
-        norm = str(Path(exe).resolve()).lower()
+    for edition, exe in _iter_candidates():
+        resolved = str(Path(exe).resolve())
+        norm = resolved.lower()
         if norm not in seen:
             seen.add(norm)
-            unique.append((edition, str(Path(exe).resolve())))
+            unique.append((edition, resolved))
     return unique
 
 
@@ -109,23 +113,48 @@ def _probe_json(executable: str, args: list[str], timeout: int = 15) -> dict:
         return {}
 
 
-def detect_eda_cli(explicit_path: str | None = None, timeout: int = 15) -> EdaCliInfo:
-    """Detect local JLCEDA Pro / EasyEDA Pro CLI installation without launching GUI."""
-    warnings: list[str] = []
-    candidates: list[tuple[str, str]] = []
-
+def _resolve_candidates(explicit_path: str | None = None) -> list[tuple[str, str]]:
+    """Ordered (edition, executable) candidates; an explicit path, when it exists, is the only one."""
     if explicit_path:
         p = Path(explicit_path)
         if p.is_file():
             edition = "mainland" if "lceda" in p.name.lower() else "international"
-            candidates.append((edition, str(p.resolve())))
-        else:
+            return [(edition, str(p.resolve()))]
+        return []
+    return _candidate_executables()
+
+
+def resolve_eda_executable(explicit_path: str | None = None) -> str | None:
+    """Locate the CLI executable by path lookups only (env var, PATH, default install locations).
+
+    No subprocess is launched, so this is cheap enough to run on every `EdaClient()` construction.
+    Returns None when nothing is installed.
+    """
+    if explicit_path:
+        candidates = _resolve_candidates(explicit_path)
+        return candidates[0][1] if candidates else None
+    for _edition, exe in _iter_candidates():
+        return str(Path(exe).resolve())
+    return None
+
+
+def detect_eda_cli(explicit_path: str | None = None, timeout: int = 15) -> EdaCliInfo:
+    """Detect local JLCEDA Pro / EasyEDA Pro CLI installation without launching GUI.
+
+    This probes the executable (`--help`, `doctor`, `mode query`) and is meant for `schguard doctor`.
+    """
+    warnings: list[str] = []
+    candidates: list[tuple[str, str]] = []
+
+    if explicit_path:
+        candidates = _resolve_candidates(explicit_path)
+        if not candidates:
             return EdaCliInfo(
                 ok=False,
                 warnings=[f"Explicit CLI path not found: {explicit_path}"],
             )
     else:
-        candidates = _candidate_executables()
+        candidates = _resolve_candidates()
 
     if not candidates:
         return EdaCliInfo(

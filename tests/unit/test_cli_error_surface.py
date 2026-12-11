@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 import schguard.eda.client as eda_client_module
 from schguard import cli
 from schguard.core.rules import ALL_RULE_GROUPS
-from schguard.eda import EdaCliError, EdaClient, EdaCliInfo
+from schguard.eda import EdaCliError, EdaClient
 from schguard.eda import detector
 
 
@@ -42,6 +42,14 @@ def _invoke_entrypoint(args: list[str]) -> tuple[int | None, str, str]:
 def _flat(text: str) -> str:
     """Drop all whitespace, so assertions survive Rich line folding at the console width."""
     return "".join(text.split())
+
+
+@pytest.fixture(autouse=True)
+def _fresh_executable_cache() -> Any:
+    """`EdaClient()` resolves its executable once per process; keep each test's monkeypatches effective."""
+    eda_client_module._default_executable.cache_clear()
+    yield
+    eda_client_module._default_executable.cache_clear()
 
 
 def _a_netlist_file(tmp_path: Path) -> Path:
@@ -77,7 +85,7 @@ def _a_netlist_file(tmp_path: Path) -> Path:
 
 
 def _simulate_missing_eda(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(detector, "_candidate_executables", lambda: [])
+    monkeypatch.setattr(detector, "_iter_candidates", lambda: iter([]))
     monkeypatch.delenv("LCEDA_PRO_CLI", raising=False)
     monkeypatch.delenv("EASYEDA_PRO_CLI", raising=False)
 
@@ -144,15 +152,7 @@ def test_timeout_and_unlaunchable_executable_become_eda_cli_errors(monkeypatch: 
 
 
 def test_cli_timeout_is_reported_as_one_line_and_exit_code_2(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(detector, "_candidate_executables", lambda: [("mainland", "lceda-pro")])
-    # `sessions` builds its client with no explicit path. If the client still probes the executable at
-    # construction, this keeps the probe from failing first; otherwise the name is absent and this is inert.
-    monkeypatch.setattr(
-        eda_client_module,
-        "detect_eda_cli",
-        lambda *a, **k: EdaCliInfo(ok=True, executable="lceda-pro"),
-        raising=False,
-    )
+    monkeypatch.setattr(detector, "_iter_candidates", lambda: iter([("mainland", r"C:\eda\lceda-pro.exe")]))
     monkeypatch.setattr("schguard.eda.client.subprocess.run", _slow_run)
 
     code, out, err = _invoke_entrypoint(["sessions", "--json"])
