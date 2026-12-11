@@ -57,8 +57,32 @@ _POWER_FRAC_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)\s*/\s*(\d+)\s*W\b", re.IGNO
 _POWER_STD_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(mW|W)\b", re.IGNORECASE)
 _CURRENT_STD_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(uA|μA|µA|mA|A)(?![A-Za-z0-9])")
 
-_VOLT_SHORTHAND_RE = re.compile(r"(?:^|[^A-Za-z0-9])(\d+)V(\d+)(?:[^A-Za-z0-9]|$)", re.IGNORECASE)
-_VOLT_DECIMAL_RE = re.compile(r"(?:^|[^A-Za-z0-9])(\d+(?:\.\d+)?)V(?:[^A-Za-z0-9]|$)", re.IGNORECASE)
+# A rail voltage inside a net name (matched against the upper-cased name): an optional minus sign,
+# the value written as `5V`, `3.3V` or the shorthand `3V3`, and an optional single-letter power
+# domain such as the `A` in `3V3A`. The letter has to stand alone, so `5VIN` and `3V3AUX` are not
+# rail voltages. A minus only counts as a sign at the start of a name or after a separator, never
+# as the hyphen in `VDD-3V3`.
+_RAIL_VOLTAGE_RE = re.compile(r"(?<![A-Z0-9.])(-?)(\d+(?:\.\d+)?)V(?:(\d+))?([A-Z])?(?![A-Z0-9])")
+
+# Substrings that mark a net as a supply even when its name carries no voltage.
+_POWER_RAIL_KEYWORDS = (
+    "VCC",
+    "VDD",
+    "VBUS",
+    "VIN",
+    "VOUT",
+    "VBAT",
+    "VSYS",
+    "PVDD",
+    "AVDD",
+    "VPP",
+    "VGH",
+    "VGL",
+    "VPWR",
+)
+
+# Names that are a supply rail only as a whole: `PWR` is a rail, `PWR_SEQ` is a signal.
+_POWER_RAIL_NAMES = {"PWR", "POWER", "PWR_IN", "PWR_OUT", "PWR_MAIN", "VMAIN", "VREG"}
 
 _GROUND_PATTERNS = (
     "GND",
@@ -125,6 +149,15 @@ _SIGNAL_NET_TOKENS = {
     "STAT",
     "STATUS",
     "CHG",
+    "IND",
+    "INDICATOR",
+    "DRIVE",
+    "OK",
+    "CTL",
+    "FLT",
+    "SHDN",
+    "COMP",
+    "SS",
 }
 
 _DIELECTRIC_RANKS: tuple[tuple[str, int], ...] = (
@@ -321,44 +354,71 @@ def is_signal_like_net(net_name: str | None) -> bool:
     """Return True if net_name carries explicit signal/sense/control tokens (not a DC power rail)."""
     if not net_name:
         return False
-    u = net_name.strip().upper().lstrip("+")
-    tokens = [tok for tok in re.split(r"[_\-\s/]+", u) if tok]
-    if not tokens:
-        return False
+    tokens = [tok for tok in re.split(r"[^A-Z0-9]+", net_name.strip().upper()) if tok]
     return any(tok in _SIGNAL_NET_TOKENS for tok in tokens)
 
 
-def infer_rail_voltage(net_name: str | None) -> float | None:
-    """Infer nominal DC rail voltage from standard power net names like '3V3', '+5V', 'VBUS'.
+@dataclass(frozen=True)
+class RailClassification:
+    """What a net name says about its net.
 
-    Explicitly excludes signal/sense/control nets such as 'VBAT_SENSE', 'VBUS_DET', 'ADC_3V3_MON'.
+    `domain` groups rails that belong together: a rail with a voltage in its name is known by that
+    designation (`3V3A` for `3V3A` and for `PWR_3V3A` alike), any other rail or ground by its name.
+    It is empty for nets that are neither.
     """
-    if not net_name:
-        return None
+
+    is_power: bool
+    is_ground: bool
+    voltage: float | None
+    domain: str
+
+
+_NOT_A_RAIL = RailClassification(is_power=False, is_ground=False, voltage=None, domain="")
+
+
+def classify_rail(net_name: str | None) -> RailClassification:
+    """Classify a net by its name as a supply rail, a ground, or neither.
+
+    This is the one place that decides; the IR (`NetIR.from_name`) and the layout engine
+    (`classify_net_flag`) both ask here, so they cannot disagree. A net with a signal token in its
+    name (`VBUS_DET`, `3V3_EN`, `PWR_IND`) is never a rail. A rail voltage keeps its sign, so `-5V`
+    is -5.0 V.
+    """
+    if not net_name or not net_name.strip():
+        return _NOT_A_RAIL
     u = net_name.strip().upper()
+    bare = u.lstrip("+-")
     if is_ground_net(u):
-        return 0.0
+        return RailClassification(is_power=False, is_ground=True, voltage=0.0, domain=bare)
     if is_signal_like_net(u):
-        return None
+        return _NOT_A_RAIL
+
     if any(tok in u for tok in ("VBUS", "USB_5V", "USB_VBUS", "V_USB")):
-        return 5.0
+        return RailClassification(is_power=True, is_ground=False, voltage=5.0, domain="VBUS")
     if any(tok in u for tok in ("VBAT", "V_BAT", "BATT")):
-        return 3.7
+        return RailClassification(is_power=True, is_ground=False, voltage=3.7, domain="VBAT")
 
-    m_short = _VOLT_SHORTHAND_RE.search(u)
-    if m_short:
-        whole, frac = m_short.groups()
-        v = float(f"{whole}.{frac}")
+    m = _RAIL_VOLTAGE_RE.search(u)
+    if m:
+        whole, frac, letter = m.group(2), m.group(3), m.group(4)
+        v = float(f"{whole}.{frac}") if frac else float(whole)
         if 0.5 <= v <= 60.0:
-            return v
+            signed = -v if m.group(1) else v
+            return RailClassification(
+                is_power=True,
+                is_ground=False,
+                voltage=signed,
+                domain=f"{whole}V{frac or ''}{letter or ''}",
+            )
 
-    m_dec = _VOLT_DECIMAL_RE.search(u)
-    if m_dec:
-        v = float(m_dec.group(1))
-        if 0.5 <= v <= 60.0:
-            return v
+    if any(k in u for k in _POWER_RAIL_KEYWORDS) or bare in _POWER_RAIL_NAMES:
+        return RailClassification(is_power=True, is_ground=False, voltage=None, domain=bare)
+    return _NOT_A_RAIL
 
-    return None
+
+def infer_rail_voltage(net_name: str | None) -> float | None:
+    """Nominal DC rail voltage taken from a net name such as '3V3', '+5V' or '-5V'; None for other nets."""
+    return classify_rail(net_name).voltage
 
 
 def format_ohms(ohms: float) -> str:

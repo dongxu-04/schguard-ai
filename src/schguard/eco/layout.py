@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from pathlib import Path
 from typing import Literal
 
 from schguard.core.ir import ComponentIR, SchematicIR
-from schguard.core.units import infer_rail_voltage, is_ground_net, is_signal_like_net
+from schguard.core.units import classify_rail, is_ground_net
 from schguard.eda import CanvasElement, EdaClient, PinGeometry, SessionHandle
 
 Rect = tuple[float, float, float, float]
@@ -20,75 +19,6 @@ DEFAULT_SHEET_BOUNDS: Rect = (45.0, 40.0, 1125.0, 785.0)
 DEFAULT_TITLE_BLOCK: Rect = (435.0, 0.0, 1170.0, 220.0)
 MAJOR_GRID = 10.0
 FINE_GRID = 5.0
-
-_POWER_RAIL_PREFIXES = (
-    "VCC",
-    "VDD",
-    "VBUS",
-    "VBAT",
-    "VIN",
-    "VOUT",
-    "VSYS",
-    "VPP",
-    "VGH",
-    "VGL",
-    "VPWR",
-    "AVCC",
-    "AVDD",
-    "DVCC",
-    "DVDD",
-    "PVDD",
-    "IOVDD",
-    "+3V",
-    "+5V",
-    "+12V",
-    "+24V",
-    "+1V",
-)
-
-_POWER_RAIL_EXACT = {"PWR", "POWER", "PWR_IN", "PWR_OUT", "PWR_MAIN", "VMAIN", "VREG"}
-
-# Signal-role tokens that disqualify a net from getting a Power NetFlag symbol
-# (e.g. PWR_IND, PWR_GOOD, PWR_LED, VREF_SENSE, VBAT_ADC, LED_DRIVE).
-_SIGNAL_NET_TOKENS = {
-    "IND",
-    "INDICATOR",
-    "LED",
-    "DRV",
-    "DRIVE",
-    "GOOD",
-    "PG",
-    "PGOOD",
-    "OK",
-    "EN",
-    "ENABLE",
-    "CTRL",
-    "CTL",
-    "STAT",
-    "STATUS",
-    "FLAG",
-    "DET",
-    "DETECT",
-    "MON",
-    "SENSE",
-    "SNS",
-    "ADC",
-    "BTN",
-    "KEY",
-    "PWM",
-    "SIG",
-    "INT",
-    "IRQ",
-    "FAULT",
-    "FLT",
-    "ALERT",
-    "SHDN",
-    "FB",
-    "COMP",
-    "SS",
-    "BST",
-    "BOOT",
-}
 
 
 def snap_grid(value: float, step: float = MAJOR_GRID) -> float:
@@ -116,38 +46,29 @@ def _segment_bbox(p0: tuple[float, float], p1: tuple[float, float], pad: float =
 
 
 def classify_net_flag(net_name: str, ir: SchematicIR | None = None) -> NetFlagType | None:
-    """Return native JLCEDA NetFlag type for Power/Ground nets, or None for signal nets."""
+    """Return native JLCEDA NetFlag type for Power/Ground nets, or None for signal nets.
+
+    Rails are recognised by `classify_rail`, the same function the IR uses, so a net this returns
+    `Power` for is a power net in the IR as well, and a net with a signal token in its name
+    (`PWR_IND`, `VBUS_DET`) never gets a Power flag.
+    """
     s = (net_name or "").strip()
     if not s or s.startswith("$"):
         return None
     up = s.upper()
-    if is_ground_net(s):
+    rail = classify_rail(s)
+    if rail.is_ground:
         if up in {"AGND", "GNDA", "AVSS", "GND_A", "A_GND"}:
             return "AnalogGround"
         if up in {"PE", "EARTH", "CHASSIS", "FGND", "EGND", "EARTH_GND"}:
             return "ProtectGround"
         return "Ground"
 
-    # Guard against indicator/control/sense signals such as PWR_IND, VREF_SENSE, LED_DRIVE
-    tokens = {tok for tok in re.split(r"[^A-Z0-9]+", up) if tok}
-    if is_signal_like_net(s) or (tokens & _SIGNAL_NET_TOKENS):
-        return None
-
     if ir is not None:
         net_obj = ir.nets.get(s)
-        if net_obj is not None:
-            if net_obj.is_ground:
-                return "Ground"
-            if net_obj.is_power:
-                return "Power"
-
-    if infer_rail_voltage(s) is not None:
-        return "Power"
-    if up in _POWER_RAIL_EXACT:
-        return "Power"
-    if any(up == p or up.startswith(p + "_") or (up.startswith(p) and len(up) <= 10) for p in _POWER_RAIL_PREFIXES):
-        return "Power"
-    return None
+        if net_obj is not None and (net_obj.is_ground or net_obj.is_power):
+            return "Ground" if net_obj.is_ground else "Power"
+    return "Power" if rail.is_power else None
 
 
 def signal_stub_length(net_name: str, *, min_len: float = 40.0, max_len: float = 110.0) -> float:

@@ -9,9 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from .units import (
-    infer_rail_voltage,
-    is_ground_net,
-    is_signal_like_net,
+    classify_rail,
     normalize_footprint,
     parse_capacitance_farads,
     parse_current_amps,
@@ -306,22 +304,13 @@ class NetIR(BaseModel):
 
     @classmethod
     def from_name(cls, name: str, pins: list[NetPinRef] | None = None) -> NetIR:
-        gnd = is_ground_net(name)
-        sig = is_signal_like_net(name)
-        v = infer_rail_voltage(name)
-        pwr = (not gnd) and (not sig) and (
-            v is not None
-            or any(
-                k in name.upper()
-                for k in ("VCC", "VDD", "VBUS", "VIN", "VOUT", "VBAT", "VSYS", "PVDD", "AVDD")
-            )
-        )
+        rail = classify_rail(name)
         return cls(
             name=name,
             pins=pins or [],
-            inferred_voltage=v,
-            is_ground=gnd,
-            is_power=pwr,
+            inferred_voltage=rail.voltage,
+            is_ground=rail.is_ground,
+            is_power=rail.is_power,
         )
 
 

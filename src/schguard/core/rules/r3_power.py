@@ -616,7 +616,11 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                     and out_net.inferred_voltage is not None
                 ):
                     min_drop = spec.dropout_v
-                    headroom = round(in_net.inferred_voltage - out_net.inferred_voltage, 3)
+                    # On a negative rail the output is the pin closer to zero (−12 V in, −5 V out), so the
+                    # two are subtracted the other way round. Positive rails keep in − out, which stays
+                    # negative when an output rail sits above its input and must still be reported.
+                    both_negative = in_net.inferred_voltage < 0 and out_net.inferred_voltage < 0
+                    headroom = round(out_net.inferred_voltage - in_net.inferred_voltage if both_negative else in_net.inferred_voltage - out_net.inferred_voltage, 3)
                     if headroom < min_drop:
                         findings.append(
                             Finding(
