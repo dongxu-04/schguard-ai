@@ -162,45 +162,84 @@ def extract_datasheet_excerpts(file_path: Path, *, max_chars: int = 9000) -> lis
     raise ValueError(f"Unsupported datasheet file format: {file_path.suffix}")
 
 
+_SPEC_FIELD_TABLE: tuple[tuple[str, str, str, str], ...] = (
+    ("vref_v", "数值或 null", "V", "反馈基准电压（VREF、VFB 或参考电压）的典型值"),
+    ("vref_formula", "字符串", "-", "切片中给出的输出电压计算公式，逐字抄录"),
+    ("vin_min_v", "数值或 null", "V", "推荐工作输入电压范围的下限"),
+    ("vin_max_v", "数值或 null", "V", "推荐工作输入电压范围的上限"),
+    ("dropout_v", "数值或 null", "V", "稳压器的最小压差"),
+    ("output_voltage_v", "数值或 null", "V", "固定输出电压；输出可调时填 null"),
+    ("io_5v_tolerant", "true、false 或 null", "-", "IO 引脚是否耐 5 V"),
+    ("reset_pin", "字符串", "-", "复位引脚的名称"),
+    ("reset_needs_external_pullup", "true、false 或 null", "-", "复位引脚是否需要外部上拉"),
+    ("boot_pins", "字符串数组", "-", "启动模式选择引脚的名称"),
+    ("special_pin_notes", "字符串数组", "-", "切片中提到的关键外围电路或引脚约束"),
+    ("evidence", "对象数组", "-", "引文列表，每一项包含下面四个字段"),
+    ("evidence[].field", "字符串", "-", "这条引文支撑的字段名；支撑多个字段时用逗号分隔"),
+    ("evidence[].page", "整数或 null", "-", "这段引文所在切片的页码，即页首标记中的 N"),
+    ("evidence[].quote", "字符串", "-", "从切片逐字复制的原文，不要改写、补全或拼接不相邻的文字"),
+    ("evidence[].source", "字符串", "-", "留空，由程序填写"),
+)
+
+
 def build_datasheet_learn_messages(
     comp: ComponentIR,
     file_path: Path,
     excerpts: list[tuple[int, str]],
 ) -> list[dict[str, str]]:
-    """Construct strict evidence-grounded prompt for extracting a ChipSpecCard from datasheet text."""
+    """Construct strict evidence-grounded prompt for extracting a ChipSpecCard from datasheet text.
+
+    The JSON template shows the field names with null, [] and "" in place of values: an example
+    number would tell the model what to answer without reading the datasheet. What each field
+    means is stated in a table instead, and the only numbers in the prompt come from the excerpt.
+    """
     joined = "\n\n".join(f"--- [Page {pnum}] ---\n{txt}" for pnum, txt in excerpts)
+    field_table = "\n".join(f"| `{name}` | {kind} | {unit} | {meaning} |" for name, kind, unit, meaning in _SPEC_FIELD_TABLE)
     sys_msg = (
         "你是一位严谨的资深硬件数据手册解析专家。"
-        "你只能从下方提供的芯片数据手册原文切片中提取电气规格参数，严禁凭记忆猜测或编造未在原文中出现的数值。"
-        "每个提取出的关键参数必须在 evidence 列表中附上原文逐字摘录（quote）与页码（page）。"
-        "原文未提及的字段必须填 null 或空数组 []。"
+        "你只能从下方提供的芯片数据手册原文切片中提取电气规格参数，严禁凭记忆、常识或其他型号的资料猜测或编造数值。"
+        "每个提取出的关键参数都必须在 evidence 列表中附上原文逐字摘录（quote）与页码（page），"
+        "并且数值要能在引文中找到相同的数。"
+        "切片中没有依据的字段填 null，列表填 []，字符串填空字符串。"
     )
     user_msg = f"""[STAGE_DATASHEET_LEARN]
 目标器件：{comp.designator} | MPN={comp.mpn or comp.name} | LCSC={comp.lcsc_id or 'N/A'}
 数据手册文件：{file_path.name}
 
-数据手册关键页原文切片：
+数据手册原文切片（每页以 "--- [Page N] ---" 开头，N 是页码）：
 \"\"\"
 {joined}
 \"\"\"
 
-请严格输出如下 JSON 对象（未在原文明确给出的字段填 null 或 []）：
+请只依据上方切片填写下面的 JSON 对象。切片中没有依据的字段填 null，列表填 []，字符串填 ""。
+示例里的 null、[] 和 "" 都是占位符，需要你按切片内容填写。
+
+字段说明：
+| 字段 | 类型 | 单位 | 含义 |
+| :--- | :--- | :--- | :--- |
+{field_table}
+
+JSON 结构：
 {{
-  "vref_v": 0.8,
-  "vref_formula": "原文中的反馈输出电压公式（如 VOUT = VREF * (1 + R1/R2)），无则空字符串",
-  "vin_min_v": 3.5,
-  "vin_max_v": 28.0,
+  "vref_v": null,
+  "vref_formula": "",
+  "vin_min_v": null,
+  "vin_max_v": null,
   "dropout_v": null,
   "output_voltage_v": null,
   "io_5v_tolerant": null,
   "reset_pin": "",
   "reset_needs_external_pullup": null,
   "boot_pins": [],
-  "special_pin_notes": ["关键外围电路或引脚约束简述，无则 []"],
+  "special_pin_notes": [],
   "evidence": [
-    {{"source": "datasheet_pdf", "page": 1, "quote": "从上方切片逐字复制的支撑证据原文"}}
+    {{"field": "", "page": null, "quote": "", "source": ""}}
   ]
 }}
+
+要求：
+- 每个填了数值的字段，至少要有一条引文包含相同的数值。
+- 只输出一个 JSON 对象，不要输出解释文字。
 """
     return [
         {"role": "system", "content": sys_msg},
