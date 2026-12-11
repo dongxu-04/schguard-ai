@@ -153,17 +153,29 @@ Before presenting `candidate_eco_ops` to the user:
      directory that already holds files not created by SchGuard is refused rather than
      overwritten (`OUTPUT_DIR_NOT_OWNED`); one that overlaps the source project is
      rejected (`OUTPUT_DIR_OVERLAPS_SOURCE`). Pick another empty directory and retry.
-3. **Execute ONLY user-approved `op_id`s** (prefer `--output-dir` first for a safe copy):
+3. **Execute ONLY user-approved operations** (prefer `--output-dir` first for a safe copy):
+   Run `schguard check <project> --with-plan` first. It lists every candidate with a content
+   fingerprint, e.g. `ECO-01@3fa9c2d1`, and `--approve-op` takes exactly that ID:
    ```bash
    # Safe copy from an already-open local .eprj3 window (flushes edits first):
    schguard fix --attach --output-dir <path/to/revised_copy> \
      --lock-component R10 --lock-net LED_NET \
-     --approve-op ECO-01 --approve-op ECO-02
+     --approve-op ECO-01@3fa9c2d1 --approve-op ECO-02@8c41b0e7
 
    # Or direct local .eprj3 path:
    schguard fix <path/to/project.eprj3> --output-dir <path/to/revised_copy> \
-     --approve-op ECO-01
+     --approve-op ECO-01@3fa9c2d1
    ```
+   The fingerprint covers the rule, action, targets and parameters of the operation. `fix`
+   re-compiles the plan from the project as it is when it runs, so the ID is only accepted
+   when the operation it names is still the same one the user saw:
+   - `ECO-01@3fa9c2d1` (number and fingerprint): both must match.
+   - `3fa9c2d1` (fingerprint only): selects every operation with that content.
+   - `ECO-01` (number only): accepted in interactive use with a yellow warning, because the
+     number alone cannot tell whether the operation behind it changed; rejected under `--json`.
+   - Any ID that matches nothing (for example after the project was edited following `check`)
+     ends the run with exit code 1: nothing is executed and no report is written. The message
+     lists the IDs that are valid right now; run `check --with-plan` again and re-approve.
    Every write runs inside a SHA-256 directory snapshot guarded by 4 deterministic gates:
    `waitForAllDocsConsistent()` -> incremental DRC error diff (`0` new errors)
    -> scoped `checkComponentOverlaps()` -> locked & non-target netlist invariance

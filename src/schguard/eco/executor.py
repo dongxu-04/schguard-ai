@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -36,6 +38,23 @@ from .layout import (
 from .snapshot import ProjectSnapshot, compute_manifest, manifest_digest
 
 
+def _canonical(value: Any) -> Any:
+    """Turn an operation parameter into JSON data with a deterministic order.
+
+    Sets become sorted lists and mappings are ordered by key, so the same content always hashes the
+    same way regardless of how a rule happened to build its values.
+    """
+    if isinstance(value, dict):
+        return {str(key): _canonical(item) for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (set, frozenset)):
+        return sorted((_canonical(item) for item in value), key=repr)
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
 class EcoOperation(BaseModel):
     """Single atomic schematic revision operation."""
 
@@ -52,6 +71,34 @@ class EcoOperation(BaseModel):
     target_net: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
     reason: str = ""
+
+    @property
+    def fingerprint(self) -> str:
+        """Short digest of everything that determines what this operation does.
+
+        `op_id` is only a position in the plan, so it cannot tell whether the project changed between
+        `check` and `fix`. The digest covers the rule, action, targets and all parameters (including
+        `connected_nets`, because approvals of BOM replacements depend on the circuit role) but not the
+        free-text `reason`.
+        """
+        payload = json.dumps(
+            {
+                "rule_id": self.rule_id,
+                "action_type": self.action_type,
+                "target_designator": self.target_designator,
+                "target_net": self.target_net,
+                "params": _canonical(self.params),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+    @property
+    def ref_id(self) -> str:
+        """Approval token that names this exact operation, e.g. `ECO-01@3fa9c2d1`."""
+        return f"{self.op_id}@{self.fingerprint}"
 
 
 class EcoOperationResult(BaseModel):

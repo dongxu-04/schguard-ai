@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 from contextlib import AbstractContextManager, nullcontext
@@ -551,7 +552,11 @@ def check(
         help="锁定不可自动修改的网络名称（可多次传入，例如 --lock-net LED_NET）",
     ),
     headless: bool = typer.Option(True, "--headless/--gui", help="实机读取网表时是否使用无头模式（非 --attach 时生效）"),
-    with_plan: bool = typer.Option(False, "--with-plan", help="一并输出预编译候选 ECO 清单（含 ECO-01 等 op_id，供跨宿主 Skill 审批）"),
+    with_plan: bool = typer.Option(
+        False,
+        "--with-plan",
+        help="一并输出候选 ECO 清单，每项带 `ECO-01@指纹` 形式的审批 ID（供传给 `fix --approve-op`）",
+    ),
     out_file: Path | None = typer.Option(None, "--out", help="将结构化 JSON 体检报告写入指定文件"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出至标准输出"),
 ) -> None:
@@ -716,7 +721,9 @@ def check(
         if with_plan and compiled_ops is not None:
             payload = {
                 "audit": report.model_dump(),
-                "candidate_eco_ops": [o.model_dump() for o in compiled_ops],
+                "candidate_eco_ops": [
+                    {**op.model_dump(), "fingerprint": op.fingerprint, "ref_id": op.ref_id} for op in compiled_ops
+                ],
             }
             typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -736,7 +743,7 @@ def check(
             ptable.add_column("目标")
             ptable.add_column("说明")
             for op in compiled_ops:
-                ptable.add_row(op.op_id, op.rule_id, op.action_type, op.target_designator or op.target_net, op.reason)
+                ptable.add_row(op.ref_id, op.rule_id, op.action_type, op.target_designator or op.target_net, op.reason)
             console.print(ptable)
 
 
@@ -1037,10 +1044,119 @@ def _audit_for_approval(
     return ir, audit, drc, ov
 
 
-def _select_approved_ops(baseline: _FixBaseline, approve_op: list[str]) -> list[EcoOperation]:
-    """Keep only the operations whose op_id was explicitly approved via `--approve-op`."""
-    wanted_ids = {oid.strip().upper() for oid in approve_op if oid.strip()}
-    return [op for op in compile_eco_plan(baseline[1]) if op.op_id.upper() in wanted_ids]
+_APPROVE_OP_FORMS = "`ECO-01@1a2b3c4d`（编号加指纹）、`1a2b3c4d`（仅指纹）或 `ECO-01`（仅编号）"
+_OP_NUMBER_RE = re.compile(r"^ECO-\d+$")
+_OP_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def _parse_approve_op(raw: str) -> tuple[str, str] | None:
+    """Split an `--approve-op` token into `(number, fingerprint)`.
+
+    One half may be omitted (`ECO-01` or `1a2b3c4d`), but when `@` is present both are required: a token
+    with a missing half is most likely an ID that got truncated on the way in, so it is rejected.
+
+    Returns None when the token is not one of the accepted forms.
+    """
+    number, separator, fingerprint = (part.strip() for part in raw.strip().partition("@"))
+    if not separator:
+        # Without `@` the token is on its own: a plan number or a fingerprint, whichever shape it has.
+        if _OP_NUMBER_RE.fullmatch(number.upper()):
+            return number.upper(), ""
+        return ("", number.lower()) if _OP_FINGERPRINT_RE.fullmatch(number.lower()) else None
+    number, fingerprint = number.upper(), fingerprint.lower()
+    if not (number and fingerprint):
+        return None
+    if not (_OP_NUMBER_RE.fullmatch(number) and _OP_FINGERPRINT_RE.fullmatch(fingerprint)):
+        return None
+    return number, fingerprint
+
+
+def _describe_approve_op_mismatch(ops: list[EcoOperation], number: str, fingerprint: str) -> str:
+    """Explain why a well-formed token matched nothing in the current plan."""
+    if number:
+        current = next((op for op in ops if op.op_id == number), None)
+        if current is None:
+            return f"当前计划中没有 {number}。"
+        return f"{number} 的内容与批准时不一致（当前为 {current.ref_id}），工程可能在 check 之后被改动过。"
+    return f"当前计划中没有指纹为 {fingerprint} 的操作。"
+
+
+def _print_approve_op_plan(ops: list[EcoOperation], *, as_json: bool) -> None:
+    """List the IDs that could be approved right now, so the caller can pick a valid one."""
+    out = Console(stderr=True) if as_json else console
+    if not ops:
+        out.print("当前计划没有可自动执行的操作。")
+        return
+    out.print("当前计划可审批的操作 ID（由 `schguard check <工程> --with-plan` 输出）：")
+    for op in ops:
+        target = op.target_designator or op.target_net or "-"
+        out.print(f"  - {escape(op.ref_id)}  {escape(op.rule_id)}  {escape(op.action_type)}  {escape(target)}")
+
+
+def _check_approve_op_syntax(approve_op: list[str], *, as_json: bool) -> None:
+    """Reject malformed `--approve-op` tokens before any EDA session is opened."""
+    malformed = [token for token in approve_op if token.strip() and _parse_approve_op(token) is None]
+    if not malformed:
+        return
+    out = Console(stderr=True) if as_json else console
+    out.print("[red]错误：以下 --approve-op 的格式无效：[/red]")
+    for token in malformed:
+        out.print(f"  - {escape(token)}")
+    out.print(f"[red]可接受的写法：{_APPROVE_OP_FORMS}。[/red]")
+    raise typer.Exit(1)
+
+
+def _select_approved_ops(ops: list[EcoOperation], approve_op: list[str], *, as_json: bool) -> list[EcoOperation]:
+    """Resolve `--approve-op` tokens against the plan compiled from the project as it is right now.
+
+    - `ECO-01@1a2b3c4d`: number and fingerprint must both match.
+    - `1a2b3c4d`: selects every operation with that content.
+    - `ECO-01`: accepted outside `--json` with a warning; `--json` consumers cannot read the warning,
+      so for them it counts as unmatched.
+    If any token matches nothing, nothing is selected and the command exits with code 1.
+    """
+    selected: set[int] = set()
+    problems: list[str] = []
+    bare_numbers: list[str] = []
+    for raw in approve_op:
+        token = raw.strip()
+        if not token:
+            continue
+        parsed = _parse_approve_op(token)
+        if parsed is None:
+            problems.append(f"`{token}` 不是有效的操作 ID，应为 {_APPROVE_OP_FORMS}。")
+            continue
+        number, fingerprint = parsed
+        hits = [
+            index
+            for index, op in enumerate(ops)
+            if (not number or op.op_id == number) and (not fingerprint or op.fingerprint == fingerprint)
+        ]
+        if not hits:
+            problems.append(f"`{token}`：{_describe_approve_op_mismatch(ops, number, fingerprint)}")
+        elif number and not fingerprint and as_json:
+            problems.append(f"`{token}`：--json 模式要求带内容指纹的 ID（当前为 {ops[hits[0]].ref_id}）。")
+        else:
+            if number and not fingerprint:
+                bare_numbers.append(number)
+            selected.update(hits)
+
+    if problems:
+        out = Console(stderr=True) if as_json else console
+        out.print("[yellow]✗ 以下 --approve-op 没有匹配到当前计划的操作，未执行任何改版：[/yellow]")
+        for problem in problems:
+            out.print(f"  - {escape(problem)}")
+        _print_approve_op_plan(ops, as_json=as_json)
+        raise typer.Exit(1)
+
+    if bare_numbers:
+        console.print(
+            "[yellow]⚠ --approve-op "
+            + escape(", ".join(bare_numbers))
+            + " 未带内容指纹：如果工程在 check 之后有改动，执行的可能是另一项操作。"
+            "请改用 `ECO-01@<指纹>` 形式的 ID。[/yellow]"
+        )
+    return [ops[index] for index in sorted(selected)]
 
 
 def _run_fix(
@@ -1055,8 +1171,9 @@ def _run_fix(
     screenshots: bool,
     simulate_fault: bool,
     live_handle: SessionHandle | None = None,
-) -> EcoExecutionReport:
-    """Run exactly one ECO transaction on `target_idx`.
+    as_json: bool = False,
+) -> tuple[EcoExecutionReport, Path]:
+    """Run exactly one ECO transaction on `target_idx` and return `(report, report_dir)`.
 
     All `fix` modes converge here:
     - `live_handle` set: modify the attached window's project in place and reuse that window's session.
@@ -1079,6 +1196,7 @@ def _run_fix(
         session_ctx = eda.session(target_idx, headless=headless)
 
     with session_ctx as cli_handle:
+        selected_ops: list[EcoOperation] | None = None
         if approve_op:
             assert (live_handle or cli_handle) is not None
             baseline = _audit_for_approval(
@@ -1090,9 +1208,11 @@ def _run_fix(
                 locked_nets=lock_net,
                 store=store,
             )
-        return execute_eco_transaction(
+            # Selection happens against the project as it is now, so a stale approval cannot match.
+            selected_ops = _select_approved_ops(compile_eco_plan(baseline[1]), approve_op, as_json=as_json)
+        result = execute_eco_transaction(
             target_idx,
-            operations=_select_approved_ops(baseline, approve_op) if baseline is not None else None,
+            operations=selected_ops,
             locked_components=lock_component,
             locked_nets=lock_net,
             knowledge_store=store,
@@ -1104,6 +1224,7 @@ def _run_fix(
             existing_handle=live_handle or cli_handle,
             precomputed_baseline=baseline,
         )
+        return result, out_dir
 
 
 @app.command()
@@ -1133,7 +1254,10 @@ def fix(
     approve_op: list[str] = typer.Option(
         [],
         "--approve-op",
-        help="仅执行指定 op_id（如 --approve-op ECO-01，供宿主 Agent 精确审批；省略则执行全部合规候选）",
+        help=(
+            "仅执行指定操作（推荐传入 `schguard check --with-plan` 输出的 `ECO-01@指纹`，可多次传入；"
+            "只写 ECO-01 时会警告；ID 与当前计划不匹配时报错退出且不执行。省略则执行全部合规候选）"
+        ),
     ),
     lock_component: list[str] = typer.Option(
         [],
@@ -1164,6 +1288,7 @@ def fix(
     if not use_attach and project_path is None:
         console.print("[red]错误：请传入 .eprj3 工程路径，或使用 `--attach` 附着已打开的本地 .eprj3 窗口。[/red]")
         raise typer.Exit(1)
+    _check_approve_op_syntax(approve_op, as_json=as_json)
 
     eda = EdaClient()
     if use_attach:
@@ -1180,7 +1305,7 @@ def fix(
                     # Flush latest canvas edits first, then clone cleanly into output_dir without touching open GUI
                     eda.save_and_sync(live_handle)
                     target_idx = _prepare_target_project(live_handle.project_index, output_dir)
-                    result = _run_fix(
+                    result, out_dir = _run_fix(
                         eda,
                         target_idx,
                         approve_op=approve_op,
@@ -1190,9 +1315,10 @@ def fix(
                         headless=headless,
                         screenshots=screenshots,
                         simulate_fault=simulate_fault,
+                        as_json=as_json,
                     )
                 else:
-                    result = _run_fix(
+                    result, out_dir = _run_fix(
                         eda,
                         live_handle.project_index,  # type: ignore[arg-type]
                         approve_op=approve_op,
@@ -1203,6 +1329,7 @@ def fix(
                         screenshots=screenshots,
                         simulate_fault=simulate_fault,
                         live_handle=live_handle,
+                        as_json=as_json,
                     )
         except EdaCliError as exc:
             _print_cli_error(exc)
@@ -1210,7 +1337,7 @@ def fix(
     else:
         assert project_path is not None
         target_idx = _prepare_target_project(project_path, output_dir)
-        result = _run_fix(
+        result, out_dir = _run_fix(
             eda,
             target_idx,
             approve_op=approve_op,
@@ -1220,6 +1347,7 @@ def fix(
             headless=headless,
             screenshots=screenshots,
             simulate_fault=simulate_fault,
+            as_json=as_json,
         )
 
     md_path, html_path, _ = write_eco_reports(result, out_dir)
