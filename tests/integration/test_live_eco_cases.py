@@ -48,6 +48,32 @@ def test_live_eco_case01_usbc_i2c_and_bom_cost_reduction(tmp_path: Path) -> None
     assert res.overlaps_after == 0
     assert md_p.is_file() and html_p.is_file() and json_p.is_file()
 
+    # Verify engineer-grade schematic aesthetics: native Power/Ground NetFlags, vertical passives,
+    # zero rail text NetLabels, zero off-grid warnings, and zero A4 title-block intrusions!
+    eda = EdaClient()
+    with eda.session(board, headless=True) as h:
+        elems = eda.get_elements_in_region(h)
+        _, drc_after_check, _ = eda.collect_baseline(h)
+        flags = [e for e in elems if e.type == "NetFlag"]
+        labels = [e for e in elems if e.type == "NetLabel"]
+        added_res = [e for e in elems if e.type == "Component" and e.designator in {"R901", "R902", "R903", "R904"}]
+        assert len(added_res) == 4
+        assert any(f.net == "GND" for f in flags), "Missing native GND NetFlag symbol"
+        assert any(f.net == "3V3" for f in flags), "Missing native 3V3 Power NetFlag symbol"
+        assert not any((lbl.net or lbl.text).upper() in {"GND", "3V3", "VBUS"} for lbl in labels), (
+            f"Found forbidden rail NetLabel instead of NetFlag: {[lbl.net or lbl.text for lbl in labels]}"
+        )
+        for comp in added_res:
+            assert comp.x is not None and comp.y is not None
+            assert int(comp.rotation) % 180 == 90, f"{comp.designator} not vertical: rot={comp.rotation}"
+            assert comp.x % 5 == 0 and comp.y % 5 == 0, f"{comp.designator} off-grid: ({comp.x}, {comp.y})"
+            # Strictly outside A4 title block [435..1170, 0..220]
+            assert not (comp.x + 50 > 435.0 and comp.y - 55 < 220.0), (
+                f"{comp.designator} intruded into A4 Title Block at ({comp.x}, {comp.y})"
+            )
+        offgrid = [v for v in drc_after_check.violations if v.rule.upper() == "NETOBJECTONGRID"]
+        assert len(offgrid) == 0, f"Unexpected NETOBJECTONGRID warnings: {len(offgrid)}"
+
 
 @pytest.mark.eda
 def test_live_eco_case02_dcdc_fb_divider_sub_1pct_and_decoupling(tmp_path: Path) -> None:

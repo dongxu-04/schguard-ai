@@ -1,5 +1,5 @@
 {
-  "name": "case01_usbc_i2c_sensor",
+  "name": "minimal_board",
   "owner_uuid": "f99ce806d0090e463919d22575c4b20a",
   "creator_uuid": "f99ce806d0090e463919d22575c4b20a",
   "created_at": "2026-09-09 14:11:42",
@@ -31,8 +31,8 @@
         "name": "Schematic1",
         "board": "69a6820c0a846d2c",
         "source": "",
-        "version": "1796698676660",
-        "updateTime": 1796698676660
+        "version": "1796988112936",
+        "updateTime": 1796988112936
       }
     },
     "sheets": {
@@ -42,8 +42,8 @@
         "schematic_uuid": "d79b436472228ca9",
         "zIndex": 1,
         "source": "",
-        "version": "1796698676660",
-        "updateTime": 1796698676660
+        "version": "1796988112936",
+        "updateTime": 1796988112936
       }
     },
     "pcbs": {

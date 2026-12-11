@@ -7,19 +7,25 @@ from pathlib import Path
 from schguard.core import ComponentIR, NetIR, NetPinRef, PinConnection, SchematicIR, build_ir_from_netlist
 from schguard.core.rules import run_audit
 from schguard.eco import (
+    DEFAULT_TITLE_BLOCK,
     EcoExecutionReport,
     EcoOperationResult,
     GateCheckResult,
+    SchematicLayoutPlanner,
     SlotAllocator,
     check_netlist_invariance,
+    classify_net_flag,
     compile_eco_plan,
     is_candidate_non_degrading,
     lookup_curated_basic_lcsc,
     render_html_report,
     render_markdown_report,
+    wire_vertical_decoupling_cap,
+    wire_vertical_pull_resistor,
+    wire_vertical_reset_rc_totem,
     write_eco_reports,
 )
-from schguard.eda import DeviceRecord
+from schguard.eda import CanvasElement, DeviceRecord, PinGeometry, ProjectIdentity, SessionHandle
 
 
 def test_curated_basic_part_lookup() -> None:
@@ -209,3 +215,114 @@ def test_eco_report_markdown_and_html_output(tmp_path: Path) -> None:
     assert "COMMITTED" in html_out and "G1_DRC" in html_out
     md_p, html_p, json_p = write_eco_reports(rep, tmp_path / "reports")
     assert md_p.is_file() and html_p.is_file() and json_p.is_file()
+
+
+def test_layout_planner_classifies_net_flags_and_avoids_title_block_and_wires() -> None:
+    assert classify_net_flag("3V3") == "Power"
+    assert classify_net_flag("3V3_AUX") == "Power"
+    assert classify_net_flag("VBUS") == "Power"
+    assert classify_net_flag("GND") == "Ground"
+    assert classify_net_flag("AGND") == "AnalogGround"
+    assert classify_net_flag("USB_CC1") is None
+    assert classify_net_flag("I2C_SCL") is None
+    assert classify_net_flag("VBAT_SENSE") is None
+    assert classify_net_flag("PWR_IND") is None
+    assert classify_net_flag("PWR_GOOD") is None
+    assert classify_net_flag("VREF_SENSE") is None
+    assert classify_net_flag("LED_DRIVE") is None
+    assert classify_net_flag("MCU_EN") is None
+
+    ir = SchematicIR(
+        components=[
+            ComponentIR(unique_id="u1", designator="U1", x=650.0, y=540.0, bbox=(610.0, 500.0, 690.0, 580.0)),
+        ]
+    )
+    existing_wire = CanvasElement(type="Wire", line=[[700.0, 540.0], [820.0, 540.0]])
+    planner = SchematicLayoutPlanner(ir, canvas_elements_by_page={"P1": [existing_wire]})
+
+    # Even if anchored near bottom-right title block, allocated block MUST stay strictly outside title block
+    cols = planner.allocate_group_columns(count=2, anchor=(700.0, 120.0), prefer_side="right")
+    assert len(cols) == 2
+    for cx, cy in cols:
+        assert cx % 10 == 0 and cy % 10 == 0
+        # Must not overlap A4 Title Block [435..1170, 0..220]
+        assert not (cx + 60 > DEFAULT_TITLE_BLOCK[0] and cy - 65 < DEFAULT_TITLE_BLOCK[3])
+    # Horizontally aligned sibling pair
+    assert cols[0][1] == cols[1][1]
+
+
+def test_vertical_circuit_templates_use_native_net_flags_and_zero_rail_net_labels() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.wires: list[list[list[float]]] = []
+            self.canvas_wires: list[list[list[float]]] = []
+            self.flags: list[tuple[str, str, float, float, int]] = []
+            self.labels: list[tuple[str, float, float]] = []
+
+        def get_pin_geometry(self, handle, pid: str, page_name=None):
+            if pid == "res_top":
+                return [PinGeometry(pin_number="2", x=300.0, y=560.0, side="top"), PinGeometry(pin_number="1", x=300.0, y=520.0, side="bottom")]
+            if pid == "cap_bot":
+                return [PinGeometry(pin_number="2", x=300.0, y=480.0, side="top"), PinGeometry(pin_number="1", x=300.0, y=440.0, side="bottom")]
+            return [PinGeometry(pin_number="2", x=200.0, y=520.0, side="top"), PinGeometry(pin_number="1", x=200.0, y=480.0, side="bottom")]
+
+        def add_wire(self, handle, *, points, net=None, page_name=None):
+            self.wires.append(points)
+            return {"primitiveId": "w"}
+
+        def add_canvas_wires(self, handle, *, segments, net=None, page_name=None):
+            self.canvas_wires.extend(segments)
+            return len(segments)
+
+        def add_net_flag(self, handle, *, flag_type, net, x, y, rotation=0, mirror=False, page_name=None):
+            self.flags.append((flag_type, net, x, y, rotation))
+            return {"primitiveId": "f"}
+
+        def add_net_label(self, handle, *, x, y, net, rotation=0, page_name=None):
+            self.labels.append((net, x, y))
+            return {"primitiveId": "l"}
+
+    handle = SessionHandle(
+        session_id="s1",
+        identity=ProjectIdentity(project_id="p1", schematic_name="S1", page_name="P1"),
+    )
+    fc = FakeClient()
+
+    # 1. Vertical decoupling cap -> Power flag on top, Ground flag on bottom, ZERO text NetLabels!
+    wire_vertical_decoupling_cap(fc, handle, primitive_id="c1", rail_net="3V3", ground_net="GND")  # type: ignore[arg-type]
+    assert ("Power", "3V3", 200.0, 530.0, 0) in fc.flags
+    assert ("Ground", "GND", 200.0, 470.0, 0) in fc.flags
+    assert fc.labels == []
+
+    # 2. Vertical pull-down -> signal NetLabel on left top stub, Ground flag on bottom
+    fc2 = FakeClient()
+    wire_vertical_pull_resistor(fc2, handle, primitive_id="r1", signal_net="USB_CC1", rail_net="GND")  # type: ignore[arg-type]
+    assert ("Ground", "GND", 200.0, 470.0, 0) in fc2.flags
+    assert len(fc2.labels) == 1 and fc2.labels[0][0] == "USB_CC1"
+    assert all(lbl[0] != "GND" for lbl in fc2.labels)
+
+    # 3. Unified Reset RC totem-pole -> Power top, exact T-junction tap EN, Ground bottom
+    fc3 = FakeClient()
+    wire_vertical_reset_rc_totem(
+        fc3,  # type: ignore[arg-type]
+        handle,
+        res_primitive_id="res_top",
+        cap_primitive_id="cap_bot",
+        signal_net="EN",
+        rail_net="3V3",
+        ground_net="GND",
+    )
+    assert ("Power", "3V3", 300.0, 570.0, 0) in fc3.flags
+    assert ("Ground", "GND", 300.0, 430.0, 0) in fc3.flags
+    assert [lbl[0] for lbl in fc3.labels] == ["EN"]
+    # Verify native canvas T-junction connects R_bot <-> C_top with horizontal branch at midpoint (300, 500)
+    assert [[300.0, 520.0], [300.0, 480.0]] in fc3.canvas_wires
+    assert any(seg[0] == [300.0, 500.0] for seg in fc3.canvas_wires)
+
+    # 4. Exact un-snapped pin coordinate preservation (half-grid IC pins must never lose contact)
+    from schguard.eco.layout import attach_net_endpoint
+
+    fc4 = FakeClient()
+    attach_net_endpoint(fc4, handle, pin_x=382.5, pin_y=517.5, net_name="BUCK_FB", direction="left")  # type: ignore[arg-type]
+    assert fc4.wires[0][0] == [382.5, 517.5]
+    assert fc4.labels[0][0] == "BUCK_FB" and fc4.labels[0][2] == 517.5

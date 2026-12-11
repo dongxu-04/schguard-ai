@@ -18,10 +18,21 @@ from schguard.core import (
     load_esch2_overlays,
 )
 from schguard.core.rules import run_audit
-from schguard.core.units import parse_capacitance_farads
-from schguard.eda import DrcReport, EdaClient, OverlapReport, PinGeometry, SessionHandle
+from schguard.core.units import is_ground_net, parse_capacitance_farads
+from schguard.eda import CanvasElement, DrcReport, EdaClient, OverlapReport, PinGeometry, SessionHandle
 
 from .bom_matcher import resolve_basic_part
+from .layout import (
+    DEFAULT_TITLE_BLOCK,
+    SchematicLayoutPlanner,
+    attach_net_endpoint,
+    classify_net_flag,
+    signal_stub_length,
+    snap_grid,
+    wire_vertical_decoupling_cap,
+    wire_vertical_pull_resistor,
+    wire_vertical_reset_rc_totem,
+)
 from .snapshot import ProjectSnapshot, compute_manifest, manifest_digest
 
 
@@ -102,15 +113,15 @@ def _rects_overlap(
 
 
 class SlotAllocator:
-    """Multi-page AABB collision-avoiding placement grid using real .esch2 symbol bounding boxes."""
+    """Multi-page AABB collision-avoiding placement grid using real .esch2 BBOX & title-block exclusion."""
 
     def __init__(
         self,
         ir: SchematicIR,
         *,
         symbol_margin: float = 40.0,
-        passive_half_w: float = 58.0,
-        passive_half_h: float = 34.0,
+        passive_half_w: float = 65.0,
+        passive_half_h: float = 55.0,
     ) -> None:
         self.symbol_margin = symbol_margin
         self.passive_half_w = passive_half_w
@@ -118,6 +129,10 @@ class SlotAllocator:
         self.default_page = ir.page_name or "P1"
         self.occupied_boxes: dict[str, list[tuple[float, float, float, float]]] = {}
         self.used_designators: set[str] = {c.designator.upper() for c in ir.components}
+
+        pages_seen = {c.page_name or self.default_page for c in ir.components} | {self.default_page}
+        for pg in pages_seen:
+            self.occupied_boxes.setdefault(pg, []).append(DEFAULT_TITLE_BLOCK)
 
         for c in ir.components:
             page = c.page_name or self.default_page
@@ -139,62 +154,80 @@ class SlotAllocator:
         return des
 
     def allocate_position(self, page_name: str | None = None) -> tuple[float, float]:
-        """Find a collision-free coordinate inside A4 bounds on the requested page."""
+        """Find a collision-free 10-grid coordinate inside A4 bounds, strictly outside the title block."""
         page = page_name or self.default_page
-        obstacles = self.occupied_boxes.setdefault(page, [])
+        obstacles = self.occupied_boxes.setdefault(page, [DEFAULT_TITLE_BLOCK])
         hw, hh = self.passive_half_w, self.passive_half_h
 
-        for y in range(160, 710, 80):
-            for x in range(200, 1020, 130):
+        for y in range(680, 230, -110):
+            for x in range(140, 1020, 140):
                 cand_box = (x - hw, y - hh, x + hw, y + hh)
                 if not any(_rects_overlap(cand_box, obs) for obs in obstacles):
                     obstacles.append(cand_box)
-                    return float(x), float(y)
+                    return snap_grid(float(x)), snap_grid(float(y))
 
-        # Fallback row if sheet is extremely dense
+        # Fallback row in upper safe region if sheet is extremely dense
         idx = len(obstacles)
-        pt = (200.0 + 130.0 * (idx % 6), 740.0)
+        pt = (snap_grid(140.0 + 140.0 * (idx % 6)), 730.0)
         obstacles.append((pt[0] - hw, pt[1] - hh, pt[0] + hw, pt[1] + hh))
         return pt
 
 
-def _outward_stub_delta(pin: PinGeometry, cx: float, cy: float, stub: float = 30.0) -> tuple[float, float]:
+def _pin_direction(pin: PinGeometry, cx: float, cy: float) -> Literal["up", "down", "left", "right"]:
     s = (pin.side or "").strip().lower()
     if s == "left":
-        return -stub, 0.0
+        return "left"
     if s == "right":
-        return stub, 0.0
+        return "right"
     if s == "top":
-        return 0.0, stub
+        return "up"
     if s == "bottom":
-        return 0.0, -stub
+        return "down"
     dx = pin.x - cx
     if abs(dx) > 1e-3:
-        return (stub if dx > 0 else -stub), 0.0
+        return "right" if dx > 0 else "left"
     dy = pin.y - cy
-    return 0.0, (stub if dy >= 0 else -stub)
+    return "up" if dy >= 0 else "down"
 
 
-def _wire_two_pin_passive(
+def _find_target_pin_geometry(
     client: EdaClient,
     handle: SessionHandle,
-    primitive_id: str,
-    cx: float,
-    cy: float,
-    net1: str,
-    net2: str,
+    comp: ComponentIR | None,
     *,
+    pin_name: str = "",
+    net_name: str = "",
     page_name: str | None = None,
-    stub: float = 30.0,
-) -> None:
-    pins = client.get_pin_geometry(handle, primitive_id, page_name=page_name)
-    if len(pins) < 2:
-        raise RuntimeError(f"Expected >=2 pins for passive {primitive_id}, got {len(pins)}")
-    for pin, net_name in ((pins[0], net1), (pins[1], net2)):
-        ddx, ddy = _outward_stub_delta(pin, cx, cy, stub=stub)
-        ex, ey = pin.x + ddx, pin.y + ddy
-        client.add_wire(handle, points=[[pin.x, pin.y], [ex, ey]], page_name=page_name)
-        client.add_net_label(handle, x=ex, y=ey, net=net_name, page_name=page_name)
+    cache: dict[str, list[PinGeometry]] | None = None,
+) -> PinGeometry | None:
+    """Resolve exact world-space geometry for a specific pin (by name or connected net) on `comp`."""
+    if comp is None or not comp.primitive_id:
+        return None
+    pins_geom: list[PinGeometry]
+    if cache is not None and comp.primitive_id in cache:
+        pins_geom = cache[comp.primitive_id]
+    else:
+        try:
+            pins_geom = client.get_pin_geometry(handle, comp.primitive_id, page_name=page_name)
+        except Exception:
+            pins_geom = []
+        if cache is not None:
+            cache[comp.primitive_id] = pins_geom
+
+    if pin_name:
+        want = pin_name.strip().upper()
+        hit = next((pg for pg in pins_geom if pg.pin_name.upper() == want or pg.pin_number.upper() == want), None)
+        if hit is not None:
+            return hit
+
+    if net_name:
+        want_net = net_name.strip().upper()
+        matched_nums = {p.number.upper() for p in comp.pins.values() if p.net.upper() == want_net}
+        if matched_nums:
+            hit = next((pg for pg in pins_geom if pg.pin_number.upper() in matched_nums), None)
+            if hit is not None:
+                return hit
+    return None
 
 
 def _ensure_floating_pin_labeled(
@@ -204,28 +237,41 @@ def _ensure_floating_pin_labeled(
     pin_name: str,
     target_net: str,
     *,
+    ir: SchematicIR | None = None,
     page_name: str | None = None,
-    stub: float = 30.0,
+    pin_cache: dict[str, list[PinGeometry]] | None = None,
 ) -> bool:
-    """If `comp.<pin_name>` is currently floating (net == ''), wire an outward stub & net label to it."""
+    """If `comp.<pin_name>` is currently floating (net == ''), attach a grid-snapped stub & NetFlag/NetLabel."""
     if comp is None or not comp.primitive_id or not pin_name or not target_net:
         return False
-    # Check whether pin already has a net in IR
     matched_ir_pins = [p for p in comp.pins.values() if p.name.upper() == pin_name.upper()]
     if matched_ir_pins and any(p.net for p in matched_ir_pins):
         return False
 
-    pins_geom = client.get_pin_geometry(handle, comp.primitive_id, page_name=page_name)
-    target_geom = next((pg for pg in pins_geom if pg.pin_name.upper() == pin_name.upper()), None)
+    target_geom = _find_target_pin_geometry(
+        client,
+        handle,
+        comp,
+        pin_name=pin_name,
+        page_name=page_name,
+        cache=pin_cache,
+    )
     if target_geom is None:
         return False
 
     cx = comp.x if comp.x is not None else target_geom.x
     cy = comp.y if comp.y is not None else target_geom.y
-    ddx, ddy = _outward_stub_delta(target_geom, cx, cy, stub=stub)
-    ex, ey = target_geom.x + ddx, target_geom.y + ddy
-    client.add_wire(handle, points=[[target_geom.x, target_geom.y], [ex, ey]], page_name=page_name)
-    client.add_net_label(handle, x=ex, y=ey, net=target_net, page_name=page_name)
+    direction = _pin_direction(target_geom, cx, cy)
+    attach_net_endpoint(
+        client,
+        handle,
+        pin_x=target_geom.x,
+        pin_y=target_geom.y,
+        net_name=target_net,
+        direction=direction,
+        ir=ir,
+        page_name=page_name,
+    )
     return True
 
 
@@ -450,9 +496,106 @@ def execute_eco_transaction(
                     if b_png:
                         before_png_str = str(b_png)
 
-                allocator = SlotAllocator(ir_before)
+                # Build full-canvas 2D obstacle map (existing components, wires, flags, labels, title block)
+                canvas_by_page: dict[str, list[CanvasElement]] = {}
+                page_list = [p.page_name for p in handle.pages] or [handle.identity.page_name]
+                for pg_name in dict.fromkeys(page_list):
+                    canvas_by_page[pg_name] = eda.get_elements_in_region(handle, page_name=pg_name)
+
+                planner = SchematicLayoutPlanner(
+                    ir_before,
+                    proj_dir=proj_dir,
+                    canvas_elements_by_page=canvas_by_page,
+                )
+                pin_geom_cache: dict[str, list[PinGeometry]] = {}
                 any_applied = False
                 default_gnd = ir_before.preferred_ground_net()
+
+                # Pre-allocate horizontally aligned column groups for sibling additive ops
+                # (e.g. Type-C CC1+CC2 pull-downs near J1, I2C SCL+SDA pull-ups near U1, decoupling banks)
+                def _resolve_op_anchor_comp(op_item: EcoOperation) -> ComponentIR | None:
+                    if op_item.target_designator:
+                        c_hit = ir_before.component_by_designator(op_item.target_designator)
+                        if c_hit is not None:
+                            return c_hit
+                    if op_item.target_net:
+                        peers = ir_before.components_on_net(op_item.target_net)
+                        ic_or_conn = [p for p in peers if p.category in {"ic", "connector"}]
+                        if ic_or_conn:
+                            return ic_or_conn[0]
+                        if peers:
+                            return peers[0]
+                    return None
+
+                grouped_ops: dict[tuple[str, str, str, bool], list[EcoOperation]] = {}
+                for op_item in plan:
+                    if op_item.action_type not in {"add_pull_resistor", "add_decoupling_cap"}:
+                        continue
+                    if op_item.target_designator and op_item.target_designator.upper() in lock_comps:
+                        continue
+                    if op_item.target_net and op_item.target_net.upper() in lock_nets:
+                        continue
+                    ac = _resolve_op_anchor_comp(op_item)
+                    pg = (ac.page_name if ac and ac.page_name else handle.identity.page_name)
+                    rail_val = str(op_item.params.get("rail") or default_gnd)
+                    is_pd = (
+                        op_item.action_type == "add_pull_resistor"
+                        and (classify_net_flag(rail_val, ir_before) in {"Ground", "AnalogGround", "ProtectGround"} or is_ground_net(rail_val))
+                    )
+                    gkey = (pg, ac.designator.upper() if ac else "", op_item.action_type, is_pd)
+                    grouped_ops.setdefault(gkey, []).append(op_item)
+
+                preallocated_centers: dict[str, tuple[float, float]] = {}
+                for (pg, _ades, act_type, _is_pd), ops_in_grp in grouped_ops.items():
+                    ac = _resolve_op_anchor_comp(ops_in_grp[0])
+                    sample_pins: list[PinGeometry] = []
+                    for oi in ops_in_grp:
+                        pg_hit = _find_target_pin_geometry(
+                            eda,
+                            handle,
+                            ac,
+                            pin_name=str(oi.params.get("pin_name") or ""),
+                            net_name=oi.target_net,
+                            page_name=pg,
+                            cache=pin_geom_cache,
+                        )
+                        if pg_hit is not None:
+                            sample_pins.append(pg_hit)
+                    if sample_pins:
+                        avg_x = sum(p.x for p in sample_pins) / len(sample_pins)
+                        avg_y = sum(p.y for p in sample_pins) / len(sample_pins)
+                        anchor_xy: tuple[float, float] | None = (avg_x, avg_y)
+                        pref_side = sample_pins[0].side or ""
+                    else:
+                        anchor_xy, pref_side = planner.component_anchor(ac)
+
+                    if act_type == "add_decoupling_cap":
+                        centers = planner.allocate_group_columns(
+                            count=len(ops_in_grp),
+                            col_pitch=80.0,
+                            block_height=140.0,
+                            left_pad=35.0,
+                            right_pad=50.0,
+                            page_name=pg,
+                            anchor=anchor_xy,
+                            prefer_side=pref_side,
+                        )
+                    else:
+                        max_stub = max(signal_stub_length(oi.target_net) for oi in ops_in_grp)
+                        lpad = max(65.0, max_stub + 10.0)
+                        rpad = 60.0
+                        centers = planner.allocate_group_columns(
+                            count=len(ops_in_grp),
+                            col_pitch=lpad + rpad,
+                            block_height=140.0,
+                            left_pad=lpad,
+                            right_pad=rpad,
+                            page_name=pg,
+                            anchor=anchor_xy,
+                            prefer_side=pref_side,
+                        )
+                    for oi, pt in zip(ops_in_grp, centers):
+                        preallocated_centers[oi.op_id] = pt
 
                 for op in plan:
                     # Defense-in-depth lock checks (component + net + component's attached nets)
@@ -622,52 +765,80 @@ def execute_eco_transaction(
                                 )
                                 continue
 
-                            target_comp = (
-                                ir_before.component_by_designator(op.target_designator)
-                                if op.target_designator
-                                else None
-                            )
+                            target_comp = _resolve_op_anchor_comp(op)
                             target_page = (
                                 target_comp.page_name
                                 if target_comp and target_comp.page_name
                                 else handle.identity.page_name
                             )
+                            pin_missing = bool(op.params.get("pin_missing_net"))
+                            target_pin_geom = _find_target_pin_geometry(
+                                eda,
+                                handle,
+                                target_comp,
+                                pin_name=str(op.params.get("pin_name") or ""),
+                                net_name=op.target_net,
+                                page_name=target_page,
+                                cache=pin_geom_cache,
+                            )
 
-                            # Auto-stub truly floating IC/connector pins before placing pull resistor
-                            pin_labeled = False
-                            if op.params.get("pin_missing_net") and target_comp is not None:
-                                pin_labeled = _ensure_floating_pin_labeled(
-                                    eda,
-                                    handle,
-                                    target_comp,
-                                    str(op.params.get("pin_name") or ""),
-                                    op.target_net,
+                            if op.op_id in preallocated_centers:
+                                cx, cy = preallocated_centers[op.op_id]
+                            else:
+                                anc, pside = planner.component_anchor(target_comp, pin_geom=target_pin_geom)
+                                max_stub = signal_stub_length(op.target_net)
+                                lpad = max(65.0, max_stub + 10.0)
+                                cx, cy = planner.allocate_group_columns(
+                                    count=1,
+                                    col_pitch=lpad + 60.0,
+                                    left_pad=lpad,
+                                    right_pad=60.0,
                                     page_name=target_page,
-                                )
+                                    anchor=anc,
+                                    prefer_side=pside,
+                                )[0]
 
-                            cx, cy = allocator.allocate_position(page_name=target_page)
-                            des = allocator.next_designator("R")
+                            des = planner.next_designator("R")
                             placed = eda.add_component(
                                 handle,
                                 library_uuid=cand.library_uuid,
                                 name=cand.name,
                                 x=cx,
                                 y=cy,
+                                rotation=90,
                                 designator=des,
                                 page_name=target_page,
                             )
-                            _wire_two_pin_passive(
+                            direct_wired = wire_vertical_pull_resistor(
                                 eda,
                                 handle,
-                                placed["primitiveId"],
-                                cx,
-                                cy,
-                                op.target_net,
-                                rail,
+                                primitive_id=placed["primitiveId"],
+                                signal_net=op.target_net,
+                                rail_net=rail,
+                                ir=ir_before,
+                                omap=planner.page_map(target_page),
+                                direct_pin=target_pin_geom if pin_missing else None,
+                                pin_was_floating=pin_missing,
                                 page_name=target_page,
                             )
+                            pin_labeled = False
+                            if pin_missing and not direct_wired and target_comp is not None:
+                                pin_labeled = _ensure_floating_pin_labeled(
+                                    eda,
+                                    handle,
+                                    target_comp,
+                                    str(op.params.get("pin_name") or ""),
+                                    op.target_net,
+                                    ir=ir_before,
+                                    page_name=target_page,
+                                    pin_cache=pin_geom_cache,
+                                )
                             any_applied = True
-                            stub_note = "（已自动从悬空引脚引线打标）" if pin_labeled else ""
+                            stub_note = (
+                                "（已 L 型导线直连悬空脚并挂载原生电源/地符号）"
+                                if direct_wired
+                                else ("（已自动从悬空引脚引线打标并挂载原生电源/地符号）" if pin_labeled else "")
+                            )
                             op_results.append(
                                 EcoOperationResult(
                                     op_id=op.op_id,
@@ -676,7 +847,7 @@ def execute_eco_transaction(
                                     target=op.target_net,
                                     status="APPLIED",
                                     detail=(
-                                        f"新增基础库电阻 {des} ({cand.value}, {cand.lcsc_id}) "
+                                        f"新增竖直基础库电阻 {des} ({cand.value}, {cand.lcsc_id}) "
                                         f"连接 {op.target_net} <-> {rail} @ ({cx:g},{cy:g}){stub_note}"
                                     ),
                                     new_lcsc=cand.lcsc_id,
@@ -713,47 +884,57 @@ def execute_eco_transaction(
                                 )
                                 continue
 
-                            target_comp = (
-                                ir_before.component_by_designator(op.target_designator)
-                                if op.target_designator
-                                else None
-                            )
+                            target_comp = _resolve_op_anchor_comp(op)
                             target_page = (
                                 target_comp.page_name
                                 if target_comp and target_comp.page_name
                                 else handle.identity.page_name
                             )
-
+                            pin_missing = bool(op.params.get("pin_missing_net"))
                             pin_labeled = False
-                            if op.params.get("pin_missing_net") and target_comp is not None:
+                            if pin_missing and target_comp is not None:
                                 pin_labeled = _ensure_floating_pin_labeled(
                                     eda,
                                     handle,
                                     target_comp,
                                     str(op.params.get("pin_name") or ""),
                                     rail,
+                                    ir=ir_before,
                                     page_name=target_page,
+                                    pin_cache=pin_geom_cache,
                                 )
 
-                            cx, cy = allocator.allocate_position(page_name=target_page)
-                            des = allocator.next_designator("C")
+                            if op.op_id in preallocated_centers:
+                                cx, cy = preallocated_centers[op.op_id]
+                            else:
+                                anc, pside = planner.component_anchor(target_comp)
+                                cx, cy = planner.allocate_group_columns(
+                                    count=1,
+                                    col_pitch=80.0,
+                                    left_pad=35.0,
+                                    right_pad=50.0,
+                                    page_name=target_page,
+                                    anchor=anc,
+                                    prefer_side=pside,
+                                )[0]
+                            des = planner.next_designator("C")
                             placed = eda.add_component(
                                 handle,
                                 library_uuid=cand.library_uuid,
                                 name=cand.name,
                                 x=cx,
                                 y=cy,
+                                rotation=90,
                                 designator=des,
                                 page_name=target_page,
                             )
-                            _wire_two_pin_passive(
+                            wire_vertical_decoupling_cap(
                                 eda,
                                 handle,
-                                placed["primitiveId"],
-                                cx,
-                                cy,
-                                rail,
-                                gnd_net,
+                                primitive_id=placed["primitiveId"],
+                                rail_net=rail,
+                                ground_net=gnd_net,
+                                ir=ir_before,
                                 page_name=target_page,
                             )
                             any_applied = True
@@ -766,7 +947,7 @@ def execute_eco_transaction(
                                     target=rail,
                                     status="APPLIED",
                                     detail=(
-                                        f"新增基础库滤波/去耦电容 {des} ({cand.value}, {cand.lcsc_id}) "
+                                        f"新增竖直基础库滤波/去耦电容 {des} ({cand.value}, {cand.lcsc_id}) "
                                         f"连接 {rail} <-> {gnd_net} @ ({cx:g},{cy:g}){stub_note}"
                                     ),
                                     new_lcsc=cand.lcsc_id,
@@ -795,77 +976,142 @@ def execute_eco_transaction(
                                 target_farads=100e-9,
                                 preferred_lcsc=str(op.params.get("preferred_cap_lcsc") or "C14663"),
                             )
-                            target_comp = (
-                                ir_before.component_by_designator(op.target_designator)
-                                if op.target_designator
-                                else None
-                            )
+                            target_comp = _resolve_op_anchor_comp(op)
                             target_page = (
                                 target_comp.page_name
                                 if target_comp and target_comp.page_name
                                 else handle.identity.page_name
                             )
-
-                            pin_labeled = False
-                            if op.params.get("pin_missing_net") and target_comp is not None:
-                                pin_labeled = _ensure_floating_pin_labeled(
-                                    eda,
-                                    handle,
-                                    target_comp,
-                                    str(op.params.get("pin_name") or ""),
-                                    op.target_net,
-                                    page_name=target_page,
-                                )
+                            pin_missing = bool(op.params.get("pin_missing_net"))
+                            target_pin_geom = _find_target_pin_geometry(
+                                eda,
+                                handle,
+                                target_comp,
+                                pin_name=str(op.params.get("pin_name") or ""),
+                                net_name=op.target_net,
+                                page_name=target_page,
+                                cache=pin_geom_cache,
+                            )
+                            anc, pside = planner.component_anchor(target_comp, pin_geom=target_pin_geom)
 
                             created: list[str] = []
-                            if r_cand:
-                                rx, ry = allocator.allocate_position(page_name=target_page)
-                                rdes = allocator.next_designator("R")
+                            direct_wired = False
+                            if r_cand and c_cand:
+                                # Unified vertical Reset RC totem-pole: Power -> R -> midpoint tap -> C -> Ground
+                                tcx, tcy = planner.allocate_reset_totem_center(
+                                    page_name=target_page,
+                                    anchor=anc,
+                                    prefer_side=pside,
+                                )
+                                rdes = planner.next_designator("R")
+                                cdes = planner.next_designator("C")
+                                r_placed = eda.add_component(
+                                    handle,
+                                    library_uuid=r_cand.library_uuid,
+                                    name=r_cand.name,
+                                    x=tcx,
+                                    y=tcy + 40.0,
+                                    rotation=90,
+                                    designator=rdes,
+                                    page_name=target_page,
+                                )
+                                c_placed = eda.add_component(
+                                    handle,
+                                    library_uuid=c_cand.library_uuid,
+                                    name=c_cand.name,
+                                    x=tcx,
+                                    y=tcy - 40.0,
+                                    rotation=90,
+                                    designator=cdes,
+                                    page_name=target_page,
+                                )
+                                direct_wired = wire_vertical_reset_rc_totem(
+                                    eda,
+                                    handle,
+                                    res_primitive_id=r_placed["primitiveId"],
+                                    cap_primitive_id=c_placed["primitiveId"],
+                                    signal_net=op.target_net,
+                                    rail_net=rail,
+                                    ground_net=gnd_net,
+                                    ir=ir_before,
+                                    omap=planner.page_map(target_page),
+                                    direct_pin=target_pin_geom if pin_missing else None,
+                                    pin_was_floating=pin_missing,
+                                    page_name=target_page,
+                                )
+                                created.extend([rdes, cdes])
+                            elif r_cand:
+                                rx, ry = planner.allocate_group_columns(
+                                    count=1, page_name=target_page, anchor=anc, prefer_side=pside
+                                )[0]
+                                rdes = planner.next_designator("R")
                                 r_placed = eda.add_component(
                                     handle,
                                     library_uuid=r_cand.library_uuid,
                                     name=r_cand.name,
                                     x=rx,
                                     y=ry,
+                                    rotation=90,
                                     designator=rdes,
                                     page_name=target_page,
                                 )
-                                _wire_two_pin_passive(
+                                direct_wired = wire_vertical_pull_resistor(
                                     eda,
                                     handle,
-                                    r_placed["primitiveId"],
-                                    rx,
-                                    ry,
-                                    op.target_net,
-                                    rail,
+                                    primitive_id=r_placed["primitiveId"],
+                                    signal_net=op.target_net,
+                                    rail_net=rail,
+                                    ir=ir_before,
+                                    omap=planner.page_map(target_page),
+                                    direct_pin=target_pin_geom if pin_missing else None,
+                                    pin_was_floating=pin_missing,
                                     page_name=target_page,
                                 )
                                 created.append(rdes)
-                            if c_cand:
-                                cx, cy = allocator.allocate_position(page_name=target_page)
-                                cdes = allocator.next_designator("C")
+                            elif c_cand:
+                                cx, cy = planner.allocate_group_columns(
+                                    count=1, page_name=target_page, anchor=anc, prefer_side=pside
+                                )[0]
+                                cdes = planner.next_designator("C")
                                 c_placed = eda.add_component(
                                     handle,
                                     library_uuid=c_cand.library_uuid,
                                     name=c_cand.name,
                                     x=cx,
                                     y=cy,
+                                    rotation=90,
                                     designator=cdes,
                                     page_name=target_page,
                                 )
-                                _wire_two_pin_passive(
+                                wire_vertical_decoupling_cap(
                                     eda,
                                     handle,
-                                    c_placed["primitiveId"],
-                                    cx,
-                                    cy,
-                                    op.target_net,
-                                    gnd_net,
+                                    primitive_id=c_placed["primitiveId"],
+                                    rail_net=op.target_net,
+                                    ground_net=gnd_net,
+                                    ir=ir_before,
                                     page_name=target_page,
                                 )
                                 created.append(cdes)
+
+                            pin_labeled = False
+                            if pin_missing and not direct_wired and target_comp is not None:
+                                pin_labeled = _ensure_floating_pin_labeled(
+                                    eda,
+                                    handle,
+                                    target_comp,
+                                    str(op.params.get("pin_name") or ""),
+                                    op.target_net,
+                                    ir=ir_before,
+                                    page_name=target_page,
+                                    pin_cache=pin_geom_cache,
+                                )
                             any_applied = any_applied or bool(created)
-                            stub_note = "（已自动从悬空引脚引线打标）" if pin_labeled else ""
+                            stub_note = (
+                                "（一体化竖直 RC 图腾柱已 L 型直连悬空脚）"
+                                if direct_wired
+                                else ("（已自动从悬空引脚引线打标）" if pin_labeled else "（一体化竖直 RC 图腾柱）")
+                            )
                             op_results.append(
                                 EcoOperationResult(
                                     op_id=op.op_id,
@@ -902,7 +1148,7 @@ def execute_eco_transaction(
                         name=c_fault.name,
                         x=vx,
                         y=vy,
-                        designator=allocator.next_designator("R"),
+                        designator=planner.next_designator("R"),
                         page_name=vpage,
                     )
                     any_applied = True

@@ -391,9 +391,10 @@ def test_bbox_slot_allocator_avoids_large_ic_footprint_and_multi_page() -> None:
     px, py = alloc.allocate_position(page_name="P1")
     # Must NOT fall inside inflated U1 bbox [160..490, 120..500]
     assert not (160.0 < px < 490.0 and 120.0 < py < 500.0)
-    # On page P2 (empty), the very first grid slot (200, 160) is available!
+    # On page P2 (empty), the very first clean upper-left grid slot (140, 680) is available & outside Title Block!
     p2x, p2y = alloc.allocate_position(page_name="P2")
-    assert (p2x, p2y) == (200.0, 160.0)
+    assert (p2x, p2y) == (140.0, 680.0)
+    assert p2y >= 240.0 and p2x % 10 == 0 and p2y % 10 == 0
 
 
 def test_drc_gate_catches_new_error_even_when_total_count_is_unchanged() -> None:

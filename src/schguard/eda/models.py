@@ -160,7 +160,7 @@ class DeviceRecord(BaseModel):
 
 
 class PinGeometry(BaseModel):
-    """Absolute pin coordinate and orientation returned by SCH_SourcePin.getGeometry."""
+    """Absolute pin coordinate, orientation, and parent body BBox returned by SCH_SourcePin.getGeometry."""
 
     pin_number: str = ""
     pin_name: str = ""
@@ -169,6 +169,24 @@ class PinGeometry(BaseModel):
     side: str = ""
     length: float = 0.0
     direction: str = ""
+    body_bbox: tuple[float, float, float, float] | None = None
+
+
+class CanvasElement(BaseModel):
+    """Normalized schematic primitive returned by `eda.sch_Document.getElementsInRegion`."""
+
+    primitive_id: str = ""
+    type: str = ""
+    designator: str = ""
+    net: str = ""
+    text: str = ""
+    x: float | None = None
+    y: float | None = None
+    width: float | None = None
+    height: float | None = None
+    rotation: float = 0.0
+    line: list[list[float]] = Field(default_factory=list)
+    raw: dict[str, Any] = Field(default_factory=dict)
 
 
 class DrcViolation(BaseModel):

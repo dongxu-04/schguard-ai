@@ -13,6 +13,7 @@ from typing import Any, Iterator
 from .detector import detect_eda_cli
 from .models import (
     ActiveSessionInfo,
+    CanvasElement,
     DeviceRecord,
     DrcReport,
     DrcViolation,
@@ -1265,6 +1266,17 @@ return { netlist, drc, overlaps, pageData };
             raise EdaCliError(f"读取引脚几何失败: {res}", code="PIN_GEOM_FAILED", details=res)
         pins: list[PinGeometry] = []
         for item in res.get("value") or []:
+            raw_bb = item.get("bodyBBox")
+            body_bbox: tuple[float, float, float, float] | None = None
+            if isinstance(raw_bb, dict):
+                try:
+                    x0 = float(raw_bb["minX"])
+                    y0 = float(raw_bb["minY"])
+                    x1 = float(raw_bb["maxX"])
+                    y1 = float(raw_bb["maxY"])
+                    body_bbox = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                except (KeyError, TypeError, ValueError):
+                    body_bbox = None
             pins.append(
                 PinGeometry(
                     pin_number=str(item.get("pinNumber") or item.get("number") or ""),
@@ -1274,9 +1286,73 @@ return { netlist, drc, overlaps, pageData };
                     side=str(item.get("side") or ""),
                     length=float(item.get("length") or 0.0),
                     direction=str(item.get("direction") or ""),
+                    body_bbox=body_bbox,
                 )
             )
         return pins
+
+    def get_elements_in_region(
+        self,
+        handle: SessionHandle,
+        *,
+        min_x: float = -2000.0,
+        min_y: float = -2000.0,
+        max_x: float = 5000.0,
+        max_y: float = 5000.0,
+        types: list[str] | None = None,
+        page_name: str | None = None,
+    ) -> list[CanvasElement]:
+        """Read all schematic primitives (components, wires, net flags, labels, texts, shapes) on a page."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
+        payload: dict[str, Any] = {
+            "projectId": handle.identity.project_id,
+            "schematicName": sch_name,
+            "pageName": pg_name,
+            "region": {"minX": min_x, "minY": min_y, "maxX": max_x, "maxY": max_y},
+        }
+        if types:
+            payload["types"] = types
+        try:
+            res = self.invoke_js(
+                handle.session_id,
+                "return await eda.sch_Document.getElementsInRegion(__CLI__.args);",
+                args=payload,
+                timeout_ms=30000,
+            )
+        except EdaCliError:
+            return []
+        if not isinstance(res, dict) or not res.get("ok"):
+            return []
+        out: list[CanvasElement] = []
+        for item in res.get("value") or []:
+            if not isinstance(item, dict):
+                continue
+            raw_line = item.get("line")
+            parsed_line: list[list[float]] = []
+            if isinstance(raw_line, list):
+                for pt in raw_line:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        try:
+                            parsed_line.append([float(pt[0]), float(pt[1])])
+                        except (TypeError, ValueError):
+                            continue
+            out.append(
+                CanvasElement(
+                    primitive_id=str(item.get("primitiveId") or ""),
+                    type=str(item.get("type") or ""),
+                    designator=str(item.get("designator") or ""),
+                    net=str(item.get("net") or ""),
+                    text=str(item.get("text") or ""),
+                    x=float(item["x"]) if item.get("x") is not None else None,
+                    y=float(item["y"]) if item.get("y") is not None else None,
+                    width=float(item["width"]) if item.get("width") is not None else None,
+                    height=float(item["height"]) if item.get("height") is not None else None,
+                    rotation=float(item.get("rotation") or 0.0),
+                    line=parsed_line,
+                    raw=item,
+                )
+            )
+        return out
 
     # ------------------------------------------------------------------
     # Library APIs
@@ -1498,6 +1574,96 @@ return { sysLibUuid, out };
         if not isinstance(res, dict) or not res.get("ok"):
             raise EdaCliError(f"创建导线失败: {res}", code="WIRE_ADD_FAILED", details=res)
         return res["value"]
+
+    def add_canvas_wires(
+        self,
+        handle: SessionHandle,
+        *,
+        segments: list[list[list[float]]],
+        net: str | None = None,
+        page_name: str | None = None,
+    ) -> int:
+        """Draw multi-branch / T-junction wires via `sch_PrimitiveWire.create` so JLCEDA auto-places Junction dots.
+
+        Automatically switches to the target page when needed, saves to disk, and restores the prior tab.
+        """
+        if not segments:
+            return 0
+        _sch_name, _pg_name, target_uuid = handle.resolve_page(page_name)
+        flat_segments: list[list[float]] = []
+        for poly in segments:
+            flat: list[float] = []
+            for pt in poly:
+                flat.extend([float(pt[0]), float(pt[1])])
+            if len(flat) >= 4:
+                flat_segments.append(flat)
+        if not flat_segments:
+            return 0
+        res = self.invoke_js(
+            handle.session_id,
+            """
+const args = __CLI__.args;
+let prevUuid = '';
+try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+const needSwitch = Boolean(args.targetUuid && args.targetUuid !== prevUuid);
+if (needSwitch) {
+  const tabId = await eda.dmt_EditorControl.openDocument(args.targetUuid);
+  if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+}
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+let created = 0;
+for (const line of (args.segments || [])) {
+  const w = args.net
+    ? await eda.sch_PrimitiveWire.create(line, args.net)
+    : await eda.sch_PrimitiveWire.create(line);
+  if (w) created += 1;
+}
+await eda.sch_Document.save();
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+if (needSwitch && prevUuid) {
+  const t0 = await eda.dmt_EditorControl.openDocument(prevUuid);
+  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+}
+return { created };
+""",
+            args={"targetUuid": target_uuid, "segments": flat_segments, "net": net or ""},
+            timeout_ms=60000,
+        )
+        return int((res or {}).get("created") or 0)
+
+    def add_net_flag(
+        self,
+        handle: SessionHandle,
+        *,
+        flag_type: str,
+        net: str,
+        x: float,
+        y: float,
+        rotation: int = 0,
+        mirror: bool = False,
+        page_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Place a native schematic Power/Ground NetFlag symbol (`Power`, `Ground`, `AnalogGround`, `ProtectGround`)."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveComponent.addNetFlag(__CLI__.args);",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": sch_name,
+                "pageName": pg_name,
+                "type": flag_type,
+                "net": net,
+                "x": x,
+                "y": y,
+                "rotation": rotation,
+                "mirror": mirror,
+            },
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"放置电源/地符号失败 ({flag_type}:{net}): {res}", code="NETFLAG_ADD_FAILED", details=res)
+        return res["value"] if isinstance(res.get("value"), dict) else {"primitiveId": str(res.get("value") or "")}
 
     def add_net_label(
         self,
