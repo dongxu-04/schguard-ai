@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ from schguard.core import (
     AuditReport,
     ChipKnowledgeStore,
     ChipSpecCard,
+    Finding,
+    Severity,
     build_ir_from_netlist,
     fetch_datasheet_by_lcsc,
     find_cached_datasheet,
@@ -96,8 +99,57 @@ class AgentRunResult(BaseModel):
     report_html: str = ""
 
 
-def _compact_audit_for_llm(audit: AuditReport) -> dict[str, Any]:
+# What Stage 2 is shown of a large audit. The character budget is measured the way the prompt
+# is written (JSON with two-space indentation) and covers the whole condensed audit.
+MAX_FINDINGS_FOR_LLM = 40
+MAX_EVIDENCE_CHARS_FOR_LLM = 800
+MAX_AUDIT_PROMPT_CHARS = 12_000
+_SEVERITY_ORDER = {Severity.CRITICAL: 0, Severity.ERROR: 1, Severity.WARNING: 2, Severity.INFO: 3}
+
+
+def _prompt_chars(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any] | str:
+    """A finding's evidence for the model, in at most MAX_EVIDENCE_CHARS_FOR_LLM characters of JSON.
+
+    Evidence that fits is passed on as it is. Longer evidence is reduced to its opening
+    characters, with lists and dicts (quotation records and the like) moved to the end, so
+    that the cut falls on them and not on the measured values.
+    """
+    if len(json.dumps(evidence, ensure_ascii=False)) <= MAX_EVIDENCE_CHARS_FOR_LLM:
+        return evidence
+    nested_last = dict(sorted(evidence.items(), key=lambda item: isinstance(item[1], (dict, list))))
+    text = json.dumps(nested_last, ensure_ascii=False)
+    return text[: MAX_EVIDENCE_CHARS_FOR_LLM - 1] + "…"
+
+
+def _finding_for_llm(f: Finding) -> dict[str, Any]:
     return {
+        "rule_id": f.rule_id,
+        "rule_group": f.rule_group,
+        "severity": f.severity.value,
+        "title": f.title,
+        "components": f.component_designators,
+        "nets": f.net_names,
+        "auto_fixable": f.auto_fixable,
+        "locked": f.locked,
+        "blocked_reason": f.blocked_reason,
+        "evidence": _bounded_evidence(f.evidence),
+    }
+
+
+def _compact_audit_for_llm(audit: AuditReport) -> dict[str, Any]:
+    """Condense an audit for Stage 2.
+
+    An audit that fits (at most MAX_FINDINGS_FOR_LLM findings and MAX_AUDIT_PROMPT_CHARS
+    characters) is passed on in the order the rule engine produced it. Otherwise the findings
+    kept are the most severe first and, at one severity, the fixable ones, and
+    `findings_omitted` says how many were left out. The candidate operations are sent
+    separately and are never cut.
+    """
+    head = {
         "project_name": audit.project_name,
         "component_count": audit.component_count,
         "net_count": audit.net_count,
@@ -105,22 +157,24 @@ def _compact_audit_for_llm(audit: AuditReport) -> dict[str, Any]:
         "overlap_count": audit.overlap_count,
         "locked_components": audit.locked_components,
         "locked_nets": audit.locked_nets,
-        "findings": [
-            {
-                "rule_id": f.rule_id,
-                "rule_group": f.rule_group,
-                "severity": f.severity.value,
-                "title": f.title,
-                "components": f.component_designators,
-                "nets": f.net_names,
-                "auto_fixable": f.auto_fixable,
-                "locked": f.locked,
-                "blocked_reason": f.blocked_reason,
-                "evidence": f.evidence,
-            }
-            for f in audit.findings
-        ],
     }
+
+    def payload(rows: list[dict[str, Any]], omitted: int) -> dict[str, Any]:
+        data = dict(head, findings=rows)
+        if omitted:
+            data["findings_omitted"] = omitted
+        return data
+
+    rows = [_finding_for_llm(f) for f in audit.findings]
+    whole = payload(rows, 0)
+    if len(rows) <= MAX_FINDINGS_FOR_LLM and _prompt_chars(whole) <= MAX_AUDIT_PROMPT_CHARS:
+        return whole
+
+    ranked = sorted(audit.findings, key=lambda f: (_SEVERITY_ORDER[f.severity], not f.auto_fixable))
+    kept = [_finding_for_llm(f) for f in ranked[:MAX_FINDINGS_FOR_LLM]]
+    while kept and _prompt_chars(payload(kept, len(audit.findings) - len(kept))) > MAX_AUDIT_PROMPT_CHARS:
+        kept.pop()
+    return payload(kept, len(audit.findings) - len(kept))
 
 
 def _compact_ops_for_llm(ops: list[EcoOperation]) -> list[dict[str, Any]]:
