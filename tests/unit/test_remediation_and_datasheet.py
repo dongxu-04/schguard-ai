@@ -27,7 +27,6 @@ from schguard.core import (
     ComponentIR,
     NetIR,
     PinConnection,
-    SchematicIR,
     Severity,
     SpecEvidence,
     build_ir_from_netlist,
@@ -45,7 +44,6 @@ from schguard.core.units import (
 )
 from schguard.eco import (
     EcoExecutionReport,
-    SlotAllocator,
     check_drc_no_new_errors,
     compute_manifest,
     execute_eco_transaction,
@@ -379,22 +377,6 @@ def test_bom_matcher_fail_closed_voltage_power_tolerance_and_dielectric() -> Non
         is False
     )
 
-
-def test_bbox_slot_allocator_avoids_large_ic_footprint_and_multi_page() -> None:
-    ir = SchematicIR(
-        components=[
-            # Huge ESP32-S3-like bounding box covering x=200..450, y=160..460 on P1
-            ComponentIR(unique_id="u1", designator="U1", x=325.0, y=310.0, bbox=(200.0, 160.0, 450.0, 460.0), page_name="P1"),
-        ]
-    )
-    alloc = SlotAllocator(ir)
-    px, py = alloc.allocate_position(page_name="P1")
-    # Must NOT fall inside inflated U1 bbox [160..490, 120..500]
-    assert not (160.0 < px < 490.0 and 120.0 < py < 500.0)
-    # On page P2 (empty), the very first clean upper-left grid slot (140, 680) is available & outside Title Block!
-    p2x, p2y = alloc.allocate_position(page_name="P2")
-    assert (p2x, p2y) == (140.0, 680.0)
-    assert p2y >= 240.0 and p2x % 10 == 0 and p2y % 10 == 0
 
 
 def test_drc_gate_catches_new_error_even_when_total_count_is_unchanged() -> None:

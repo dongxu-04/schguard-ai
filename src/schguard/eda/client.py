@@ -814,27 +814,6 @@ return {
             self.close_session(session_id, destroy=True)
             raise
 
-    def ensure_page_open(self, handle: SessionHandle, page_name: str) -> None:
-        """Activate the specified schematic page if it differs from the currently active page."""
-        sch_name, pg_name, pg_uuid = handle.resolve_page(page_name)
-        if not pg_uuid or pg_uuid == handle.identity.page_uuid:
-            return
-        self.invoke_js(
-            handle.session_id,
-            """
-const tabId = await eda.dmt_EditorControl.openDocument(__CLI__.args.pageUuid);
-if (tabId) {
-  await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
-}
-return { ok: true };
-""",
-            args={"pageUuid": pg_uuid},
-            timeout_ms=45000,
-        )
-        handle.identity.schematic_name = sch_name
-        handle.identity.page_name = pg_name
-        handle.identity.page_uuid = pg_uuid
-
     def close_session(self, session_id: str, destroy: bool = True) -> None:
         """Always destroy CLI-created sessions cleanly so windows do not accumulate."""
         args = ["session", "close", "--session", str(session_id)]
@@ -880,94 +859,6 @@ return { ok: true };
         if not text:
             return {}
         return json.loads(text) if isinstance(text, str) else text
-
-    def run_drc(self, handle: SessionHandle) -> DrcReport:
-        """Run verbose schematic DRC check after ensuring canvas consistency."""
-        raw = self.invoke_js(
-            handle.session_id,
-            """
-await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
-return await eda.sch_Drc.check(true, false, true);
-""",
-            timeout_ms=60000,
-        )
-        violations: list[DrcViolation] = []
-        if isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, dict):
-                    violations.append(
-                        DrcViolation(
-                            type=str(item.get("type") or "warn"),
-                            rule=str(item.get("rule") or ""),
-                            message=str(item.get("message") or ""),
-                            primitives=item.get("primitives") or [],
-                        )
-                    )
-                else:
-                    violations.append(DrcViolation(type="warn", message=str(item)))
-        return DrcReport(violations=violations)
-
-    def check_overlaps(self, handle: SessionHandle, *, all_pages: bool = True) -> OverlapReport:
-        """Check for overlapping schematic components across all schematic pages."""
-        pages_to_check = handle.pages if (all_pages and len(handle.pages) > 1) else []
-        if not pages_to_check:
-            raw = self.invoke_js(
-                handle.session_id,
-                """
-await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
-return await eda.sch_Document.checkComponentOverlaps();
-""",
-                timeout_ms=45000,
-            )
-            if not isinstance(raw, dict):
-                return OverlapReport()
-            return OverlapReport(
-                page_uuid=str(raw.get("pageUuid") or ""),
-                checked_count=int(raw.get("checkedCount") or 0),
-                overlaps=raw.get("overlaps") or [],
-                unchecked_components=raw.get("uncheckedComponents") or [],
-            )
-
-        raw = self.invoke_js(
-            handle.session_id,
-            """
-const pages = __CLI__.args.pages || [];
-let prevUuid = '';
-try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
-let checkedCount = 0;
-const overlaps = [];
-const uncheckedComponents = [];
-for (const p of pages) {
-  if (p.pageUuid) {
-    const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
-    if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
-  }
-  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
-  const r = await eda.sch_Document.checkComponentOverlaps();
-  if (r) {
-    checkedCount += Number(r.checkedCount || 0);
-    for (const o of (r.overlaps || [])) overlaps.push({ ...o, pageName: p.pageName });
-    for (const u of (r.uncheckedComponents || [])) uncheckedComponents.push(u);
-  }
-}
-const restoreUuid = prevUuid || pages[0]?.pageUuid || '';
-if (restoreUuid) {
-  const t0 = await eda.dmt_EditorControl.openDocument(restoreUuid);
-  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
-}
-return { pageUuid: restoreUuid, checkedCount, overlaps, uncheckedComponents };
-""",
-            args={"pages": [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in pages_to_check]},
-            timeout_ms=90000,
-        )
-        if not isinstance(raw, dict):
-            return OverlapReport()
-        return OverlapReport(
-            page_uuid=str(raw.get("pageUuid") or ""),
-            checked_count=int(raw.get("checkedCount") or 0),
-            overlaps=raw.get("overlaps") or [],
-            unchecked_components=raw.get("uncheckedComponents") or [],
-        )
 
     @staticmethod
     def _parse_drc_violations(raw_drc: Any) -> DrcReport:
@@ -1075,77 +966,6 @@ return { netlist, drc, overlaps };
             unchecked_components=ov.get("uncheckedComponents") or [],
         )
         return netlist, drc_report, overlaps
-
-    def collect_page_context(
-        self,
-        handle: SessionHandle,
-        *,
-        switch_pages: bool = True,
-    ) -> dict[str, Any]:
-        """Collect per-page text annotations and component-to-page mapping across scoped pages."""
-        target_pages = (
-            [{"pageUuid": p.page_uuid, "pageName": p.page_name} for p in handle.pages]
-            if (switch_pages and len(handle.pages) > 1)
-            else [{"pageUuid": handle.identity.page_uuid, "pageName": handle.identity.page_name}]
-        )
-        raw = self.invoke_js(
-            handle.session_id,
-            """
-const pages = __CLI__.args.pages || [];
-const switchPages = Boolean(__CLI__.args.switchPages);
-let prevUuid = '';
-try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
-let curUuid = prevUuid;
-const pageData = [];
-
-for (const p of pages) {
-  if (switchPages && p.pageUuid && p.pageUuid !== curUuid) {
-    const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
-    if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
-    curUuid = p.pageUuid;
-  }
-  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
-  let texts = [];
-  try {
-    const rawTexts = await eda.sch_PrimitiveText.getAll();
-    texts = (rawTexts || []).map(t => ({
-      content: t.getState_Content ? t.getState_Content() : (t.content || ''),
-    }));
-  } catch {}
-  let designators = [];
-  try {
-    const rawComps = await eda.sch_PrimitiveComponent.getAll();
-    designators = (rawComps || [])
-      .map(c => c.getState_Designator ? c.getState_Designator() : (c.designator || ''))
-      .filter(d => d && String(d).trim().length > 0);
-  } catch {}
-  pageData.push({ pageName: p.pageName, pageUuid: p.pageUuid, texts, designators });
-}
-
-if (switchPages && prevUuid && prevUuid !== curUuid) {
-  const t0 = await eda.dmt_EditorControl.openDocument(prevUuid);
-  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
-}
-return { pages: pageData };
-""",
-            args={"pages": target_pages, "switchPages": switch_pages},
-            timeout_ms=90000,
-        )
-        page_annotations: dict[str, list[str]] = {}
-        component_pages: dict[str, str] = {}
-        for pg in (raw or {}).get("pages") or []:
-            pname = str(pg.get("pageName") or "").strip() or handle.identity.page_name
-            texts = self._clean_page_annotations(pg.get("texts"))
-            if texts:
-                page_annotations[pname] = texts
-            for des in pg.get("designators") or []:
-                d_str = str(des).strip()
-                if d_str and d_str not in component_pages:
-                    component_pages[d_str] = pname
-        return {
-            "page_annotations": page_annotations,
-            "component_pages": component_pages,
-        }
 
     def collect_context_bundle(
         self,

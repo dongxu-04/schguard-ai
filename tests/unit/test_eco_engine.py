@@ -12,7 +12,6 @@ from schguard.eco import (
     EcoOperationResult,
     GateCheckResult,
     SchematicLayoutPlanner,
-    SlotAllocator,
     check_netlist_invariance,
     classify_net_flag,
     compile_eco_plan,
@@ -79,20 +78,6 @@ def test_non_degrading_candidate_guard() -> None:
         target_ohms=10_000.0,
     ) is False
 
-
-def test_slot_allocator_avoids_existing_components_and_allocates_unique_designators() -> None:
-    ir = SchematicIR(
-        components=[
-            ComponentIR(unique_id="g1", designator="R1", x=200.0, y=160.0),
-            ComponentIR(unique_id="g2", designator="R901", x=340.0, y=160.0),
-        ]
-    )
-    alloc = SlotAllocator(ir)
-    x1, y1 = alloc.allocate_position()
-    assert (x1, y1) != (200.0, 160.0)
-    assert (x1, y1) != (340.0, 160.0)
-    assert alloc.next_designator("R") == "R902"
-    assert alloc.next_designator("C") == "C901"
 
 
 def test_compile_eco_plan_prioritizes_electrical_fixes_and_skips_locked() -> None:

@@ -26,12 +26,10 @@ from schguard.eda import CanvasElement, DrcReport, EdaClient, OverlapReport, Pin
 
 from .bom_matcher import derive_spec_floors, resolve_basic_part
 from .layout import (
-    DEFAULT_TITLE_BLOCK,
     SchematicLayoutPlanner,
     attach_net_endpoint,
     classify_net_flag,
     signal_stub_length,
-    snap_grid,
     wire_vertical_decoupling_cap,
     wire_vertical_pull_resistor,
     wire_vertical_reset_rc_totem,
@@ -179,74 +177,6 @@ class EcoExecutionReport(BaseModel):
     # the restored files, or its live state could not be read. Saving the window would write the
     # rejected changes back.
     window_state_stale: bool = False
-
-
-def _rects_overlap(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-) -> bool:
-    return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
-
-
-class SlotAllocator:
-    """Multi-page AABB collision-avoiding placement grid using real .esch2 BBOX & title-block exclusion."""
-
-    def __init__(
-        self,
-        ir: SchematicIR,
-        *,
-        symbol_margin: float = 40.0,
-        passive_half_w: float = 65.0,
-        passive_half_h: float = 55.0,
-    ) -> None:
-        self.symbol_margin = symbol_margin
-        self.passive_half_w = passive_half_w
-        self.passive_half_h = passive_half_h
-        self.default_page = ir.page_name or "P1"
-        self.occupied_boxes: dict[str, list[tuple[float, float, float, float]]] = {}
-        self.used_designators: set[str] = {c.designator.upper() for c in ir.components}
-
-        pages_seen = {c.page_name or self.default_page for c in ir.components} | {self.default_page}
-        for pg in pages_seen:
-            self.occupied_boxes.setdefault(pg, []).append(DEFAULT_TITLE_BLOCK)
-
-        for c in ir.components:
-            page = c.page_name or self.default_page
-            if c.bbox is not None:
-                x0, y0, x1, y1 = c.bbox
-                box = (x0 - symbol_margin, y0 - symbol_margin, x1 + symbol_margin, y1 + symbol_margin)
-                self.occupied_boxes.setdefault(page, []).append(box)
-            elif c.x is not None and c.y is not None:
-                box = (c.x - 65.0, c.y - 50.0, c.x + 65.0, c.y + 50.0)
-                self.occupied_boxes.setdefault(page, []).append(box)
-
-    def next_designator(self, prefix: str) -> str:
-        """Allocate the next unused component designator starting at <prefix>901."""
-        idx = 901
-        while f"{prefix.upper()}{idx}" in self.used_designators:
-            idx += 1
-        des = f"{prefix.upper()}{idx}"
-        self.used_designators.add(des)
-        return des
-
-    def allocate_position(self, page_name: str | None = None) -> tuple[float, float]:
-        """Find a collision-free 10-grid coordinate inside A4 bounds, strictly outside the title block."""
-        page = page_name or self.default_page
-        obstacles = self.occupied_boxes.setdefault(page, [DEFAULT_TITLE_BLOCK])
-        hw, hh = self.passive_half_w, self.passive_half_h
-
-        for y in range(680, 230, -110):
-            for x in range(140, 1020, 140):
-                cand_box = (x - hw, y - hh, x + hw, y + hh)
-                if not any(_rects_overlap(cand_box, obs) for obs in obstacles):
-                    obstacles.append(cand_box)
-                    return snap_grid(float(x)), snap_grid(float(y))
-
-        # Fallback row in upper safe region if sheet is extremely dense
-        idx = len(obstacles)
-        pt = (snap_grid(140.0 + 140.0 * (idx % 6)), 730.0)
-        obstacles.append((pt[0] - hw, pt[1] - hh, pt[0] + hw, pt[1] + hh))
-        return pt
 
 
 def _pin_direction(pin: PinGeometry, cx: float, cy: float) -> Literal["up", "down", "left", "right"]:
