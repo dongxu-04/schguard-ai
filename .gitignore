@@ -25,8 +25,12 @@ tmp/
 out/
 *.log
 
-# OS / IDE
+# OS / IDE / Agent worktree metadata
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+.workbuddy/
+
+# Heavy per-case benchmark traces & HTML/JSON/MD reports (keep bench_matrix.json & docs summary)
+bench/results/*/*
