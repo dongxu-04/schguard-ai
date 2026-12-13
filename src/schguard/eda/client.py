@@ -244,6 +244,9 @@ if (!activePage) {
 if (activePage.pageUuid && (!preserveActiveTab || activePage.pageUuid !== originalDocUuid)) {
   const tabId = await eda.dmt_EditorControl.openDocument(activePage.pageUuid);
   if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
     await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
   }
 }
@@ -614,6 +617,9 @@ class EdaClient:
             """
 const tabId = await eda.dmt_EditorControl.openDocument(__CLI__.args.docUuid);
 if (tabId) {
+  if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+    await eda.dmt_EditorControl.activateDocument(tabId);
+  }
   await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
 }
 return { ok: true };
@@ -813,6 +819,22 @@ return { ok: true };
         raw = self.invoke_js(
             handle.session_id,
             """
+const openAndActivate = async (docUuid) => {
+  const tabId = await eda.dmt_EditorControl.openDocument(docUuid);
+  if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  return tabId;
+};
+let initDoc = null;
+try { initDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo(); } catch {}
+const activePageUuid = String(__CLI__.args.activePageUuid || '');
+if (activePageUuid && Number(initDoc?.documentType) !== 1) {
+  await openAndActivate(activePageUuid);
+}
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
 const drc = await eda.sch_Drc.check(true, false, true);
@@ -836,8 +858,7 @@ if (!allPagesOverlaps || pages.length <= 1) {
   let curUuid = prevUuid;
   for (const p of pages) {
     if (p.pageUuid && p.pageUuid !== curUuid) {
-      const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
-      if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+      await openAndActivate(p.pageUuid);
       curUuid = p.pageUuid;
     }
     await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
@@ -850,8 +871,7 @@ if (!allPagesOverlaps || pages.length <= 1) {
   }
   const restoreUuid = prevUuid || pages[0]?.pageUuid || '';
   if (restoreUuid && restoreUuid !== curUuid) {
-    const t0 = await eda.dmt_EditorControl.openDocument(restoreUuid);
-    if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+    await openAndActivate(restoreUuid);
   }
   overlaps.pageUuid = restoreUuid;
 }
@@ -861,6 +881,7 @@ return { netlist, drc, overlaps };
                 "pages": multi_pages,
                 "allPagesOverlaps": all_pages_overlaps,
                 "activePageName": handle.identity.page_name,
+                "activePageUuid": handle.identity.page_uuid,
             },
             timeout_ms=90000,
         )
@@ -891,6 +912,22 @@ return { netlist, drc, overlaps };
         raw = self.invoke_js(
             handle.session_id,
             """
+const openAndActivate = async (docUuid) => {
+  const tabId = await eda.dmt_EditorControl.openDocument(docUuid);
+  if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  return tabId;
+};
+let initDoc = null;
+try { initDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo(); } catch {}
+const activePageUuid = String(__CLI__.args.activePageUuid || '');
+if (activePageUuid && Number(initDoc?.documentType) !== 1) {
+  await openAndActivate(activePageUuid);
+}
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 const netlist = await eda.sch_Netlist.getNetlist('JLCEDA');
 const drc = await eda.sch_Drc.check(true, false, true);
@@ -904,8 +941,7 @@ const pageData = [];
 
 for (const p of pages) {
   if (switchPages && p.pageUuid && p.pageUuid !== curUuid) {
-    const tabId = await eda.dmt_EditorControl.openDocument(p.pageUuid);
-    if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+    await openAndActivate(p.pageUuid);
     curUuid = p.pageUuid;
   }
   await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
@@ -933,12 +969,15 @@ for (const p of pages) {
 }
 
 if (switchPages && prevUuid && prevUuid !== curUuid) {
-  const t0 = await eda.dmt_EditorControl.openDocument(prevUuid);
-  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+  await openAndActivate(prevUuid);
 }
 return { netlist, drc, overlaps, pageData };
 """,
-            args={"pages": pages_payload, "switchPages": switch_pages},
+            args={
+                "pages": pages_payload,
+                "switchPages": switch_pages,
+                "activePageUuid": handle.identity.page_uuid,
+            },
             timeout_ms=90000,
         )
         nl_raw = raw.get("netlist")
@@ -1367,10 +1406,19 @@ return { sysLibUuid, out };
 const args = __CLI__.args;
 let prevUuid = '';
 try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+const openAndActivate = async (docUuid) => {
+  const tabId = await eda.dmt_EditorControl.openDocument(docUuid);
+  if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  return tabId;
+};
 const needSwitch = Boolean(args.targetUuid && args.targetUuid !== prevUuid);
 if (needSwitch) {
-  const tabId = await eda.dmt_EditorControl.openDocument(args.targetUuid);
-  if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  await openAndActivate(args.targetUuid);
 }
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 let created = 0;
@@ -1383,8 +1431,7 @@ for (const line of (args.segments || [])) {
 await eda.sch_Document.save();
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 if (needSwitch && prevUuid) {
-  const t0 = await eda.dmt_EditorControl.openDocument(prevUuid);
-  if (t0) await eda.dmt_EditorControl.waitForDocumentReady(t0, 30000);
+  await openAndActivate(prevUuid);
 }
 return { created };
 """,

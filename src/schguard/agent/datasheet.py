@@ -128,18 +128,27 @@ def extract_datasheet_excerpts(file_path: Path, *, max_chars: int = 9000) -> lis
 
     if suffix == ".pdf":
         from pypdf import PdfReader
+        from pypdf.errors import DependencyError
 
-        reader = PdfReader(str(file_path))
-        scored_pages: list[tuple[int, int, str]] = []
-        for idx, page in enumerate(reader.pages, start=1):
-            raw_text = (page.extract_text() or "").strip()
-            if not raw_text:
-                continue
-            low = raw_text.lower()
-            score = sum(weight for kw, weight in _SPEC_KEYWORDS if kw in low)
-            if idx == 1:
-                score += 100  # Always retain page 1 overview/features
-            scored_pages.append((score, idx, raw_text))
+        try:
+            reader = PdfReader(str(file_path))
+            if reader.is_encrypted:
+                reader.decrypt("")
+            scored_pages: list[tuple[int, int, str]] = []
+            for idx, page in enumerate(reader.pages, start=1):
+                raw_text = (page.extract_text() or "").strip()
+                if not raw_text:
+                    continue
+                low = raw_text.lower()
+                score = sum(weight for kw, weight in _SPEC_KEYWORDS if kw in low)
+                if idx == 1:
+                    score += 100  # Always retain page 1 overview/features
+                scored_pages.append((score, idx, raw_text))
+        except DependencyError as exc:
+            raise RuntimeError(
+                f"无法读取加密 PDF 数据手册 ({file_path.name}): {exc}。"
+                "请安装 `pypdf[crypto]`（cryptography>=3.1）。"
+            ) from exc
 
         if not scored_pages:
             return []

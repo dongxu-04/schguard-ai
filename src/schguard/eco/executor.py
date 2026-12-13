@@ -324,6 +324,80 @@ def compile_eco_plan(audit: AuditReport) -> list[EcoOperation]:
     return ops
 
 
+def _format_error_problems(report: Any) -> list[dict[str, Any]]:
+    raw = getattr(report, "problems", None) or []
+    return [
+        p
+        for p in raw
+        if isinstance(p, dict) and str(p.get("severity") or "error").upper() == "ERROR"
+    ]
+
+
+def _format_problem_signature(problem: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Stable error identity ignoring line/offset shifts caused by normal schematic edits."""
+    return (
+        str(problem.get("docType") or "").upper(),
+        str(problem.get("docUuid") or ""),
+        str(problem.get("code") or ""),
+        str(problem.get("field") or ""),
+        str(problem.get("type") or ""),
+    )
+
+
+def check_format_no_new_errors(
+    after_report: Any,
+    before_report: Any | None = None,
+    *,
+    file_label: str = "schematic.esch2",
+) -> tuple[bool, str]:
+    """Gate 4: verify zero NEW `format validate` errors were introduced (tolerates unchanged legacy lib errors)."""
+    after_err_count = int(getattr(after_report, "error_count", 0) or 0)
+    after_ok = bool(getattr(after_report, "ok", False))
+    record_count = int(getattr(after_report, "record_count", 0) or 0)
+
+    if after_ok and after_err_count == 0:
+        return True, f"{file_label}: OK ({record_count} records)"
+
+    effective_after = max(1, after_err_count)
+    if before_report is None:
+        return False, f"{file_label}: {effective_after} errors"
+
+    before_err_count = int(getattr(before_report, "error_count", 0) or 0)
+    before_ok = bool(getattr(before_report, "ok", False))
+    if before_ok and before_err_count == 0:
+        return False, f"{file_label}: 新增 {effective_after} 项格式错误 (0 -> {effective_after})"
+
+    before_errs = _format_error_problems(before_report)
+    after_errs = _format_error_problems(after_report)
+
+    if before_errs or after_errs:
+        before_sigs = Counter(_format_problem_signature(p) for p in before_errs)
+        after_sigs = Counter(_format_problem_signature(p) for p in after_errs)
+        new_sigs = after_sigs - before_sigs
+        sch_after = sum(1 for p in after_errs if str(p.get("docType") or "").upper() == "SCH")
+        if new_sigs or after_err_count > before_err_count:
+            new_count = max(sum(new_sigs.values()), max(0, after_err_count - before_err_count))
+            sample = "; ".join(
+                f"{dt or '?'}:{code or '?'}:{field or typ or '?'}"
+                for (dt, _uuid, code, field, typ) in list(new_sigs.elements())[:3]
+            )
+            suffix = f": {sample}" if sample else ""
+            return False, (
+                f"{file_label}: 新增 {new_count} 项格式错误 "
+                f"(总数 {before_err_count} -> {after_err_count}){suffix}"
+            )
+        return True, (
+            f"{file_label}: OK (新增 0 项；保留基线既有 {after_err_count} 项旧库告警，SCH {sch_after} 错)"
+        )
+
+    if after_err_count > before_err_count:
+        return False, (
+            f"{file_label}: 新增 {after_err_count - before_err_count} 项格式错误 "
+            f"({before_err_count} -> {after_err_count})"
+        )
+    return True, f"{file_label}: OK (新增 0 项；保留基线既有 {after_err_count} 项告警)"
+
+
 def check_drc_no_new_errors(drc_before: DrcReport, drc_after: DrcReport) -> tuple[bool, str]:
     """Gate 1: verify zero NEW DRC errors were introduced (compares violation multiset, not just totals)."""
     before_sigs = Counter(v.signature() for v in drc_before.error_violations())
@@ -1245,16 +1319,23 @@ def execute_eco_transaction(
             )
 
             esch2_files = sorted((proj_dir / "sch").rglob("*.esch2"))
-            val_errors = 0
+            g4_ok = True
             val_details: list[str] = []
             for sf in esch2_files:
                 vrep = eda.format_validate(sf)
+                before_vrep: Any = None
                 if not vrep.ok or vrep.error_count > 0:
-                    val_errors += max(1, vrep.error_count)
-                    val_details.append(f"{sf.name}: {vrep.error_count} errors")
-                else:
-                    val_details.append(f"{sf.name}: OK ({vrep.record_count} records)")
-            g4_ok = val_errors == 0
+                    base_sf = snap.baseline_file(sf)
+                    if base_sf is not None:
+                        before_vrep = eda.format_validate(base_sf)
+                file_ok, file_detail = check_format_no_new_errors(
+                    vrep,
+                    before_vrep,
+                    file_label=sf.name,
+                )
+                if not file_ok:
+                    g4_ok = False
+                val_details.append(file_detail)
             gates.append(
                 GateCheckResult(
                     gate_id="G4_FORMAT_VALIDATE",

@@ -81,6 +81,15 @@ class ProjectSnapshot:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
+    def baseline_file(self, project_file: Path) -> Path | None:
+        """Return the backed-up baseline copy for `project_file`, or None if newly created."""
+        try:
+            rel = project_file.resolve().relative_to(self.project_dir)
+        except ValueError:
+            return None
+        candidate = self._backup_dir / rel
+        return candidate if candidate.is_file() else None
+
     def diff(self) -> SnapshotDiff:
         """Compare current project directory against snapshot baseline."""
         current = compute_manifest(self.project_dir)
