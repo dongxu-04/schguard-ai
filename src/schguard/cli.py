@@ -25,15 +25,6 @@ from schguard.agent import (
     learn_chip_spec_card,
     run_agent,
 )
-from schguard.bench import (
-    ALL_BENCH_CASES,
-    CASE05_COUNTERFACTUAL_BENCH_CASE,
-    CASE05_DATASHEET_BENCH_CASE,
-    DEFAULT_BENCH_CASES,
-    load_providers_from_yaml,
-    render_compatibility_markdown,
-    run_benchmark_matrix,
-)
 from schguard.core import (
     AuditReport,
     ChipKnowledgeStore,
@@ -1639,6 +1630,16 @@ def bench(
     screenshots: bool = typer.Option(False, "--screenshots/--no-screenshots", help="矩阵评测时是否导出前后 PNG 截图"),
 ) -> None:
     """使用同一代码版本与同一组测试样例，批量实测多厂商模型兼容性并生成赛事标准报告。"""
+    from schguard.bench import (
+        ALL_BENCH_CASES,
+        CASE05_COUNTERFACTUAL_BENCH_CASE,
+        CASE05_DATASHEET_BENCH_CASE,
+        DEFAULT_BENCH_CASES,
+        load_providers_from_yaml,
+        render_compatibility_markdown,
+        run_benchmark_matrix,
+    )
+
     _load_dotenv_if_present()
     provider_list = load_providers_from_yaml(config)
     if only_vendor:
