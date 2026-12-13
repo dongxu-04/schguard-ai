@@ -456,6 +456,10 @@ def execute_eco_transaction(
         gates: list[GateCheckResult] = []
         owns_session = existing_handle is None
 
+        class _NoOpTransaction(Exception):
+            def __init__(self, report: EcoExecutionReport) -> None:
+                self.report = report
+
         try:
             session_ctx = (
                 eda.session(idx_path, headless=headless)
@@ -499,22 +503,24 @@ def execute_eco_transaction(
                 plan = operations if operations is not None else compile_eco_plan(audit_before)
 
                 if not plan and not simulate_fault:
-                    return EcoExecutionReport(
-                        project_name=proj_dir.name,
-                        project_dir=str(proj_dir),
-                        status="NO_OP",
-                        baseline_digest=baseline_digest,
-                        final_digest=baseline_digest,
-                        locked_components=sorted(lock_comps),
-                        locked_nets=sorted(lock_nets),
-                        audit_before=audit_before,
-                        audit_after=audit_before,
-                        drc_errors_before=drc_before.error_count,
-                        drc_errors_after=drc_before.error_count,
-                        overlaps_before=ov_before.overlap_count,
-                        overlaps_after=ov_before.overlap_count,
-                        extended_parts_before=ext_before,
-                        extended_parts_after=ext_before,
+                    raise _NoOpTransaction(
+                        EcoExecutionReport(
+                            project_name=proj_dir.name,
+                            project_dir=str(proj_dir),
+                            status="NO_OP",
+                            baseline_digest=baseline_digest,
+                            final_digest=baseline_digest,
+                            locked_components=sorted(lock_comps),
+                            locked_nets=sorted(lock_nets),
+                            audit_before=audit_before,
+                            audit_after=audit_before,
+                            drc_errors_before=drc_before.error_count,
+                            drc_errors_after=drc_before.error_count,
+                            overlaps_before=ov_before.overlap_count,
+                            overlaps_after=ov_before.overlap_count,
+                            extended_parts_before=ext_before,
+                            extended_parts_after=ext_before,
+                        )
                     )
 
                 if export_screenshots:
@@ -1329,6 +1335,12 @@ def execute_eco_transaction(
                 before_png=before_png_str,
                 after_png=after_png_str,
             )
+        except _NoOpTransaction as noop:
+            # Session is already closed by `with session_ctx`. Restore any benign editor-open
+            # metadata/EOL rewrites (e.g. CRLF -> LF on Windows checkouts) so NO_OP is byte-identical.
+            if owns_session and not snap.diff().is_clean:
+                snap.restore()
+            return noop.report
         except Exception:
             # Guaranteed atomic rollback even on mid-transaction crash / timeout!
             # NEVER close/destroy an attached user-owned GUI window.

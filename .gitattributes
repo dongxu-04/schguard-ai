@@ -1,0 +1,5 @@
+# JLCEDA Pro writes project/schematic/PCB files with LF endings; keep LF across platforms
+# so SHA-256 project manifests never drift on Windows clones/worktrees with core.autocrlf=true.
+*.eprj3 text eol=lf
+*.esch2 text eol=lf
+*.epcb2 text eol=lf

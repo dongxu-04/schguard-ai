@@ -113,6 +113,205 @@ _CLI_NOT_FOUND_MESSAGE = (
     "不依赖 EDA 的离线体检可用 `schguard check <工程> --offline`。"
 )
 
+# Shared project/board/schematic discovery script run inside an editor session by both
+# `attach_session` (`preserveActiveTab=true`) and `open_project` (`preserveActiveTab=false`).
+_DISCOVER_PROJECT_SCOPE_JS = r"""
+const maxPolls = Number(__CLI__.args.maxPolls || 20);
+const pollIntervalMs = Number(__CLI__.args.pollIntervalMs || 300);
+const requestedBoard = String(__CLI__.args.boardName || '').trim();
+const allSchematicsFlag = Boolean(__CLI__.args.allSchematics);
+const preserveActiveTab = Boolean(__CLI__.args.preserveActiveTab);
+let pinfo = null;
+let schs = [];
+let allBoards = [];
+let curBoard = null;
+for (let i = 0; i < maxPolls; i++) {
+  try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
+  try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
+  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && schs.some(s => Array.isArray(s.page) && s.page.length > 0)) {
+    break;
+  }
+  await new Promise(r => setTimeout(r, pollIntervalMs));
+}
+if (!preserveActiveTab) {
+  if (!pinfo || !pinfo.uuid || !Array.isArray(schs) || !schs.length || !schs.some(s => s.page?.length)) {
+    throw new Error('PROJECT_TREE_TIMEOUT: schematic pages not ready');
+  }
+} else if (!pinfo || !pinfo.uuid) {
+  throw new Error('NO_OPEN_PROJECT: 当前窗口尚未打开工程，请先打开原理图工程后再执行 --attach');
+}
+try {
+  const b = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(b)) allBoards = b;
+} catch {}
+if (!allBoards.length && Array.isArray(pinfo.data)) {
+  allBoards = pinfo.data.filter(item => item && item.itemType === 'Board');
+}
+if (preserveActiveTab) {
+  try { curBoard = await eda.dmt_Board.getCurrentBoardInfo(); } catch {}
+}
+
+const schToBoard = {};
+const allBoardNames = [];
+for (const b of allBoards) {
+  const bName = String(b?.name || '').trim();
+  if (bName && !allBoardNames.includes(bName)) allBoardNames.push(bName);
+  const bSchUuid = b?.schematic?.uuid;
+  if (bSchUuid && bName) schToBoard[bSchUuid] = bName;
+}
+
+const allSchNames = [];
+const allPages = [];
+for (const s of (schs || [])) {
+  const sName = String(s?.name || '').trim();
+  if (sName && !allSchNames.includes(sName)) allSchNames.push(sName);
+  const bName = String(s?.parentBoardName || schToBoard[s?.uuid] || '').trim();
+  for (const p of (s.page || [])) {
+    allPages.push({
+      schematicUuid: s.uuid,
+      schematicName: s.name,
+      boardName: bName,
+      pageUuid: p.uuid,
+      pageName: p.name,
+    });
+  }
+}
+if (!allPages.length) {
+  throw new Error('NO_SCHEMATIC_PAGE: 当前打开的工程中未找到原理图图页');
+}
+
+let originalDocUuid = '';
+if (preserveActiveTab) {
+  let curDoc = null;
+  try { curDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo(); } catch {}
+  originalDocUuid = String(curDoc?.uuid || '');
+}
+
+let activePage = null;
+let targetBoardName = '';
+
+if (requestedBoard) {
+  const reqLower = requestedBoard.toLowerCase();
+  const matchedBoard =
+    allBoards.find(b => String(b?.name || '').trim() === requestedBoard) ||
+    allBoards.find(b => String(b?.name || '').trim().toLowerCase() === reqLower) ||
+    null;
+  let targetSchUuid = '';
+  if (matchedBoard && matchedBoard.schematic && matchedBoard.schematic.uuid) {
+    targetSchUuid = matchedBoard.schematic.uuid;
+    targetBoardName = String(matchedBoard.name || '').trim();
+  } else {
+    const matchedSch =
+      (schs || []).find(s => String(s?.name || '').trim() === requestedBoard) ||
+      (schs || []).find(s => String(s?.name || '').trim().toLowerCase() === reqLower) ||
+      null;
+    if (matchedSch) {
+      targetSchUuid = matchedSch.uuid;
+      targetBoardName = String(matchedSch.parentBoardName || schToBoard[matchedSch.uuid] || '').trim();
+    }
+  }
+  if (!targetSchUuid) {
+    throw new Error(
+      `BOARD_NOT_FOUND: 未找到目标板子或原理图 '${requestedBoard}'。可用板子: [${allBoardNames.join(', ')}]，原理图: [${allSchNames.join(', ')}]`
+    );
+  }
+  const boardPages = allPages.filter(p => p.schematicUuid === targetSchUuid);
+  if (!boardPages.length) {
+    throw new Error(`BOARD_NO_PAGES: 板子 '${requestedBoard}' 的原理图没有图页`);
+  }
+  activePage = (preserveActiveTab && originalDocUuid ? boardPages.find(p => p.pageUuid === originalDocUuid) : null) || boardPages[0];
+} else if (preserveActiveTab && originalDocUuid) {
+  const matchedPage = allPages.find(p => p.pageUuid === originalDocUuid) || null;
+  if (matchedPage) {
+    activePage = matchedPage;
+    targetBoardName = matchedPage.boardName || (curBoard?.schematic?.uuid === matchedPage.schematicUuid ? String(curBoard?.name || '') : '');
+  }
+}
+
+if (!activePage && preserveActiveTab && curBoard && curBoard.schematic && curBoard.schematic.uuid) {
+  const boardPages = allPages.filter(p => p.schematicUuid === curBoard.schematic.uuid);
+  if (boardPages.length) {
+    activePage = boardPages[0];
+    targetBoardName = String(curBoard.name || activePage.boardName || '').trim();
+  }
+}
+
+if (!activePage) {
+  activePage = allPages[0];
+  targetBoardName = activePage.boardName || '';
+}
+
+if (activePage.pageUuid && (!preserveActiveTab || activePage.pageUuid !== originalDocUuid)) {
+  const tabId = await eda.dmt_EditorControl.openDocument(activePage.pageUuid);
+  if (tabId) {
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+}
+
+const scopedPages = allSchematicsFlag
+  ? allPages
+  : allPages.filter(p => p.schematicUuid === activePage.schematicUuid);
+
+return {
+  projectId: pinfo.uuid,
+  projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
+  boardName: targetBoardName,
+  schematicUuid: activePage.schematicUuid,
+  schematicName: activePage.schematicName,
+  pageUuid: activePage.pageUuid,
+  pageName: activePage.pageName,
+  originalDocUuid,
+  pages: scopedPages,
+  allBoards: allBoardNames,
+  allSchematics: allSchNames,
+};
+"""
+
+
+def _parse_scope_meta(
+    meta: dict[str, Any],
+    *,
+    all_schematics: bool,
+) -> tuple[str, str, list[PageIdentity], list[str], list[str]]:
+    """Parse board/schematic scope fields returned by `_DISCOVER_PROJECT_SCOPE_JS`."""
+    raw_pages = meta.get("pages") or []
+    active_sch_uuid = str(meta.get("schematicUuid") or "")
+    active_sch_name = str(meta.get("schematicName") or "")
+
+    resolved_all_schematics = [
+        str(x).strip() for x in (meta.get("allSchematics") or []) if str(x).strip()
+    ]
+    if not resolved_all_schematics:
+        for p in raw_pages:
+            sn = str(p.get("schematicName") or "").strip()
+            if sn and sn not in resolved_all_schematics:
+                resolved_all_schematics.append(sn)
+        if not resolved_all_schematics and active_sch_name:
+            resolved_all_schematics.append(active_sch_name)
+
+    resolved_all_boards = [
+        str(x).strip() for x in (meta.get("allBoards") or []) if str(x).strip()
+    ]
+
+    pages: list[PageIdentity] = []
+    for p in raw_pages:
+        p_sch_uuid = str(p.get("schematicUuid") or "")
+        p_sch_name = str(p.get("schematicName") or active_sch_name)
+        if not all_schematics:
+            if active_sch_uuid and p_sch_uuid and p_sch_uuid != active_sch_uuid:
+                continue
+            if not active_sch_uuid and active_sch_name and p_sch_name != active_sch_name:
+                continue
+        pages.append(
+            PageIdentity(
+                schematic_uuid=p_sch_uuid,
+                schematic_name=p_sch_name,
+                page_uuid=str(p.get("pageUuid") or ""),
+                page_name=str(p.get("pageName") or meta["pageName"]),
+            )
+        )
+    return active_sch_uuid, active_sch_name, pages, resolved_all_boards, resolved_all_schematics
+
 
 @functools.lru_cache(maxsize=1)
 def _default_executable() -> str:
@@ -354,192 +553,21 @@ class EdaClient:
         project. Set `all_schematics=True` to include every schematic in the project.
         """
         target = self.resolve_attach_session(session_id=session_id, project_path=project_path)
-        init_js = r"""
-const maxPolls = Number(__CLI__.args.maxPolls || 20);
-const requestedBoard = String(__CLI__.args.boardName || '').trim();
-const allSchematicsFlag = Boolean(__CLI__.args.allSchematics);
-let pinfo = null;
-let schs = [];
-let allBoards = [];
-let curBoard = null;
-for (let i = 0; i < maxPolls; i++) {
-  try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
-  try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
-  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && schs.some(s => Array.isArray(s.page) && s.page.length > 0)) {
-    break;
-  }
-  await new Promise(r => setTimeout(r, 300));
-}
-if (!pinfo || !pinfo.uuid) {
-  throw new Error('NO_OPEN_PROJECT: 当前窗口尚未打开工程，请先打开原理图工程后再执行 --attach');
-}
-try {
-  const b = await eda.dmt_Board.getAllBoardsInfo();
-  if (Array.isArray(b)) allBoards = b;
-} catch {}
-if (!allBoards.length && Array.isArray(pinfo.data)) {
-  allBoards = pinfo.data.filter(item => item && item.itemType === 'Board');
-}
-try { curBoard = await eda.dmt_Board.getCurrentBoardInfo(); } catch {}
-
-const schToBoard = {};
-const allBoardNames = [];
-for (const b of allBoards) {
-  const bName = String(b?.name || '').trim();
-  if (bName && !allBoardNames.includes(bName)) allBoardNames.push(bName);
-  const bSchUuid = b?.schematic?.uuid;
-  if (bSchUuid && bName) schToBoard[bSchUuid] = bName;
-}
-
-const allSchNames = [];
-const allPages = [];
-for (const s of (schs || [])) {
-  const sName = String(s?.name || '').trim();
-  if (sName && !allSchNames.includes(sName)) allSchNames.push(sName);
-  const bName = String(s?.parentBoardName || schToBoard[s?.uuid] || '').trim();
-  for (const p of (s.page || [])) {
-    allPages.push({
-      schematicUuid: s.uuid,
-      schematicName: s.name,
-      boardName: bName,
-      pageUuid: p.uuid,
-      pageName: p.name,
-    });
-  }
-}
-if (!allPages.length) {
-  throw new Error('NO_SCHEMATIC_PAGE: 当前打开的工程中未找到原理图图页');
-}
-
-let curDoc = null;
-try { curDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo(); } catch {}
-const originalDocUuid = String(curDoc?.uuid || '');
-
-let activePage = null;
-let targetBoardName = '';
-
-if (requestedBoard) {
-  const reqLower = requestedBoard.toLowerCase();
-  const matchedBoard =
-    allBoards.find(b => String(b?.name || '').trim() === requestedBoard) ||
-    allBoards.find(b => String(b?.name || '').trim().toLowerCase() === reqLower) ||
-    null;
-  let targetSchUuid = '';
-  if (matchedBoard && matchedBoard.schematic && matchedBoard.schematic.uuid) {
-    targetSchUuid = matchedBoard.schematic.uuid;
-    targetBoardName = String(matchedBoard.name || '').trim();
-  } else {
-    const matchedSch =
-      (schs || []).find(s => String(s?.name || '').trim() === requestedBoard) ||
-      (schs || []).find(s => String(s?.name || '').trim().toLowerCase() === reqLower) ||
-      null;
-    if (matchedSch) {
-      targetSchUuid = matchedSch.uuid;
-      targetBoardName = String(matchedSch.parentBoardName || schToBoard[matchedSch.uuid] || '').trim();
-    }
-  }
-  if (!targetSchUuid) {
-    throw new Error(
-      `BOARD_NOT_FOUND: 未找到目标板子或原理图 '${requestedBoard}'。可用板子: [${allBoardNames.join(', ')}]，原理图: [${allSchNames.join(', ')}]`
-    );
-  }
-  const boardPages = allPages.filter(p => p.schematicUuid === targetSchUuid);
-  if (!boardPages.length) {
-    throw new Error(`BOARD_NO_PAGES: 板子 '${requestedBoard}' 的原理图没有图页`);
-  }
-  activePage = boardPages.find(p => p.pageUuid === originalDocUuid) || boardPages[0];
-} else if (originalDocUuid) {
-  const matchedPage = allPages.find(p => p.pageUuid === originalDocUuid) || null;
-  if (matchedPage) {
-    activePage = matchedPage;
-    targetBoardName = matchedPage.boardName || (curBoard?.schematic?.uuid === matchedPage.schematicUuid ? String(curBoard?.name || '') : '');
-  }
-}
-
-if (!activePage && curBoard && curBoard.schematic && curBoard.schematic.uuid) {
-  const boardPages = allPages.filter(p => p.schematicUuid === curBoard.schematic.uuid);
-  if (boardPages.length) {
-    activePage = boardPages[0];
-    targetBoardName = String(curBoard.name || activePage.boardName || '').trim();
-  }
-}
-
-if (!activePage) {
-  activePage = allPages[0];
-  targetBoardName = activePage.boardName || '';
-}
-
-if (activePage.pageUuid && activePage.pageUuid !== originalDocUuid) {
-  const tabId = await eda.dmt_EditorControl.openDocument(activePage.pageUuid);
-  if (tabId) {
-    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
-  }
-}
-
-const scopedPages = allSchematicsFlag
-  ? allPages
-  : allPages.filter(p => p.schematicUuid === activePage.schematicUuid);
-
-return {
-  projectId: pinfo.uuid,
-  projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
-  boardName: targetBoardName,
-  schematicUuid: activePage.schematicUuid,
-  schematicName: activePage.schematicName,
-  pageUuid: activePage.pageUuid,
-  pageName: activePage.pageName,
-  originalDocUuid,
-  pages: scopedPages,
-  allBoards: allBoardNames,
-  allSchematics: allSchNames,
-};
-"""
         meta = self.invoke_js(
             target.session_id,
-            init_js,
+            _DISCOVER_PROJECT_SCOPE_JS,
             args={
                 "maxPolls": max(5, int(ready_timeout_s * 3)),
+                "pollIntervalMs": 300,
                 "boardName": board_name or "",
                 "allSchematics": all_schematics,
+                "preserveActiveTab": True,
             },
             timeout_ms=int(ready_timeout_s * 1000) + 30000,
         )
-        raw_pages = meta.get("pages") or []
-        active_sch_uuid = str(meta.get("schematicUuid") or "")
-        active_sch_name = str(meta.get("schematicName") or "")
-
-        resolved_all_schematics = [
-            str(x).strip() for x in (meta.get("allSchematics") or []) if str(x).strip()
-        ]
-        if not resolved_all_schematics:
-            for p in raw_pages:
-                sn = str(p.get("schematicName") or "").strip()
-                if sn and sn not in resolved_all_schematics:
-                    resolved_all_schematics.append(sn)
-            if not resolved_all_schematics and active_sch_name:
-                resolved_all_schematics.append(active_sch_name)
-
-        resolved_all_boards = [
-            str(x).strip() for x in (meta.get("allBoards") or []) if str(x).strip()
-        ]
-
-        pages: list[PageIdentity] = []
-        for p in raw_pages:
-            p_sch_uuid = str(p.get("schematicUuid") or "")
-            p_sch_name = str(p.get("schematicName") or active_sch_name)
-            if not all_schematics:
-                if active_sch_uuid and p_sch_uuid and p_sch_uuid != active_sch_uuid:
-                    continue
-                if not active_sch_uuid and active_sch_name and p_sch_name != active_sch_name:
-                    continue
-            pages.append(
-                PageIdentity(
-                    schematic_uuid=p_sch_uuid,
-                    schematic_name=p_sch_name,
-                    page_uuid=str(p.get("pageUuid") or ""),
-                    page_name=str(p.get("pageName") or meta["pageName"]),
-                )
-            )
+        active_sch_uuid, active_sch_name, pages, resolved_all_boards, resolved_all_schematics = _parse_scope_meta(
+            meta, all_schematics=all_schematics
+        )
 
         idx_path: Path | None = None
         proj_dir: Path | None = None
@@ -652,154 +680,21 @@ return { ok: true };
         time.sleep(1.2)
 
         try:
-            init_js = r"""
-const maxPolls = Number(__CLI__.args.maxPolls || 40);
-const requestedBoard = String(__CLI__.args.boardName || '').trim();
-const allSchematicsFlag = Boolean(__CLI__.args.allSchematics);
-let pinfo = null;
-let schs = [];
-let allBoards = [];
-for (let i = 0; i < maxPolls; i++) {
-  try { pinfo = await eda.dmt_Project.getCurrentProjectInfo(); } catch {}
-  try { schs = await eda.dmt_Schematic.getAllSchematicsInfo(); } catch {}
-  if (pinfo && pinfo.uuid && Array.isArray(schs) && schs.length > 0 && schs.some(s => Array.isArray(s.page) && s.page.length > 0)) {
-    break;
-  }
-  await new Promise(r => setTimeout(r, 500));
-}
-if (!pinfo || !pinfo.uuid || !Array.isArray(schs) || !schs.length || !schs.some(s => s.page?.length)) {
-  throw new Error('PROJECT_TREE_TIMEOUT: schematic pages not ready');
-}
-try {
-  const b = await eda.dmt_Board.getAllBoardsInfo();
-  if (Array.isArray(b)) allBoards = b;
-} catch {}
-if (!allBoards.length && Array.isArray(pinfo.data)) {
-  allBoards = pinfo.data.filter(item => item && item.itemType === 'Board');
-}
-
-const schToBoard = {};
-const allBoardNames = [];
-for (const b of allBoards) {
-  const bName = String(b?.name || '').trim();
-  if (bName && !allBoardNames.includes(bName)) allBoardNames.push(bName);
-  const bSchUuid = b?.schematic?.uuid;
-  if (bSchUuid && bName) schToBoard[bSchUuid] = bName;
-}
-
-const allSchNames = [];
-const allPages = [];
-for (const s of schs) {
-  const sName = String(s?.name || '').trim();
-  if (sName && !allSchNames.includes(sName)) allSchNames.push(sName);
-  const bName = String(s?.parentBoardName || schToBoard[s?.uuid] || '').trim();
-  for (const p of (s.page || [])) {
-    allPages.push({
-      schematicUuid: s.uuid,
-      schematicName: s.name,
-      boardName: bName,
-      pageUuid: p.uuid,
-      pageName: p.name,
-    });
-  }
-}
-
-let targetSch = null;
-let targetBoardName = '';
-if (requestedBoard) {
-  const reqLower = requestedBoard.toLowerCase();
-  const matchedBoard =
-    allBoards.find(b => String(b?.name || '').trim() === requestedBoard) ||
-    allBoards.find(b => String(b?.name || '').trim().toLowerCase() === reqLower) ||
-    null;
-  if (matchedBoard && matchedBoard.schematic && matchedBoard.schematic.uuid) {
-    targetSch = schs.find(s => s.uuid === matchedBoard.schematic.uuid) || null;
-    targetBoardName = String(matchedBoard.name || '').trim();
-  } else {
-    targetSch =
-      schs.find(s => String(s?.name || '').trim() === requestedBoard) ||
-      schs.find(s => String(s?.name || '').trim().toLowerCase() === reqLower) ||
-      null;
-    if (targetSch) {
-      targetBoardName = String(targetSch.parentBoardName || schToBoard[targetSch.uuid] || '').trim();
-    }
-  }
-  if (!targetSch || !targetSch.page?.length) {
-    throw new Error(
-      `BOARD_NOT_FOUND: 未找到目标板子或原理图 '${requestedBoard}'。可用板子: [${allBoardNames.join(', ')}]，原理图: [${allSchNames.join(', ')}]`
-    );
-  }
-} else {
-  targetSch = schs.find(s => Array.isArray(s.page) && s.page.length > 0) || schs[0];
-  targetBoardName = String(targetSch.parentBoardName || schToBoard[targetSch.uuid] || '').trim();
-}
-
-const page = targetSch.page[0];
-const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
-if (tabId) {
-  await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
-}
-const scopedPages = allSchematicsFlag
-  ? allPages
-  : allPages.filter(p => p.schematicUuid === targetSch.uuid);
-
-return {
-  projectId: pinfo.uuid,
-  projectName: pinfo.friendlyName || (pinfo.name || '').replace(/^\/+/, '') || '',
-  boardName: targetBoardName,
-  schematicUuid: targetSch.uuid,
-  schematicName: targetSch.name,
-  pageUuid: page.uuid,
-  pageName: page.name,
-  pages: scopedPages,
-  allBoards: allBoardNames,
-  allSchematics: allSchNames,
-};
-"""
             meta = self.invoke_js(
                 session_id,
-                init_js,
+                _DISCOVER_PROJECT_SCOPE_JS,
                 args={
                     "maxPolls": max(10, int(ready_timeout_s * 2)),
+                    "pollIntervalMs": 500,
                     "boardName": board_name or "",
                     "allSchematics": all_schematics,
+                    "preserveActiveTab": False,
                 },
                 timeout_ms=int(ready_timeout_s * 1000) + 30000,
             )
-            raw_pages = meta.get("pages") or []
-            active_sch_uuid = str(meta.get("schematicUuid") or "")
-            active_sch_name = str(meta.get("schematicName") or "")
-            resolved_all_schematics = [
-                str(x).strip() for x in (meta.get("allSchematics") or []) if str(x).strip()
-            ]
-            if not resolved_all_schematics:
-                for p in raw_pages:
-                    sn = str(p.get("schematicName") or "").strip()
-                    if sn and sn not in resolved_all_schematics:
-                        resolved_all_schematics.append(sn)
-                if not resolved_all_schematics and active_sch_name:
-                    resolved_all_schematics.append(active_sch_name)
-            resolved_all_boards = [
-                str(x).strip() for x in (meta.get("allBoards") or []) if str(x).strip()
-            ]
-
-            pages: list[PageIdentity] = []
-            for p in raw_pages:
-                p_sch_uuid = str(p.get("schematicUuid") or "")
-                p_sch_name = str(p.get("schematicName") or active_sch_name)
-                if not all_schematics:
-                    if active_sch_uuid and p_sch_uuid and p_sch_uuid != active_sch_uuid:
-                        continue
-                    if not active_sch_uuid and active_sch_name and p_sch_name != active_sch_name:
-                        continue
-                pages.append(
-                    PageIdentity(
-                        schematic_uuid=p_sch_uuid,
-                        schematic_name=p_sch_name,
-                        page_uuid=str(p.get("pageUuid") or ""),
-                        page_name=str(p.get("pageName") or meta["pageName"]),
-                    )
-                )
+            active_sch_uuid, active_sch_name, pages, resolved_all_boards, resolved_all_schematics = _parse_scope_meta(
+                meta, all_schematics=all_schematics
+            )
             return SessionHandle(
                 session_id=session_id,
                 project_index=idx_path,
