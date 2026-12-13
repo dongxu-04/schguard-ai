@@ -1634,6 +1634,7 @@ def bench(
         ALL_BENCH_CASES,
         CASE05_COUNTERFACTUAL_BENCH_CASE,
         CASE05_DATASHEET_BENCH_CASE,
+        CASE06_DATASHEET_BENCH_CASE,
         DEFAULT_BENCH_CASES,
         load_providers_from_yaml,
         render_compatibility_markdown,
@@ -1648,7 +1649,7 @@ def bench(
 
     cases = list(DEFAULT_BENCH_CASES)
     if include_datasheet_case:
-        cases.extend([CASE05_DATASHEET_BENCH_CASE, CASE05_COUNTERFACTUAL_BENCH_CASE])
+        cases.extend([CASE05_DATASHEET_BENCH_CASE, CASE05_COUNTERFACTUAL_BENCH_CASE, CASE06_DATASHEET_BENCH_CASE])
     if only_case:
         wanted_c = {c.strip() for c in only_case}
         cases = [c for c in ALL_BENCH_CASES.values() if c.case_id in wanted_c]

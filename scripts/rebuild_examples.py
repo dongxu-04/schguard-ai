@@ -401,6 +401,38 @@ def _build_case05(eda: EdaClient, h: SessionHandle) -> None:
     _place_vertical_cap(eda, h, lcsc="C19702", designator="C1", x=760.0, y=520.0, top_rail="3V3", gnd_net="GND")
 
 
+def _build_case06(eda: EdaClient, h: SessionHandle) -> None:
+    # U1: LMR33630ADDA (TI 3.8V-36V 3A Buck, VFB=1.0V, NOT in curated table).
+    # Placed at (345, 525) so all 8 side pins land on exact 10-mil grid coordinates.
+    d_u1 = eda.get_device_by_lcsc(h, "C2866787")
+    p_u1 = eda.add_component(h, library_uuid=d_u1.library_uuid, name=d_u1.name, x=345.0, y=525.0, designator="U1")
+    up = _pins_by_num(eda, h, p_u1["primitiveId"])
+
+    # Left side: PIN 1 (PGND) -> horizontal GND; PIN 2 (VIN) + PIN 3 (EN) -> shared 12V trunk
+    _wire_side_ground(eda, h, up["1"], net="GND", side="left", offset=20.0)
+    _wire_shared_rail_trunk(eda, h, [up["2"], up["3"]], net="12V", side="left", offset=40.0, extend=20.0)
+    # Bottom EP (PIN 9) -> vertical GND
+    attach_net_endpoint(eda, h, pin_x=up["9"].x, pin_y=up["9"].y, net_name="GND", direction="down")
+    # Right side: PIN 8 (SW) -> 5V rail; PIN 5 (FB) -> direct horizontal wire into R1/R2 divider T-junction
+    _wire_l_power(eda, h, up["8"], net="5V", dx=40.0, up_to_y=up["8"].y + 20.0)
+
+    _place_vertical_divider_ladder(
+        eda,
+        h,
+        r_top_lcsc="C25803",  # 100kΩ Basic Part -> 1.0 * (1 + 100/12) = 9.333V (+86.7%)
+        r_top_des="R1",
+        r_bot_lcsc="C22790",  # 12kΩ Basic Part (fix swaps R1 -> 47kΩ C25819 => 4.917V, -1.67%)
+        r_bot_des="R2",
+        x=600.0,
+        mid_y=up["5"].y,
+        top_rail="5V",
+        fb_net="BUCK_FB",
+        gnd_net="GND",
+        direct_left_pin=up["5"],
+    )
+    _place_vertical_cap(eda, h, lcsc="C19702", designator="C1", x=760.0, y=up["5"].y, top_rail="5V", gnd_net="GND")
+
+
 # Strict regression assertions per rebuilt example so a broken net can NEVER silently overwrite examples/
 EXPECTED_RULES: dict[str, dict[str, int]] = {
     "case01_usbc_i2c_sensor": {
@@ -427,6 +459,9 @@ EXPECTED_RULES: dict[str, dict[str, int]] = {
     "case05_unknown_ic_datasheet": {
         "R3_DCDC_VREF_UNKNOWN": 1,
     },
+    "case06_lmr33630_datasheet": {
+        "R3_DCDC_VREF_UNKNOWN": 1,
+    },
 }
 
 BUILDERS = [
@@ -435,6 +470,7 @@ BUILDERS = [
     ("case03_esp32_minsys_review", _build_case03),
     ("case04_conflict_and_rollback", _build_case04),
     ("case05_unknown_ic_datasheet", _build_case05),
+    ("case06_lmr33630_datasheet", _build_case06),
 ]
 
 

@@ -85,8 +85,22 @@ CASE05_COUNTERFACTUAL_BENCH_CASE = BenchCaseSpec(
     datasheet_override="tests/fixtures/datasheets/tps54332_counterfactual.txt",
 )
 
+CASE06_DATASHEET_BENCH_CASE = BenchCaseSpec(
+    case_id="case06_lmr33630_datasheet",
+    title="未知宽压 Buck（LMR33630）按需读手册与 5V 反馈修正",
+    example_relpath="case06_lmr33630_datasheet",
+    prompt="请先学习本工程 datasheets 目录下的芯片数据手册以获取准确基准参数，再核算 5V 电源反馈分压并自动修复全部可安全修复的电路问题。",
+    expected_summary="现场读 TI 官方手册学出 LMR33630 VFB=1.000V（附原文引证）；COMMITTED；R1 替换后输出由 9.33V 收敛至 4.917V (-1.67%)，四重闸门全过",
+)
+
 ALL_BENCH_CASES: dict[str, BenchCaseSpec] = {
-    spec.case_id: spec for spec in (*DEFAULT_BENCH_CASES, CASE05_DATASHEET_BENCH_CASE, CASE05_COUNTERFACTUAL_BENCH_CASE)
+    spec.case_id: spec
+    for spec in (
+        *DEFAULT_BENCH_CASES,
+        CASE05_DATASHEET_BENCH_CASE,
+        CASE05_COUNTERFACTUAL_BENCH_CASE,
+        CASE06_DATASHEET_BENCH_CASE,
+    )
 }
 
 
@@ -276,6 +290,25 @@ def evaluate_case_assertions(case_id: str, result: AgentRunResult) -> tuple[bool
         return learned_ok, (
             f"datasheet_learned={learned_ok}, learned_vref={[c.vref_v for c in result.learned_specs]}, "
             f"status={eco.status}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
+        )
+
+    if case_id == "case06_lmr33630_datasheet":
+        after = eco.audit_after or eco.audit_before
+        after_ids = {f.rule_id for f in after.findings}
+        learned_ok = any(
+            c.vref_v is not None and abs(c.vref_v - 1.0) <= 0.02 and len(c.evidence) > 0
+            for c in result.learned_specs
+        )
+        ok = (
+            learned_ok
+            and eco.status == "COMMITTED"
+            and all(g.passed for g in eco.gates)
+            and "R3_DCDC_FB_DIVIDER_ERROR" not in after_ids
+            and "R3_DCDC_VREF_UNKNOWN" not in after_ids
+        )
+        return ok, (
+            f"datasheet_learned={learned_ok}, status={eco.status}, "
+            f"fb_fixed={'R3_DCDC_FB_DIVIDER_ERROR' not in after_ids}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
         )
 
     ok = eco.status in {"COMMITTED", "NO_OP"} and all(g.passed for g in eco.gates)

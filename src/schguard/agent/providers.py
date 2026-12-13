@@ -651,27 +651,43 @@ class LlmClient:
             m_excerpt = re.search(r'"""([\s\S]*?)"""', datasheet_turn)
             body = m_excerpt.group(1) if m_excerpt else datasheet_turn
             vref_val: float | None = None
+            vref_priority = 0
+            vref_quote: dict[str, Any] | None = None
             vin_pair: tuple[str, str] | None = None
-            quotes: list[dict[str, Any]] = []
+            vin_quote: dict[str, Any] | None = None
             page = 1
             for line in body.splitlines():
                 m_page = re.match(r"---\s*\[Page (\d+)\]\s*---", line.strip())
                 if m_page:
                     page = int(m_page.group(1))
                     continue
-                m_vref = re.search(
-                    r"(?:VREF|VFB|Reference Voltage|参考电压)[^0-9]{0,25}(\d+(?:\.\d+)?)\s*V", line, re.IGNORECASE
+                stripped = line.strip()
+                m_vref_strict = re.search(
+                    r"(?:VREF|Reference Voltage|参考电压)\s*(?:\([^)]*\))?\s*(?:[:=]|is\s+nominally|typ\.?)\s*(?:typ\.?\s*)?(\d+(?:\.\d+)?)\s*V\b",
+                    stripped,
+                    re.IGNORECASE,
                 )
-                if m_vref and vref_val is None:
-                    vref_val = float(m_vref.group(1))
-                    quotes.append({"field": "vref_v", "source": "", "page": page, "quote": line.strip()[:160]})
+                if m_vref_strict and vref_priority < 2:
+                    vref_val = float(m_vref_strict.group(1))
+                    vref_priority = 2
+                    vref_quote = {"field": "vref_v", "source": "", "page": page, "quote": stripped[:160]}
                     continue
-                m_vin = re.search(r"(\d+(?:\.\d+)?)\s*V?\s*(?:to|~|-)\s*(\d+(?:\.\d+)?)\s*V", line, re.IGNORECASE)
+                m_vref_loose = re.search(
+                    r"(?:VREF|VFB|Reference Voltage|参考电压)[^0-9]{0,25}(\d+(?:\.\d+)?)\s*V",
+                    stripped,
+                    re.IGNORECASE,
+                )
+                if m_vref_loose and vref_priority < 1:
+                    vref_val = float(m_vref_loose.group(1))
+                    vref_priority = 1
+                    vref_quote = {"field": "vref_v", "source": "", "page": page, "quote": stripped[:160]}
+                    continue
+                m_vin = re.search(r"(\d+(?:\.\d+)?)\s*V?\s*(?:to|~|-|至)\s*(\d+(?:\.\d+)?)\s*V", stripped, re.IGNORECASE)
                 if m_vin and vin_pair is None:
                     vin_pair = (m_vin.group(1), m_vin.group(2))
-                    quotes.append({"field": "vin_min_v,vin_max_v", "source": "", "page": page, "quote": line.strip()[:160]})
+                    vin_quote = {"field": "vin_min_v,vin_max_v", "source": "", "page": page, "quote": stripped[:160]}
             # The reference voltage is the headline value: list its quote first.
-            quotes.sort(key=lambda quote: quote["field"] != "vref_v")
+            quotes = [q for q in (vref_quote, vin_quote) if q is not None]
             payload = {
                 "vref_v": vref_val,
                 "vref_formula": "VOUT = VREF * (1 + R_top / R_bot)" if vref_val else "",
