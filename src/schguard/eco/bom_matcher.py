@@ -138,11 +138,14 @@ class SpecFloors:
 
 def _voltage_across(comp: ComponentIR, ir: SchematicIR) -> float | None:
     """Voltage across the two pins of `comp`; None unless both sit on nets of a known voltage."""
-    nets = [ir.nets.get(name) for name in sorted(comp.pin_nets())]
-    if len(nets) != 2 or any(net is None for net in nets):
+    pin_names = sorted(comp.pin_nets())
+    if len(pin_names) != 2:
+        return None
+    nets = [n for n in (ir.nets.get(name) for name in pin_names) if n is not None]
+    if len(nets) != 2:
         return None
     voltages: list[float] = []
-    for net in nets:  # type: ignore[union-attr]
+    for net in nets:
         if net.is_ground:
             voltages.append(0.0)
         elif net.is_power and net.inferred_voltage is not None:
@@ -205,7 +208,9 @@ def derive_spec_floors(comp: ComponentIR, ir: SchematicIR, op_params: dict[str, 
         "min_dielectric_rank", original[1] if original else None, original[0] if original else "", int
     )
     if min_diel is None and category == "capacitor":
-        min_diel, d_src, d_shown = parse_dielectric_rank("X5R")[1], "原件未知，要求不低于", "X5R"
+        x5r_rank = parse_dielectric_rank("X5R")
+        assert x5r_rank is not None
+        min_diel, d_src, d_shown = x5r_rank[1], "原件未知，要求不低于", "X5R"
     if min_diel is not None and not d_shown:
         d_shown = f"等级 {min_diel}"
 

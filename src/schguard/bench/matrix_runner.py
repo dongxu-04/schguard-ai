@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -272,7 +272,7 @@ def evaluate_case_assertions(case_id: str, result: AgentRunResult) -> tuple[bool
     if case_id == "case05_counterfactual":
         # The datasheet handed to the model states 0.765 V; the real chip's 0.8 V is the wrong answer here.
         grounded = [c for c in result.learned_specs if c.vref_v is not None and c.evidence]
-        learned_ok = any(abs(c.vref_v - 0.765) <= 0.005 for c in grounded)
+        learned_ok = any(c.vref_v is not None and abs(c.vref_v - 0.765) <= 0.005 for c in grounded)
         return learned_ok, (
             f"datasheet_learned={learned_ok}, learned_vref={[c.vref_v for c in result.learned_specs]}, "
             f"status={eco.status}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
@@ -442,7 +442,7 @@ def run_benchmark_matrix(
     return BenchMatrixReport(
         app_version=__version__,
         git_commit=get_git_commit_sha(root),
-        generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        generated_at_utc=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
         cases_tested=[c.case_id for c in selected_cases],
         verified_vendor_count=len(passed_real_vendors),
         vendors=vendor_summaries,

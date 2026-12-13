@@ -15,8 +15,8 @@ from schguard.agent import (
     AgentRunResult,
     LlmClient,
     build_provider_config,
-    extract_json_object,
     extract_datasheet_excerpts,
+    extract_json_object,
     find_local_datasheet,
     learn_chip_spec_card,
 )
@@ -26,7 +26,6 @@ from schguard.core import (
     ChipSpecCard,
     ComponentIR,
     NetIR,
-    PinConnection,
     Severity,
     SpecEvidence,
     build_ir_from_netlist,

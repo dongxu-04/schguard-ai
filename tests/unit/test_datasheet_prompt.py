@@ -81,4 +81,4 @@ def test_stage_marker_and_excerpt_block_are_where_the_mock_provider_expects_them
     assert user_msg.startswith("[STAGE_DATASHEET_LEARN]\n")
     block = _EXCERPT_BLOCK_RE.search(user_msg)
     assert block is not None
-    assert block.group(0) == f'"""\n--- [Page 3] ---\nPLACEHOLDER\n"""'
+    assert block.group(0) == '"""\n--- [Page 3] ---\nPLACEHOLDER\n"""'

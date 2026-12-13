@@ -14,8 +14,7 @@ from typer.testing import CliRunner
 import schguard.eda.client as eda_client_module
 from schguard import cli
 from schguard.core.rules import ALL_RULE_GROUPS
-from schguard.eda import EdaCliError, EdaClient
-from schguard.eda import detector
+from schguard.eda import EdaClient, EdaCliError, detector
 
 
 def _invoke_entrypoint(args: list[str]) -> tuple[int | None, str, str]:

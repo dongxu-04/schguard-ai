@@ -28,7 +28,7 @@ from schguard.eco import (
     execute_eco_transaction,
     write_eco_reports,
 )
-from schguard.eda import EdaCliError, EdaClient, resolve_project_index
+from schguard.eda import EdaClient, EdaCliError, resolve_project_index
 
 from .datasheet import find_local_datasheet, learn_chip_spec_card
 from .prompts import build_intent_messages, build_plan_messages, build_summary_messages
@@ -394,7 +394,7 @@ def run_agent(
 
                 t_insp = time.perf_counter()
                 nl, drc, ov = eda.collect_baseline(handle)
-                overlays = load_esch2_overlays(proj_dir) if proj_dir is not None else {}
+                overlays = load_esch2_overlays(proj_dir) if proj_dir is not None else []
                 ir = build_ir_from_netlist(
                     nl,
                     project_name=project_name,

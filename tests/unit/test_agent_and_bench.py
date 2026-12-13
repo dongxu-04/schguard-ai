@@ -6,12 +6,10 @@ import json
 from pathlib import Path
 
 import httpx
-import pytest
 
 from schguard.agent import (
     AgentIntent,
     LlmClient,
-    ProviderConfig,
     build_provider_config,
     extract_json_object,
     run_agent,
@@ -20,13 +18,11 @@ from schguard.bench import (
     BenchMatrixReport,
     CaseEvalOutcome,
     VendorEvalSummary,
-    evaluate_case_assertions,
     load_providers_from_yaml,
     render_compatibility_markdown,
 )
 from schguard.core import build_ir_from_netlist
 from schguard.core.rules import run_audit
-from schguard.eco import EcoExecutionReport, EcoOperationResult, GateCheckResult
 
 
 def test_extract_json_object_handles_think_tags_fences_and_prose() -> None:

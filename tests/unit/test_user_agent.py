@@ -5,6 +5,7 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError, version
 
 import pytest
+
 import schguard
 from schguard.core import datasheet_fetch
 from schguard.core.datasheet_fetch import DEFAULT_HTTP_HEADERS, _user_agent

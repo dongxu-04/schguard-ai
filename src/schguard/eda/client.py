@@ -70,7 +70,7 @@ def parse_cli_json_envelope(stdout: str, stderr: str = "", returncode: int = 0) 
         raise EdaCliError(
             f"无法解析 lceda-pro 输出 JSON: {text[:400]}",
             code="INVALID_JSON",
-        )
+        ) from None
 
 
 def _normalize_device_record(raw: dict[str, Any]) -> DeviceRecord:

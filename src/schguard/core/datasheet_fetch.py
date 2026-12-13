@@ -6,7 +6,9 @@ import os
 import re
 import shutil
 import time
-from importlib.metadata import PackageNotFoundError, version as installed_version
+from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as installed_version
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -246,7 +248,7 @@ def match_local_datasheet(
     lcsc_id: str = "",
     mpn: str = "",
     name: str = "",
-    local_paths: list[str | Path] | None = None,
+    local_paths: Sequence[str | Path] | None = None,
 ) -> Path | None:
     """Match an already-discovered local datasheet path by normalized LCSC ID, MPN, or base prefix."""
     if not local_paths:
@@ -282,7 +284,7 @@ def match_local_datasheet(
 
 def match_local_datasheet_for_component(
     comp: ComponentIR,
-    local_paths: list[str | Path] | None,
+    local_paths: Sequence[str | Path] | None,
 ) -> Path | None:
     """Convenience wrapper matching a ComponentIR against discovered local datasheets."""
     return match_local_datasheet(
@@ -550,7 +552,7 @@ def fetch_datasheet_by_lcsc(
     mpn: str = "",
     designators: list[str] | None = None,
     direct_url_hint: str = "",
-    local_paths: list[str | Path] | None = None,
+    local_paths: Sequence[str | Path] | None = None,
     cache_dir: Path | None = None,
     out_dir: Path | None = None,
     force: bool = False,
@@ -700,7 +702,7 @@ def fetch_datasheet_by_lcsc(
 def fetch_datasheets_batch(
     targets: list[DatasheetTarget],
     *,
-    local_paths: list[str | Path] | None = None,
+    local_paths: Sequence[str | Path] | None = None,
     cache_dir: Path | None = None,
     out_dir: Path | None = None,
     force: bool = False,

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from schguard import log
-from schguard.eda import EdaCliError, EdaClient, SessionHandle
+from schguard.eda import EdaClient, EdaCliError, SessionHandle
 from schguard.eda.client import EdaClient as EdaClientClass
 
 

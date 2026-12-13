@@ -10,7 +10,6 @@ import pytest
 from schguard.agent import build_provider_config, run_agent
 from schguard.bench import (
     CASE05_DATASHEET_BENCH_CASE,
-    DEFAULT_BENCH_CASES,
     render_compatibility_markdown,
     run_benchmark_matrix,
 )

@@ -10,8 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from schguard.agent import LlmClient, build_provider_config, run_agent
-from schguard.agent import loop
+from schguard.agent import LlmClient, build_provider_config, loop, run_agent
 from schguard.eco import EcoExecutionReport
 from schguard.eda import DrcReport, EdaCliError, OverlapReport, ProjectIdentity, SessionHandle
 

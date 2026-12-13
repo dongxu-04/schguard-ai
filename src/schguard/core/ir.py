@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -41,7 +41,7 @@ _GENERAL_CURRENT_LABEL_RE = re.compile(
 )
 
 
-class Severity(str, Enum):
+class Severity(StrEnum):
     """Severity levels for deterministic schematic engineering findings."""
 
     CRITICAL = "critical"

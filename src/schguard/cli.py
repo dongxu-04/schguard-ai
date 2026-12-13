@@ -18,7 +18,6 @@ from rich.panel import Panel
 from rich.table import Table
 
 from schguard import __version__
-from schguard.log import setup as setup_logging
 from schguard.agent import (
     PROVIDER_PRESETS,
     LlmClient,
@@ -28,8 +27,8 @@ from schguard.agent import (
 )
 from schguard.bench import (
     ALL_BENCH_CASES,
-    CASE05_DATASHEET_BENCH_CASE,
     CASE05_COUNTERFACTUAL_BENCH_CASE,
+    CASE05_DATASHEET_BENCH_CASE,
     DEFAULT_BENCH_CASES,
     load_providers_from_yaml,
     render_compatibility_markdown,
@@ -40,8 +39,8 @@ from schguard.core import (
     ChipKnowledgeStore,
     ComponentIR,
     DatasheetTarget,
-    Severity,
     SchematicIR,
+    Severity,
     build_ir_from_eprj3_offline,
     build_ir_from_netlist,
     build_schematic_context,
@@ -66,14 +65,15 @@ from schguard.eco import (
 )
 from schguard.eda import (
     DrcReport,
-    EdaCliError,
     EdaClient,
+    EdaCliError,
     OverlapReport,
     SessionHandle,
     check_path_safety,
     detect_eda_cli,
     resolve_project_index,
 )
+from schguard.log import setup as setup_logging
 
 
 def _load_dotenv_if_present() -> None:
@@ -410,13 +410,14 @@ def inspect(
         raise typer.Exit(2) from exc
 
     components = netlist.get("components") or {}
-    payload = {
+    page_names = [p.page_name for p in handle.pages] or [handle.identity.page_name]
+    payload: dict[str, Any] = {
         "project_name": handle.display_name,
         "project_id": handle.identity.project_id,
         "board_name": handle.identity.board_name,
         "schematic_name": handle.identity.schematic_name,
         "page_name": handle.identity.page_name,
-        "pages": [p.page_name for p in handle.pages] or [handle.identity.page_name],
+        "pages": page_names,
         "all_boards": handle.all_boards,
         "other_schematics_in_project": handle.other_schematics,
         "source_path": str(handle.source_path) if handle.source_path is not None else None,
@@ -437,7 +438,7 @@ def inspect(
         table.add_column("指标", style="cyan")
         table.add_column("数值", style="white")
         board_prefix = f"{handle.identity.board_name} / " if handle.identity.board_name else ""
-        table.add_row("板子 / 原理图 / 图页", f"{board_prefix}{handle.identity.schematic_name} / {', '.join(payload['pages'])}")
+        table.add_row("板子 / 原理图 / 图页", f"{board_prefix}{handle.identity.schematic_name} / {', '.join(page_names)}")
         if handle.other_schematics:
             table.add_row("已隔离跳过其他原理图", ", ".join(handle.other_schematics))
         table.add_row("工程形态", "本地 .eprj3" if handle.is_local_eprj3 else "云端 / 非 .eprj3 会话")
@@ -628,7 +629,7 @@ def check(
                 drc_warn = drc.warn_count
                 drc_summary = drc.summary_by_rule(page_uuid_to_name=handle.page_uuid_map)
                 overlaps_cnt = overlaps.overlap_count
-                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else []
                 l1_loaded = bool(overlays)
                 attached_non_local_note = not handle.is_local_eprj3
                 ir = build_ir_from_netlist(
@@ -687,7 +688,7 @@ def check(
             drc_warn = drc.warn_count
             drc_summary = drc.summary_by_rule(page_uuid_to_name=handle.page_uuid_map)
             overlaps_cnt = overlaps.overlap_count
-            overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+            overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else []
             l1_loaded = bool(overlays)
             ir = build_ir_from_netlist(
                 netlist,
@@ -850,7 +851,7 @@ def context(
                 )
                 page_annotations = page_ctx.get("page_annotations") or {}
                 component_pages = page_ctx.get("component_pages") or {}
-                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else []
                 l1_loaded = bool(overlays)
                 ir = build_ir_from_netlist(
                     netlist,
@@ -900,7 +901,7 @@ def context(
                 )
                 page_annotations = page_ctx.get("page_annotations") or {}
                 component_pages = page_ctx.get("component_pages") or {}
-                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else []
                 l1_loaded = bool(overlays)
                 ir = build_ir_from_netlist(
                     netlist,
@@ -1764,7 +1765,7 @@ def datasheet_fetch(
                     source_path = handle.source_path
                     local_paths = discover_nearby_datasheets(source_path)
                     nl = client.get_netlist(handle)
-                    overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else {}
+                    overlays = load_esch2_overlays(handle.project_dir) if handle.project_dir is not None else []
                     ir = build_ir_from_netlist(
                         nl,
                         project_name=handle.display_name,

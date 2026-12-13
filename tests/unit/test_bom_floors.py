@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from schguard.core import ComponentIR, PinConnection, SchematicIR, build_ir_from_netlist
+from schguard.core import ComponentIR, PinConnection, SchematicIR
 from schguard.core.ir import NetIR
 from schguard.eco import EcoOperation, derive_spec_floors, execute_eco_transaction, is_candidate_non_degrading
 from schguard.eda import DeviceRecord, DrcReport, OverlapReport, ProjectIdentity, SessionHandle

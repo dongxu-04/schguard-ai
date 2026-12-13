@@ -487,7 +487,7 @@ def execute_eco_transaction(
                         overlap_count=ov_before.overlap_count,
                     )
                 ext_before = _count_unique_extended_passives(ir_before)
-                if attached_user_window:
+                if attached_user_window and existing_handle is not None:
                     # Reference for the comparison made after a rollback. An empty digest means the
                     # window could not be read and is later treated as not matching the files.
                     baseline_fingerprint = (
@@ -620,7 +620,7 @@ def execute_eco_transaction(
                             anchor=anchor_xy,
                             prefer_side=pref_side,
                         )
-                    for oi, pt in zip(ops_in_grp, centers):
+                    for oi, pt in zip(ops_in_grp, centers, strict=False):
                         preallocated_centers[oi.op_id] = pt
 
                 for op in plan:
@@ -1276,7 +1276,7 @@ def execute_eco_transaction(
                 failed_reasons.extend(f"{o.op_id}({o.detail})" for o in failed_ops)
                 restored_digest = snap.restore()
                 window_stale = False
-                if attached_user_window:
+                if attached_user_window and existing_handle is not None:
                     # The files are back at the baseline. A window that no longer matches them still
                     # shows the rejected changes, and saving it would write them over the restore.
                     live_fingerprint = _live_fingerprint(eda, existing_handle)

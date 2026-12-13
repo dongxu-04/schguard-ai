@@ -17,7 +17,7 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypeVar
 
@@ -310,8 +310,8 @@ def _retry_after_seconds(value: str | None) -> float | None:
         if asked_at is None:
             return None
         if asked_at.tzinfo is None:
-            asked_at = asked_at.replace(tzinfo=timezone.utc)
-        seconds = max(0.0, (asked_at - datetime.now(timezone.utc)).total_seconds())
+            asked_at = asked_at.replace(tzinfo=UTC)
+        seconds = max(0.0, (asked_at - datetime.now(UTC)).total_seconds())
     else:
         if not math.isfinite(seconds) or seconds < 0:
             return None

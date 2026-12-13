@@ -11,8 +11,7 @@ from typing import Any
 import pytest
 
 import schguard.eda.client as eda_client_module
-from schguard.eda import EdaCliError, EdaClient
-from schguard.eda import detector
+from schguard.eda import EdaClient, EdaCliError, detector
 
 
 @pytest.fixture(autouse=True)
