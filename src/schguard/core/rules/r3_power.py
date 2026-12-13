@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from schguard.core.ir import ComponentIR, EcoActionHint, Finding, SchematicIR, Severity
+from schguard.core.ir import ComponentIR, EcoActionHint, Finding, NetIR, PinConnection, SchematicIR, Severity
 from schguard.core.knowledge import (
     CURATED_DCDC_VREF,
     CURATED_LDO_DROPOUT,
@@ -691,34 +691,56 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
 
         # --- 3. L1 IC Operating Supply Voltage Range check (uses embedded LCSC Voltage - Supply) ---
         if spec.vin_min_v is not None or spec.vin_max_v is not None:
-            sup_pins = [
-                p
-                for p in comp.pins.values()
-                if p.net and (p.name.upper() in {"IN", "VIN", "VI", "VCC", "VDD", "VSYS", "VDD3P3", "V+"} or "VCC" in p.name.upper() or "VDD" in p.name.upper())
-            ]
-            for spin in sup_pins:
-                snet = ir.nets.get(spin.net)
+            _neg_pin_names = {"VEE", "VNEG", "V-", "VCC-", "VDD-", "AVEE", "VS-"}
+            pos_supplies: list[tuple[PinConnection, NetIR, float]] = []
+            neg_supplies: list[tuple[PinConnection, NetIR, float]] = []
+            for p in comp.pins.values():
+                if not p.net:
+                    continue
+                pname = p.name.upper().strip()
+                snet = ir.nets.get(p.net)
                 if not snet or not snet.is_power or snet.inferred_voltage is None:
                     continue
-                v_actual = snet.inferred_voltage
-                if spec.vin_max_v is not None and v_actual > spec.vin_max_v + 0.15:
+                is_neg_pin = pname in _neg_pin_names or (
+                    pname.endswith("-") and any(k in pname for k in ("VCC", "VDD", "VS", "V"))
+                )
+                is_pos_pin = (not is_neg_pin) and (
+                    pname in {"IN", "VIN", "VI", "VCC", "VDD", "VSYS", "VDD3P3", "V+", "VS+"}
+                    or "VCC" in pname
+                    or "VDD" in pname
+                )
+                if is_neg_pin and snet.inferred_voltage < 0:
+                    neg_supplies.append((p, snet, snet.inferred_voltage))
+                elif is_pos_pin and snet.inferred_voltage > 0:
+                    pos_supplies.append((p, snet, snet.inferred_voltage))
+
+            # Dual-supply analog ICs (e.g. TL072 on +6V / -6V -> 12V total span) are checked by V+ - V-.
+            if pos_supplies and neg_supplies:
+                p_pos, net_pos, v_pos = max(pos_supplies, key=lambda item: item[2])
+                p_neg, net_neg, v_neg = min(neg_supplies, key=lambda item: item[2])
+                v_span = round(v_pos - v_neg, 3)
+                if spec.vin_max_v is not None and v_span > spec.vin_max_v + 0.15:
                     findings.append(
                         Finding(
                             rule_id="R3_IC_SUPPLY_OUT_OF_RANGE",
                             rule_group="R3_POWER",
                             severity=Severity.CRITICAL,
-                            title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电过压：{snet.name}({v_actual}V) > 上限 {spec.vin_max_v}V",
+                            title=(
+                                f"器件 {comp.designator} ({comp.mpn or comp.name}) 双电源总压差过压："
+                                f"{net_pos.name}({v_pos}V) - {net_neg.name}({v_neg}V) = {v_span}V > 上限 {spec.vin_max_v}V"
+                            ),
                             description=(
-                                f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
-                                f"超过器件允许最大工作电压 {spec.vin_max_v}V（来源：{describe_source(spec.source_for('vin_max_v'))}），上电将直接损坏芯片。"
+                                f"双电源器件 {comp.designator} 正负供电跨度 {v_span}V"
+                                f"（{p_pos.name}={net_pos.name}, {p_neg.name}={net_neg.name}）超过最大允许工作电压 "
+                                f"{spec.vin_max_v}V（来源：{describe_source(spec.source_for('vin_max_v'))}），上电将直接损坏芯片。"
                             ),
                             component_designators=[comp.designator],
-                            net_names=[snet.name],
+                            net_names=[net_pos.name, net_neg.name],
                             evidence={
                                 "ic": comp.designator,
-                                "pin": spin.name,
-                                "rail": snet.name,
-                                "actual_v": v_actual,
+                                "pin": f"{p_pos.name}/{p_neg.name}",
+                                "rail": f"{net_pos.name}/{net_neg.name}",
+                                "actual_v": v_span,
                                 "vin_min_v": spec.vin_min_v,
                                 "vin_max_v": spec.vin_max_v,
                             },
@@ -726,25 +748,28 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                             blocked_reason="供电轨超压需调整供电树或更换耐压更高器件，已拦截自动修改。",
                         )
                     )
-                    break
-                if spec.vin_min_v is not None and v_actual < spec.vin_min_v - 0.15:
+                elif spec.vin_min_v is not None and v_span < spec.vin_min_v - 0.15:
                     findings.append(
                         Finding(
                             rule_id="R3_IC_SUPPLY_OUT_OF_RANGE",
                             rule_group="R3_POWER",
                             severity=Severity.ERROR,
-                            title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电欠压：{snet.name}({v_actual}V) < 下限 {spec.vin_min_v}V",
+                            title=(
+                                f"器件 {comp.designator} ({comp.mpn or comp.name}) 双电源总压差欠压："
+                                f"{net_pos.name}({v_pos}V) - {net_neg.name}({v_neg}V) = {v_span}V < 下限 {spec.vin_min_v}V"
+                            ),
                             description=(
-                                f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
-                                f"低于器件最低工作电压 {spec.vin_min_v}V（来源：{describe_source(spec.source_for('vin_min_v'))}），芯片将无法启动。"
+                                f"双电源器件 {comp.designator} 正负供电跨度 {v_span}V"
+                                f"（{p_pos.name}={net_pos.name}, {p_neg.name}={net_neg.name}）低于器件最低工作电压 "
+                                f"{spec.vin_min_v}V（来源：{describe_source(spec.source_for('vin_min_v'))}），芯片将无法启动。"
                             ),
                             component_designators=[comp.designator],
-                            net_names=[snet.name],
+                            net_names=[net_pos.name, net_neg.name],
                             evidence={
                                 "ic": comp.designator,
-                                "pin": spin.name,
-                                "rail": snet.name,
-                                "actual_v": v_actual,
+                                "pin": f"{p_pos.name}/{p_neg.name}",
+                                "rail": f"{net_pos.name}/{net_neg.name}",
+                                "actual_v": v_span,
                                 "vin_min_v": spec.vin_min_v,
                                 "vin_max_v": spec.vin_max_v,
                             },
@@ -752,7 +777,60 @@ def check_r3_power(ir: SchematicIR, knowledge: ChipKnowledgeStore | None = None)
                             blocked_reason="供电轨欠压需调整上级电源或更换宽压器件，已拦截自动修改。",
                         )
                     )
-                    break
+            else:
+                for spin, snet, v_actual in pos_supplies:
+                    if spec.vin_max_v is not None and v_actual > spec.vin_max_v + 0.15:
+                        findings.append(
+                            Finding(
+                                rule_id="R3_IC_SUPPLY_OUT_OF_RANGE",
+                                rule_group="R3_POWER",
+                                severity=Severity.CRITICAL,
+                                title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电过压：{snet.name}({v_actual}V) > 上限 {spec.vin_max_v}V",
+                                description=(
+                                    f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
+                                    f"超过器件允许最大工作电压 {spec.vin_max_v}V（来源：{describe_source(spec.source_for('vin_max_v'))}），上电将直接损坏芯片。"
+                                ),
+                                component_designators=[comp.designator],
+                                net_names=[snet.name],
+                                evidence={
+                                    "ic": comp.designator,
+                                    "pin": spin.name,
+                                    "rail": snet.name,
+                                    "actual_v": v_actual,
+                                    "vin_min_v": spec.vin_min_v,
+                                    "vin_max_v": spec.vin_max_v,
+                                },
+                                auto_fixable=False,
+                                blocked_reason="供电轨超压需调整供电树或更换耐压更高器件，已拦截自动修改。",
+                            )
+                        )
+                        break
+                    if spec.vin_min_v is not None and v_actual < spec.vin_min_v - 0.15:
+                        findings.append(
+                            Finding(
+                                rule_id="R3_IC_SUPPLY_OUT_OF_RANGE",
+                                rule_group="R3_POWER",
+                                severity=Severity.ERROR,
+                                title=f"器件 {comp.designator} ({comp.mpn or comp.name}) 供电欠压：{snet.name}({v_actual}V) < 下限 {spec.vin_min_v}V",
+                                description=(
+                                    f"器件引脚 {comp.designator}.{spin.name} 接入 {snet.name} ({v_actual}V)，"
+                                    f"低于器件最低工作电压 {spec.vin_min_v}V（来源：{describe_source(spec.source_for('vin_min_v'))}），芯片将无法启动。"
+                                ),
+                                component_designators=[comp.designator],
+                                net_names=[snet.name],
+                                evidence={
+                                    "ic": comp.designator,
+                                    "pin": spin.name,
+                                    "rail": snet.name,
+                                    "actual_v": v_actual,
+                                    "vin_min_v": spec.vin_min_v,
+                                    "vin_max_v": spec.vin_max_v,
+                                },
+                                auto_fixable=False,
+                                blocked_reason="供电轨欠压需调整上级电源或更换宽压器件，已拦截自动修改。",
+                            )
+                        )
+                        break
 
         # --- 4. Power / Charger Output Island check (output rail has NO load, switch, or connector) ---
         # Only run on system boards that contain at least one non-power load IC (skip standalone power-stage test sheets).

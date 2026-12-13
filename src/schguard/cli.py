@@ -217,7 +217,7 @@ _ERROR_HINTS: dict[str, str] = {
 }
 
 
-def _print_cli_error(exc: EdaCliError, *, stderr: bool = False) -> None:
+def _print_cli_error(exc: EdaCliError, *, stderr: bool = True) -> None:
     """Report an EDA bridge failure as `[CODE] message` plus a remedy hint.
 
     The text is escaped because error messages legitimately contain brackets (session listings such as
@@ -407,7 +407,7 @@ def inspect(
             netlist, drc, overlaps = client.collect_baseline(handle, all_pages_overlaps=not no_page_switch)
     except EdaCliError as exc:
         _print_cli_error(exc)
-        raise typer.Exit(1) from exc
+        raise typer.Exit(2) from exc
 
     components = netlist.get("components") or {}
     payload = {
@@ -640,7 +640,7 @@ def check(
                 )
         except EdaCliError as exc:
             _print_cli_error(exc)
-            raise typer.Exit(1) from exc
+            raise typer.Exit(2) from exc
     elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
         ir = build_ir_from_netlist(nl, project_name=project_path.stem)
@@ -872,7 +872,7 @@ def context(
                         datasheet_url_hints = client.get_datasheet_urls_by_lcsc(handle, missing_ids)
         except EdaCliError as exc:
             _print_cli_error(exc)
-            raise typer.Exit(1) from exc
+            raise typer.Exit(2) from exc
     elif project_path is not None and project_path.is_file() and project_path.suffix.lower() == ".json":
         nl = json.loads(project_path.read_text(encoding="utf-8"))
         ir = build_ir_from_netlist(nl, project_name=project_path.stem)
@@ -922,7 +922,7 @@ def context(
                         datasheet_url_hints = client.get_datasheet_urls_by_lcsc(handle, missing_ids)
         except EdaCliError as exc:
             _print_cli_error(exc)
-            raise typer.Exit(1) from exc
+            raise typer.Exit(2) from exc
 
     coverage_notes = _build_coverage_notes(
         is_local_eprj3=is_local_eprj3,
@@ -1350,7 +1350,7 @@ def fix(
                     )
         except EdaCliError as exc:
             _print_cli_error(exc)
-            raise typer.Exit(1) from exc
+            raise typer.Exit(2) from exc
     else:
         assert project_path is not None
         target_idx = _prepare_target_project(project_path, output_dir)
@@ -1580,7 +1580,7 @@ def agent(
             )
     except EdaCliError as exc:
         _print_cli_error(exc)
-        raise typer.Exit(1) from exc
+        raise typer.Exit(2) from exc
     if as_json:
         typer.echo(res.model_dump_json(indent=2))
         return
@@ -1797,7 +1797,7 @@ def datasheet_fetch(
                             url_hints = client.get_datasheet_urls_by_lcsc(handle, need_hints)
             except EdaCliError as exc:
                 _print_cli_error(exc)
-                raise typer.Exit(1) from exc
+                raise typer.Exit(2) from exc
         else:
             assert project_path is not None
             local_paths = discover_nearby_datasheets(project_path)

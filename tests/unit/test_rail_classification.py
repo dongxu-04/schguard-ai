@@ -90,9 +90,60 @@ def test_negative_rails_keep_their_sign() -> None:
         assert rail.is_power is True, name
         assert rail.voltage is not None and rail.voltage < 0, name
     assert classify_rail("-5V").voltage == pytest.approx(-5.0)
+    assert classify_rail("-5V").domain == "-5V"
+    assert classify_rail("+5V").domain == "5V"
+    assert classify_rail("-12V").domain == "-12V"
+    assert classify_rail("+12V").domain == "12V"
     assert classify_rail("-5VA").voltage == pytest.approx(-5.0)
+    assert classify_rail("-5VA").domain == "-5VA"
+    # Explicit voltage in battery/USB rail name takes precedence over generic VBAT/VBUS defaults.
+    assert classify_rail("VBAT_12V").voltage == pytest.approx(12.0)
+    assert classify_rail("VBUS_20V").voltage == pytest.approx(20.0)
+    assert classify_rail("VBAT").voltage == pytest.approx(3.7)
+    assert classify_rail("VBUS").voltage == pytest.approx(5.0)
     # A hyphen between two words is a separator, not a sign.
     assert infer_rail_voltage("VDD-3V3") == pytest.approx(3.3)
+
+
+def test_dual_supply_opamp_supply_check_and_preferred_positive_rail() -> None:
+    from schguard.core import ComponentIR, PinConnection
+
+    opamp_ok = ComponentIR(
+        unique_id="u1",
+        designator="U1",
+        name="TL072CDR",
+        mpn="TL072CDR",
+        raw_props={"Voltage - Supply": "7V~36V"},
+        pins={
+            "4": PinConnection(number="4", name="VCC-", net="-6V"),
+            "8": PinConnection(number="8", name="VCC+", net="+6V"),
+        },
+    )
+    ir_ok = SchematicIR(
+        components=[opamp_ok],
+        nets={"-6V": NetIR.from_name("-6V"), "+6V": NetIR.from_name("+6V")},
+    )
+    # Total span is (+6V) - (-6V) = 12V, well within 7V~36V -> zero supply warnings.
+    assert [f for f in run_audit(ir_ok).findings if f.rule_id == "R3_IC_SUPPLY_OUT_OF_RANGE"] == []
+    # preferred_power_rail must pick the positive rail (+6V), never the negative rail (-6V).
+    assert ir_ok.preferred_power_rail(opamp_ok) == ("+6V", pytest.approx(6.0))
+
+    # Over-span (±20V -> 40V > 36V) must still trigger CRITICAL.
+    opamp_over = opamp_ok.model_copy(
+        update={
+            "pins": {
+                "4": PinConnection(number="4", name="VCC-", net="-20V"),
+                "8": PinConnection(number="8", name="VCC+", net="+20V"),
+            }
+        }
+    )
+    ir_over = SchematicIR(
+        components=[opamp_over],
+        nets={"-20V": NetIR.from_name("-20V"), "+20V": NetIR.from_name("+20V")},
+    )
+    over_findings = [f for f in run_audit(ir_over).findings if f.rule_id == "R3_IC_SUPPLY_OUT_OF_RANGE"]
+    assert len(over_findings) == 1
+    assert over_findings[0].evidence["actual_v"] == pytest.approx(40.0)
 
 
 @pytest.mark.parametrize("name", ["PWR_IND", "3V3_SS", "5V_OK", "VDD_FLT", "VCC_SHDN", "3V3_COMP", "5V_CTL", "VBUS_DET"])

@@ -151,6 +151,52 @@ def test_quote_with_a_number_the_page_never_states_is_not_found() -> None:
     assert locate_quote(FABRICATED_LINE, [(2, PAGE_TWO)], stated_page=2) is None
 
 
+def test_fuzzy_match_cannot_borrow_digits_from_a_year_or_package_code() -> None:
+    # Even when the page contains "2008" (digits "08"), a fabricated "0.8 V" against "0.765 V" must fail.
+    page = "Copyright 2008 Texas Instruments. Adjustable Output Voltage down to 0.765 V. Output current 3.5 A."
+    assert locate_quote("Adjustable Output Voltage down to 0.8 V", [(1, page)], stated_page=1) is None
+
+
+def test_prose_connectors_do_not_drop_unitless_voltages_and_field_tags_scope_binding(tmp_path: Path) -> None:
+    # Common datasheet idioms where the unit sits at the end ("3.5 to 28 V") or before prose ("0.800 typical").
+    excerpt = (
+        "1. Electrical Characteristics\n"
+        "- Wide input voltage range: 3.5 to 28 V\n"
+        "- Feedback reference voltage VREF: 0.800 typical\n"
+    )
+    llm = _ScriptedLlm(
+        _reply(
+            vref_v=0.8,
+            vin_min_v=3.5,
+            vin_max_v=28.0,
+            evidence=[
+                {"field": "vin_min_v,vin_max_v", "source": "", "page": 1, "quote": "- Wide input voltage range: 3.5 to 28 V"},
+                {"field": "vref_v", "source": "", "page": 1, "quote": "- Feedback reference voltage VREF: 0.800 typical"},
+            ],
+        )
+    )
+    card, _ = learn_chip_spec_card(_COMP, _datasheet(tmp_path, excerpt), llm)
+    assert (card.vref_v, card.vin_min_v, card.vin_max_v) == (0.8, 3.5, 28.0)
+    assert card.verification_notes == []
+    assert len(llm.conversations) == 1
+
+    # A quote explicitly tagged for vin_min_v/vin_max_v must not cross-support a hallucinated vref_v=3.5.
+    llm_cross = _ScriptedLlm(
+        _reply(
+            vref_v=3.5,
+            vin_min_v=3.5,
+            vin_max_v=28.0,
+            evidence=[
+                {"field": "vin_min_v,vin_max_v", "source": "", "page": 1, "quote": "- Wide input voltage range: 3.5 to 28 V"},
+            ],
+        )
+    )
+    card_cross, _ = learn_chip_spec_card(_COMP, _datasheet(tmp_path, excerpt), llm_cross)
+    assert card_cross.vref_v is None
+    assert card_cross.vin_min_v == 3.5
+    assert any("vref_v=3.5" in note for note in card_cross.verification_notes)
+
+
 def test_normalized_text_keeps_decimal_points_so_numbers_stay_apart() -> None:
     assert normalize_datasheet_text("Min 12.21 V, Max 1.221-V") == "min12.21vmax1.221v"
     assert normalize_datasheet_text("Use 1% tolerance resist-\nors.") == "use1toleranceresistors"

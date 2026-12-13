@@ -89,7 +89,7 @@ def test_between_plus_and_minus_12v_the_voltage_floor_is_36v() -> None:
     assert _accepts(_basic_cap("50V", "10uF"), floors, "capacitor", "target_farads", 10e-6) is True
 
 
-@pytest.mark.parametrize("nets", [("12V", "SIG_NODE"), ("12V", "")])
+@pytest.mark.parametrize("nets", [("12V", "SIG_NODE"), ("12V", ""), ("GND", "CHASSIS_GND"), ("AGND", "DGND")])
 def test_capacitor_with_a_pin_on_a_net_of_unknown_voltage_is_left_alone(nets: tuple[str, str]) -> None:
     comp, ir = _two_pin("C3", "100nF", nets)
 

@@ -204,21 +204,20 @@ def no_real_eda(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("command", "expected_exit"),
+    "command",
     [
-        (["fix"], 2),  # plain path: the error reaches the top-level handler
-        (["fix", "--attach"], 1),  # --attach paths report EdaCliError in-command
-        (["agent", "--vendor", "mock"], 1),
-        (["agent", "--vendor", "mock", "--attach"], 1),
+        ["fix"],
+        ["fix", "--attach"],
+        ["agent", "--vendor", "mock"],
+        ["agent", "--vendor", "mock", "--attach"],
     ],
 )
 def test_cli_refuses_an_output_dir_that_contains_the_project_being_fixed(
     tmp_path: Path,
     no_real_eda: None,
     command: list[str],
-    expected_exit: int,
 ) -> None:
-    """`-o <parent of the source>` used to rmtree the source before copying; every entry point must refuse it."""
+    """`-o <parent of the source>` used to rmtree the source before copying; every entry point must refuse it consistently."""
     root = tmp_path / "examples"
     src = _make_project(root, "case01")
     before = _tree_digest(tmp_path)
@@ -228,9 +227,11 @@ def test_cli_refuses_an_output_dir_that_contains_the_project_being_fixed(
     else:
         args = [*command, str(src), "--output-dir", str(root)]
 
-    code, _out, _err = _invoke_entrypoint(args)
+    code, out, err = _invoke_entrypoint(args)
 
-    assert code == expected_exit
+    assert code == 2
+    assert out == ""
+    assert "OUTPUT_DIR_OVERLAPS_SOURCE" in "".join(err.split())
     assert _tree_digest(tmp_path) == before
 
 

@@ -149,7 +149,12 @@ def _voltage_across(comp: ComponentIR, ir: SchematicIR) -> float | None:
             voltages.append(net.inferred_voltage)
         else:
             return None
-    return abs(voltages[0] - voltages[1])
+    diff = abs(voltages[0] - voltages[1])
+    # Equal-potential ground-to-ground capacitors (e.g. GND <-> CHASSIS_GND Y-caps or AGND <-> DGND
+    # bridges) carry safety/isolation requirements that cannot be inferred from DC rail potential.
+    if diff <= 1e-6:
+        return None
+    return diff
 
 
 def derive_spec_floors(comp: ComponentIR, ir: SchematicIR, op_params: dict[str, Any]) -> tuple[SpecFloors | None, str]:

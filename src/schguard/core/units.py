@@ -393,23 +393,23 @@ def classify_rail(net_name: str | None) -> RailClassification:
     if is_signal_like_net(u):
         return _NOT_A_RAIL
 
-    if any(tok in u for tok in ("VBUS", "USB_5V", "USB_VBUS", "V_USB")):
-        return RailClassification(is_power=True, is_ground=False, voltage=5.0, domain="VBUS")
-    if any(tok in u for tok in ("VBAT", "V_BAT", "BATT")):
-        return RailClassification(is_power=True, is_ground=False, voltage=3.7, domain="VBAT")
-
     m = _RAIL_VOLTAGE_RE.search(u)
     if m:
-        whole, frac, letter = m.group(2), m.group(3), m.group(4)
+        sign, whole, frac, letter = m.group(1), m.group(2), m.group(3), m.group(4)
         v = float(f"{whole}.{frac}") if frac else float(whole)
         if 0.5 <= v <= 60.0:
-            signed = -v if m.group(1) else v
+            signed = -v if sign else v
             return RailClassification(
                 is_power=True,
                 is_ground=False,
                 voltage=signed,
-                domain=f"{whole}V{frac or ''}{letter or ''}",
+                domain=f"{sign}{whole}V{frac or ''}{letter or ''}",
             )
+
+    if any(tok in u for tok in ("VBUS", "USB_5V", "USB_VBUS", "V_USB")):
+        return RailClassification(is_power=True, is_ground=False, voltage=5.0, domain="VBUS")
+    if any(tok in u for tok in ("VBAT", "V_BAT", "BATT")):
+        return RailClassification(is_power=True, is_ground=False, voltage=3.7, domain="VBAT")
 
     if any(k in u for k in _POWER_RAIL_KEYWORDS) or bare in _POWER_RAIL_NAMES:
         return RailClassification(is_power=True, is_ground=False, voltage=None, domain=bare)

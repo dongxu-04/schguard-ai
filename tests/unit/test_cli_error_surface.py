@@ -196,7 +196,7 @@ def test_check_accepts_known_rule_groups(tmp_path: Path) -> None:
 
 
 def test_error_messages_containing_brackets_are_printed_literally(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Session listings carry "[user]"-style tags; Rich must not eat them as console markup."""
+    """Session listings carry "[user]"-style tags; Rich must not eat them as console markup, and stdout stays clean."""
 
     class _FailingClient:
         def attached_session(self, **kwargs: Any) -> Any:
@@ -204,9 +204,11 @@ def test_error_messages_containing_brackets_are_printed_literally(monkeypatch: p
 
     monkeypatch.setattr(cli, "EdaClient", _FailingClient)
 
-    code, out, _err = _invoke_entrypoint(["check", "--attach"])
+    for argv in (["check", "--attach"], ["check", "--attach", "--json"]):
+        code, out, err = _invoke_entrypoint(argv)
 
-    assert code == 1
-    flat = _flat(out)
-    assert "[SESSION_NOT_FOUND]" in flat
-    assert "[user]DemoBoard" in flat
+        assert code == 2
+        assert out == "", "EdaCliError must go to stderr so --json stdout is never corrupted"
+        flat = _flat(err)
+        assert "[SESSION_NOT_FOUND]" in flat
+        assert "[user]DemoBoard" in flat

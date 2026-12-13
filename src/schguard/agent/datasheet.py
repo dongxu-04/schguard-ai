@@ -281,39 +281,106 @@ def normalize_datasheet_text(text: str) -> str:
     line or table break still equals the page text. Digits, the decimal point inside a number
     and unit letters are kept, which keeps `12.21` and `1.221` apart.
     """
+    normalized, _ = _normalize_with_offsets(text)
+    return normalized
+
+
+def _normalize_with_offsets(text: str) -> tuple[str, list[int]]:
+    """Return `(normalized_text, folded_char_offsets)` mapping each normalized char back to NFKC-folded text."""
     folded = unicodedata.normalize("NFKC", text).lower()
     kept: list[str] = []
+    offsets: list[int] = []
     for index, ch in enumerate(folded):
         if ch.isalnum():
             kept.append(ch)
+            offsets.append(index)
         elif ch == "." and kept and kept[-1].isdigit() and index + 1 < len(folded) and folded[index + 1].isdigit():
             kept.append(ch)
-    return "".join(kept)
+            offsets.append(index)
+    return "".join(kept), offsets
 
 
-# Numbers as they appear in normalized text, e.g. `0.800` or `28`.
-_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
+# Standalone numbers in raw/folded text (keeps decimal points & respects word/digit boundaries).
+_STANDALONE_NUMBER_RE = re.compile(r"(?<![A-Za-z\d.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![\d.])")
 
 
-def _matches_fuzzily(quote: str, page: str, page_digits: str) -> bool:
-    """True when `quote` is close enough to a window of `page` and states no number the page lacks.
+def _extract_standalone_numbers(text: str) -> set[Decimal]:
+    """Extract exact standalone numeric values from raw/folded text without merging across whitespace."""
+    folded = unicodedata.normalize("NFKC", text)
+    out: set[Decimal] = set()
+    for match in _STANDALONE_NUMBER_RE.finditer(folded):
+        out.add(Decimal(match.group(1).replace(",", "")))
+    return out
 
-    All three strings are normalized; `page_digits` is `page` without decimal points. Text that
-    is 85% alike may still be an altered quote: one changed digit costs one character. A
-    displaced table cell or a broken line never changes a number, so the numbers settle it.
+
+def _matches_fuzzily(quote_raw: str, quote_norm: str, page_norm: str, page_folded: str, page_offsets: list[int]) -> bool:
+    """True when `quote_norm` matches a window of `page_norm` and every number in `quote_raw` appears in that window.
+
+    Text that is 85% alike may still be an altered quote: one changed digit costs one character.
+    Checking exact standalone numbers against the matched raw slice (rather than stripping decimal
+    points across the whole page) prevents a fabricated `0.8 V` from matching a page year `2008`.
     """
-    if _best_window_ratio(quote, page, FUZZY_MATCH_THRESHOLD) < FUZZY_MATCH_THRESHOLD:
+    quote_numbers = _extract_standalone_numbers(quote_raw)
+    length, page_length = len(quote_norm), len(page_norm)
+    if not length or not page_length:
         return False
-    return all(token.replace(".", "") in page_digits for token in _NUMBER_TOKEN_RE.findall(quote))
+
+    def _window_numbers_ok(start: int, end: int) -> bool:
+        if not quote_numbers:
+            return True
+        raw_lo = page_offsets[start]
+        raw_hi = page_offsets[end - 1] + 1
+        # Expand to token boundaries so a number sitting right on the window edge is not clipped.
+        while raw_lo > 0 and (page_folded[raw_lo - 1].isalnum() or page_folded[raw_lo - 1] in ".,"):
+            raw_lo -= 1
+        while raw_hi < len(page_folded) and (page_folded[raw_hi].isalnum() or page_folded[raw_hi] in ".,"):
+            raw_hi += 1
+        window_nums = _extract_standalone_numbers(page_folded[raw_lo:raw_hi])
+        return quote_numbers.issubset(window_nums)
+
+    if length >= page_length:
+        ratio = SequenceMatcher(None, quote_norm, page_norm, autojunk=False).ratio()
+        return ratio >= FUZZY_MATCH_THRESHOLD and _window_numbers_ok(0, page_length)
+
+    needed = Counter(quote_norm)
+    window = Counter(page_norm[:length])
+    common = sum(min(count, window[ch]) for ch, count in needed.items())
+    for start in range(page_length - length + 1):
+        if common + 1e-9 >= FUZZY_MATCH_THRESHOLD * length:
+            ratio = SequenceMatcher(None, quote_norm, page_norm[start : start + length], autojunk=False).ratio()
+            if ratio >= FUZZY_MATCH_THRESHOLD and _window_numbers_ok(start, start + length):
+                return True
+        if start + length < page_length:
+            leaving, entering = page_norm[start], page_norm[start + length]
+            if leaving in needed:
+                if window[leaving] <= needed[leaving]:
+                    common -= 1
+                window[leaving] -= 1
+            if entering in needed:
+                if window[entering] < needed[entering]:
+                    common += 1
+                window[entering] += 1
+    return False
 
 
-# A quantity: digits (with optional thousands separators and decimals), then an optional unit.
+# A quantity: digits (with optional thousands separators and decimals), then an optional unit token.
 # A number glued to a preceding letter or digit is part of a code (TPS54332, C41312), not a quantity.
 _QUANTITY_RE = re.compile(
-    r"(?<![A-Za-z\d])(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?P<gap>[-\s]*)(?P<unit>[%°A-Za-zμµ]+)?"
+    r"(?<![A-Za-z\d])(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?P<gap>[-\s]*)(?P<unit>[%°A-Za-zμµΩ]+)?"
 )
-# `V`, `volts`, `VDC`, `mV`, `millivolt`, `µV`, `kV` ... Anything else (kHz, kOhm, A, C) is not a voltage.
+# `V`, `volts`, `VDC`, `mV`, `millivolt`, `µV`, `kV` ...
 _VOLT_UNIT_RE = re.compile(r"^(?P<prefix>milli|m|micro|u|μ|µ|kilo|k)?v(?:olts?)?(?:dc|ac|pp|rms)?$")
+# Explicit non-voltage physical units (so `1.5 A`, `1000 kHz`, `1.5 %`, `8-Pin` are excluded,
+# while ordinary prose connectors like `3.5 to 28 V` or `0.800 typical` do NOT discard the bare number).
+_NON_VOLT_UNIT_RE = re.compile(
+    r"^(?:%|°c?|degc|c|k|"
+    r"(?:g|m|k)?hz|"
+    r"(?:m|k|g|meg)?(?:ohm|ohms|ω)|"
+    r"(?:p|n|u|μ|µ|m|k)?(?:a|amps?|w|watts?|f|h|s|sec)|"
+    r"db|ppm|mil|mm|cm|um|μm|µm|in|inch|pins?|bits?|bytes?|lsb|rpm|"
+    r"(?:k|m|g)?(?:sps|bps))$",
+    re.IGNORECASE,
+)
 _VOLT_PREFIX_SCALE: dict[str, Decimal] = {
     "m": Decimal("0.001"),
     "milli": Decimal("0.001"),
@@ -327,58 +394,26 @@ _VOLT_PREFIX_SCALE: dict[str, Decimal] = {
 
 
 def _numbers_in_volts(text: str) -> set[Decimal]:
-    """Every number that `text` states in volts, converted to volts.
+    """Every number that `text` states in volts (or as a unitless value alongside prose), converted to volts.
 
-    `0.8`, `0.800`, `0.8 V`, `800 mV` and `1,200 mV` all come back as the same exact decimal.
-    A number that belongs to another unit (`1000 kHz`, `47 kOhm`, `125 C`) is not a voltage and is skipped.
+    `0.8`, `0.800`, `0.8 V`, `800 mV`, `1,200 mV`, `3.5 to 28 V` and `0.800 typical` are all recognized.
+    Numbers explicitly tagged with a non-voltage unit (`1000 kHz`, `47 kOhm`, `1.5 A`, `125 C`, `8-Pin`)
+    are skipped.
     """
     values: set[Decimal] = set()
     for match in _QUANTITY_RE.finditer(unicodedata.normalize("NFKC", text)):
         unit = match.group("unit")
+        gap = match.group("gap") or ""
         scale = Decimal(1)
         if unit is not None:
-            volt = _VOLT_UNIT_RE.match(unit.lower())
-            if volt is None:
+            unit_low = unit.lower()
+            volt = _VOLT_UNIT_RE.match(unit_low)
+            if volt is not None:
+                scale = _VOLT_PREFIX_SCALE.get(volt.group("prefix") or "", Decimal(1))
+            elif gap == "" or _NON_VOLT_UNIT_RE.match(unit_low):
                 continue
-            scale = _VOLT_PREFIX_SCALE.get(volt.group("prefix") or "", Decimal(1))
         values.add(Decimal(match.group("num").replace(",", "")) * scale)
     return values
-
-
-def _best_window_ratio(quote: str, page: str, threshold: float) -> float:
-    """Highest similarity of `quote` against any same-length window of `page` (both normalized).
-
-    Both strings are already normalized. Only windows that could reach `threshold` are compared
-    with SequenceMatcher: a window can never match more characters than it has in common with
-    the quote, and that bound is maintained in constant time while the window slides.
-    """
-    length, page_length = len(quote), len(page)
-    if not length or not page_length:
-        return 0.0
-    if length >= page_length:
-        return SequenceMatcher(None, quote, page, autojunk=False).ratio()
-
-    needed = Counter(quote)
-    window = Counter(page[:length])
-    common = sum(min(count, window[ch]) for ch, count in needed.items())
-    best = 0.0
-    for start in range(page_length - length + 1):
-        if common + 1e-9 >= threshold * length:
-            ratio = SequenceMatcher(None, quote, page[start : start + length], autojunk=False).ratio()
-            best = max(best, ratio)
-            if best >= threshold:
-                return best
-        if start + length < page_length:
-            leaving, entering = page[start], page[start + length]
-            if leaving in needed:
-                if window[leaving] <= needed[leaving]:
-                    common -= 1
-                window[leaving] -= 1
-            if entering in needed:
-                if window[entering] < needed[entering]:
-                    common += 1
-                window[entering] += 1
-    return best
 
 
 @dataclass(frozen=True)
@@ -389,36 +424,40 @@ class QuoteLocation:
     match: Literal["exact", "fuzzy", "page_fixed"]
 
 
-def _normalized_pages(excerpts: Sequence[tuple[int, str]]) -> list[tuple[int, str, str]]:
-    """`(page number, normalized text, normalized text without decimal points)` per excerpt page."""
-    pages: list[tuple[int, str, str]] = []
+def _normalized_pages(excerpts: Sequence[tuple[int, str]]) -> list[tuple[int, str, str, list[int]]]:
+    """`(page number, normalized text, NFKC-folded raw text, char offsets)` per excerpt page."""
+    pages: list[tuple[int, str, str, list[int]]] = []
     for number, text in excerpts:
-        normalized = normalize_datasheet_text(text)
-        pages.append((number, normalized, normalized.replace(".", "")))
+        folded = unicodedata.normalize("NFKC", text).lower()
+        normalized, offsets = _normalize_with_offsets(text)
+        pages.append((number, normalized, folded, offsets))
     return pages
 
 
 def _locate_quote(
-    quote: str,
-    pages: Sequence[tuple[int, str, str]],
+    quote_raw: str,
+    quote_norm: str,
+    pages: Sequence[tuple[int, str, str, list[int]]],
     stated_page: int | None,
 ) -> QuoteLocation | None:
     """Find a normalized quote among normalized pages: its own page first, then the others."""
     same_page = [page for page in pages if page[0] == stated_page]
     other_pages = [page for page in pages if page[0] != stated_page]
 
-    for _, text, _ in same_page:
-        if quote in text:
+    for _, text, _, _ in same_page:
+        if quote_norm in text:
+            assert stated_page is not None
             return QuoteLocation(stated_page, "exact")
-    for _, text, digits in same_page:
-        if _matches_fuzzily(quote, text, digits):
+    for _, text, folded, offsets in same_page:
+        if _matches_fuzzily(quote_raw, quote_norm, text, folded, offsets):
+            assert stated_page is not None
             return QuoteLocation(stated_page, "fuzzy")
     # Not on the page the model named: look everywhere else before calling the quote fabricated.
-    for number, text, _ in other_pages:
-        if quote in text:
+    for number, text, _, _ in other_pages:
+        if quote_norm in text:
             return QuoteLocation(number, "page_fixed")
-    for number, text, digits in other_pages:
-        if _matches_fuzzily(quote, text, digits):
+    for number, text, folded, offsets in other_pages:
+        if _matches_fuzzily(quote_raw, quote_norm, text, folded, offsets):
             return QuoteLocation(number, "page_fixed")
     return None
 
@@ -437,7 +476,7 @@ def locate_quote(
     folded = normalize_datasheet_text(quote)
     if not folded:
         return None
-    return _locate_quote(folded, _normalized_pages(excerpts), stated_page)
+    return _locate_quote(quote, folded, _normalized_pages(excerpts), stated_page)
 
 
 def verify_evidence(evidence: list[SpecEvidence], excerpts: Sequence[tuple[int, str]]) -> list[str]:
@@ -452,7 +491,7 @@ def verify_evidence(evidence: list[SpecEvidence], excerpts: Sequence[tuple[int, 
     for index, ev in enumerate(evidence, start=1):
         quote = ev.quote.strip()
         folded = normalize_datasheet_text(quote) if quote else ""
-        location = _locate_quote(folded, pages, ev.page) if folded else None
+        location = _locate_quote(quote, folded, pages, ev.page) if folded else None
         if location is None:
             ev.verified = False
             ev.match = None
@@ -465,14 +504,23 @@ def verify_evidence(evidence: list[SpecEvidence], excerpts: Sequence[tuple[int, 
     return problems
 
 
+def _declared_fields(ev: SpecEvidence) -> set[str]:
+    raw = (ev.field or "").strip()
+    if not raw:
+        return set()
+    return {tok.strip() for tok in re.split(r"[,，;/\s]+", raw) if tok.strip()}
+
+
 def bind_values_to_quotes(out: DatasheetLearnOutput, evidence: Sequence[SpecEvidence]) -> list[str]:
     """Keep a numeric field only when one of the verified quotes contains the same number.
 
     Numbers are compared as written in the datasheet, so `0.8`, `0.800` and `800 mV` are equal.
-    A value found in no quote is cleared and reported. When the model did not say which field
-    a quote supports, `field` is filled in from the values that quote contains.
+    When a quote explicitly declares `field` (e.g. `vin_min_v`), it only supports those declared
+    fields rather than cross-supporting an unrelated hallucinated field. A value found in no
+    eligible quote is cleared and reported.
     """
     quote_values = [_numbers_in_volts(ev.quote) for ev in evidence]
+    quote_fields = [_declared_fields(ev) for ev in evidence]
     notes: list[str] = []
     supported: dict[int, list[str]] = defaultdict(list)
     for name in _NUMERIC_SPEC_FIELDS:
@@ -480,7 +528,11 @@ def bind_values_to_quotes(out: DatasheetLearnOutput, evidence: Sequence[SpecEvid
         if value is None:
             continue
         wanted = Decimal(str(value))
-        hits = [index for index, values in enumerate(quote_values) if wanted in values]
+        hits = [
+            index
+            for index, values in enumerate(quote_values)
+            if wanted in values and (not quote_fields[index] or name in quote_fields[index])
+        ]
         if not hits:
             setattr(out, name, None)
             notes.append(

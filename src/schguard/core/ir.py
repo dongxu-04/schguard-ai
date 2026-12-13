@@ -382,7 +382,11 @@ class SchematicIR(BaseModel):
                 net = self.nets.get(pin.net)
                 if not net or net.is_ground or not net.is_power:
                     continue
+                if net.inferred_voltage is not None and net.inferred_voltage <= 0:
+                    continue
                 pname = pin.name.upper()
+                if pname.endswith("-") or pname in {"VEE", "VSS", "VNEG", "AVSS", "DVSS"}:
+                    continue
                 if any(k in pname for k in power_pin_kws) or pname in {"IN", "V+", "PWR"}:
                     comp_rails.append((net.inferred_voltage or fallback_voltage, net.name))
             if comp_rails:
