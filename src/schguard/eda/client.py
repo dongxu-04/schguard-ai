@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from schguard.log import get_logger
+
 from .detector import resolve_eda_executable
 from .models import (
     ActiveSessionInfo,
@@ -26,6 +28,8 @@ from .models import (
     ProjectIdentity,
     SessionHandle,
 )
+
+logger = get_logger(__name__)
 
 
 def resolve_project_index(path: Path) -> Path:
@@ -231,7 +235,9 @@ class EdaClient:
     def _norm_path_key(raw: str | Path) -> str:
         try:
             return str(Path(raw).resolve()).lower()
-        except Exception:
+        except (OSError, ValueError) as exc:
+            # A path that cannot be resolved still tells one window from another as written.
+            logger.debug("Path %r could not be resolved (%s); using it as written", raw, exc)
             return str(raw).strip().lower()
 
     def resolve_attach_session(
@@ -612,8 +618,13 @@ return { ok: true };
             if handle.original_doc_uuid and handle.original_doc_uuid != handle.identity.page_uuid:
                 try:
                     self.restore_document(handle, handle.original_doc_uuid)
-                except Exception:
-                    pass
+                except EdaCliError as exc:
+                    logger.warning(
+                        "Document %s could not be put back in front in window %s: %s",
+                        handle.original_doc_uuid,
+                        handle.session_id,
+                        exc,
+                    )
 
     def open_project(
         self,
@@ -810,7 +821,10 @@ return {
                 all_boards=resolved_all_boards,
                 all_schematics=resolved_all_schematics,
             )
-        except Exception:
+        except Exception as exc:
+            # Any failure while opening leaves a session behind, so it is closed whatever went wrong;
+            # the error itself is raised again for the caller to report.
+            logger.debug("Opening project %s failed (%s); closing session %s", project_path, exc, session_id)
             self.close_session(session_id, destroy=True)
             raise
 
@@ -821,8 +835,8 @@ return {
             args.extend(["--destroy", "true"])
         try:
             self._run_cli(args, timeout=30)
-        except Exception:
-            pass
+        except EdaCliError as exc:
+            logger.warning("Session %s could not be closed and may still be open: %s", session_id, exc)
 
     @contextmanager
     def session(
@@ -1556,8 +1570,9 @@ return { created };
                 "try { await eda.sch_Document.save(); } catch {} return { saved: true };",
                 timeout_ms=30000,
             )
-        except Exception:
-            pass
+        except EdaCliError as exc:
+            # The barriers below are what decide whether the window is in sync; the save request alone is not.
+            logger.debug("Save request for session %s failed: %s", handle.session_id, exc)
         return self.wait_dual_barriers(handle, timeout_ms=timeout_ms)
 
     def wait_dual_barriers(self, handle: SessionHandle, timeout_ms: int = 45000) -> dict[str, Any]:
@@ -1629,5 +1644,6 @@ return { ok: true, name: file.name || 'schematic.png', mime: file.type || 'image
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(base64.b64decode(raw["b64"]))
             return out_path
-        except Exception:
+        except (EdaCliError, OSError, ValueError, TypeError) as exc:
+            logger.warning("Page %s could not be exported to %s: %s", handle.identity.page_name, out_path, exc)
             return None

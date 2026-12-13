@@ -18,6 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from schguard import __version__
+from schguard.log import setup as setup_logging
 from schguard.agent import (
     PROVIDER_PRESETS,
     LlmClient,
@@ -261,6 +262,9 @@ console = Console()
 @app.callback()
 def _cli_init() -> None:
     _ensure_utf8_stdio()
+    # Warnings that used to be swallowed (a session that would not close, a page that could not be
+    # exported) now reach the user; SCHGUARD_LOG_LEVEL sets how much else is shown.
+    setup_logging()
 
 _SEVERITY_STYLE = {
     Severity.CRITICAL: "[bold red]CRITICAL[/bold red]",
