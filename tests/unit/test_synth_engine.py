@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -535,9 +536,13 @@ def test_catalog_candidate_scorer_prefers_basic_and_penalizes_adapters() -> None
 def test_cli_synth_help_and_validation() -> None:
     res_help = runner.invoke(cli.app, ["synth", "--help"], env={"COLUMNS": "200"})
     assert res_help.exit_code == 0
-    assert "--spec" in res_help.output
-    assert "--prompt" in res_help.output
-    assert "--new-page" in res_help.output
+    # Rich/Typer may inject ANSI color sequences inside option tokens (e.g. `-\x1b[..m-spec`),
+    # so assertions must inspect the color-stripped, whitespace-collapsed help text.
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", res_help.output)
+    compact_help = "".join(plain_help.split())
+    assert "--spec" in compact_help
+    assert "--prompt" in compact_help
+    assert "--new-page" in compact_help
 
     res_missing = runner.invoke(cli.app, ["synth"])
     assert res_missing.exit_code == 2

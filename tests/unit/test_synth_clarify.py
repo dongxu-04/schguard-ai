@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from typer.testing import CliRunner
@@ -25,6 +26,10 @@ from schguard.synth import (
 )
 
 runner = CliRunner()
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 def _usbc_spec(project_name: str = "schguard_board") -> BoardSynthesisSpec:
@@ -362,10 +367,11 @@ def test_cli_synth_interactive_preflight_with_mock_vendor() -> None:
         input="\n\n\n",
     )
     assert res.exit_code == 0, res.output
-    assert "需求澄清" in res.output
-    assert "选型确认单" in res.output
-    assert "问题" in res.output
-    assert "预检" in res.output
+    plain = _plain(res.output)
+    assert "需求澄清" in plain
+    assert "选型确认单" in plain
+    assert "问题" in plain
+    assert "预检" in plain
 
 
 def test_cli_synth_interview_and_json_rejected() -> None:
@@ -374,7 +380,7 @@ def test_cli_synth_interview_and_json_rejected() -> None:
         ["synth", "--prompt", "x", "--preflight-only", "--interview", "--vendor", "mock", "--json"],
     )
     assert res.exit_code == 2
-    assert "--accept-defaults" in res.output
+    assert "--accept-defaults" in "".join(_plain(res.output).split())
 
 
 def test_cli_synth_interview_requires_prompt() -> None:
@@ -383,4 +389,4 @@ def test_cli_synth_interview_requires_prompt() -> None:
         ["synth", "--spec", "board.json", "--interview"],
     )
     assert res.exit_code == 2
-    assert "--prompt" in res.output
+    assert "--prompt" in "".join(_plain(res.output).split())
