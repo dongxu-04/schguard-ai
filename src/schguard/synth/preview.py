@@ -39,15 +39,19 @@ def render_schematic_preview_markdown(
     lines.append(f"- 器件数: {len(graph.components)} | 预期连接数: {len(graph.bindings)} | 悬空声明: {len(graph.no_connect_bindings)}")
     lines.append("")
 
+    block_page: dict[str, str] = {}
+    for comp in graph.components:
+        if comp.block_id and comp.block_id not in block_page:
+            block_page[comp.block_id] = comp.page_name
     lines.append("## 功能块")
     lines.append("")
-    lines.append("| block_id | 类型 | 图框主标题 (中文) | 副标题 | 主器件 |")
-    lines.append("| --- | --- | --- | --- | --- |")
+    lines.append("| block_id | 页面 | 类型 | 图框主标题 (中文) | 副标题 | 主器件 |")
+    lines.append("| --- | --- | --- | --- | --- | --- |")
     for blk in spec.blocks:
         part = blk.primary_lcsc or blk.part_query or "(自动选型)"
         lines.append(
-            f"| `{blk.block_id}` | {blk.kind.value} | {blk.display_title} "
-            f"| {blk.display_subtitle or '-'} | {part} |"
+            f"| `{blk.block_id}` | {block_page.get(blk.block_id) or '-'} | {blk.kind.value} "
+            f"| {blk.display_title} | {blk.display_subtitle or '-'} | {part} |"
         )
     lines.append("")
 

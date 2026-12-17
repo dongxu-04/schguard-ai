@@ -291,7 +291,7 @@ When the user asks to **generate a brand-new schematic from a natural-language w
    schguard synth --spec <scratch_dir>/board_spec.json --output-dir <path/to/new_board> --json
 
    # Incremental module synthesis into a new page of an already-open local .eprj3 window:
-   schguard synth --attach --new-page P2_Power --spec <scratch_dir>/power_spec.json --json
+   schguard synth --attach --new-page "3.3V电源模块" --spec <scratch_dir>/power_spec.json --json
 
    # Standalone terminal convenience only (uses the configured vendor LLM; not host-mode main path):
    # TTY --prompt defaults to bounded multi-round clarification (--interview) + selection sheet;

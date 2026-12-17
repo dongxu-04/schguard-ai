@@ -33,7 +33,7 @@ def build_wish_spec_guide(
                 "block_id": "usbc_in",
                 "title": "[01] USB Type-C 5V Power Input",
                 "kind": "usbc_power_in",
-                "page_hint": target_page or "P1",
+                "page_hint": target_page,
                 "primary_lcsc": "C2765186",
                 "part_query": "TYPE-C 16P",
                 "params": {"vbus_rail": "VBUS", "cc1_net": "USB_CC1", "cc2_net": "USB_CC2"},
@@ -44,6 +44,8 @@ def build_wish_spec_guide(
         ],
     }
     return f"""可用的功能模块 `kind` 枚举：[{_ALLOWED_KINDS}]
+分页说明：从零合成时 `page_hint` 可留空（省略或填 ""），编译器会按每页实际包含的功能块内容自动生成中文页名总结；
+仅使用 `--new-page` 指定增量图页名时填写 `page_hint`。
 各模块常用 `params` 约定：
 - `usbc_power_in`: `{{"vbus_rail": "VBUS", "cc1_net": "USB_CC1", "cc2_net": "USB_CC2", "usb_dp_net": "USB_DP", "usb_dm_net": "USB_DM", "add_vbus_cap": true}}`
 - `buck_regulator`: `{{"vin_rail": "12V"|"24V"|"VBUS", "vout_rail": "3V3"|"5V", "vout_v": 3.3, "fb_net": "BUCK_FB", "sw_net": "BUCK_SW", "bst_net": "BUCK_BST", "inductor_lcsc": "", "load_current_ma": 500}}`（同步 Buck 默认且必须经功率电感 SW->L->VOUT；24V 输入可留空 primary_lcsc 由预检自动路由 36V LMR33630）
@@ -108,7 +110,7 @@ def build_wish_plan_messages(
 {prompt.strip()}
 \"\"\"
 {existing_ctx}
-{build_wish_spec_guide(project_name=project_name, target_page=target_page or "P1")}
+{build_wish_spec_guide(project_name=project_name, target_page=target_page)}
 """
     return [
         {"role": "system", "content": sys_msg},

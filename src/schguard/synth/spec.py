@@ -98,7 +98,8 @@ class FunctionalBlockSpec(BaseModel):
     # Optional Chinese module label shown inside the zone frame; defaults per BlockKind.
     title_zh: str = ""
     kind: BlockKind
-    page_hint: str = "P1"
+    # Optional grouping hint for page packing; final page names are content-summary Chinese titles.
+    page_hint: str = ""
     primary_lcsc: str = ""
     part_query: str = ""
     designator_hint: str = ""

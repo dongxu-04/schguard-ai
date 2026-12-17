@@ -31,37 +31,37 @@
         "name": "Schematic1",
         "board": "69a6820c0a846d2c",
         "source": "",
-        "version": "1797497752581",
-        "updateTime": 1797497752581
+        "version": "1797517512628",
+        "updateTime": 1797517512628
       }
     },
     "sheets": {
-      "3fac8cb34c9154ee": {
-        "uuid": "3fac8cb34c9154ee",
-        "title": "P1",
-        "schematic_uuid": "d79b436472228ca9",
-        "zIndex": 1,
-        "source": "",
-        "version": "1797497751258",
-        "updateTime": 1797497751258
-      },
-      "1008114c62c23bbb": {
-        "uuid": "1008114c62c23bbb",
-        "title": "P2",
+      "3d5a11ce69fdcb10": {
+        "uuid": "3d5a11ce69fdcb10",
+        "title": "STM32F103主控最小系统",
         "schematic_uuid": "d79b436472228ca9",
         "zIndex": 2,
         "source": "",
-        "version": "1797497751926",
-        "updateTime": 1797497751926
+        "version": "1797517511944",
+        "updateTime": 1797517511944
       },
-      "0d76c1a7e954a086": {
-        "uuid": "0d76c1a7e954a086",
-        "title": "P3",
+      "85d0f6b11e5a9292": {
+        "uuid": "85d0f6b11e5a9292",
+        "title": "UART串口接口",
         "schematic_uuid": "d79b436472228ca9",
         "zIndex": 3,
         "source": "",
-        "version": "1797497752581",
-        "updateTime": 1797497752581
+        "version": "1797517512628",
+        "updateTime": 1797517512628
+      },
+      "3fac8cb34c9154ee": {
+        "uuid": "3fac8cb34c9154ee",
+        "title": "USB-C供电、3.3V稳压",
+        "schematic_uuid": "d79b436472228ca9",
+        "zIndex": 1,
+        "source": "",
+        "version": "1797517511257",
+        "updateTime": 1797517511257
       }
     },
     "pcbs": {

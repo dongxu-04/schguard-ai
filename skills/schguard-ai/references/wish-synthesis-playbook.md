@@ -7,7 +7,7 @@
 | 场景 | 推荐命令 | 说明 |
 | --- | --- | --- |
 | 宿主 Agent（OpenCode/Claude Code/Cursor 等）从零合成 | `schguard synth --spec <scratch>/board_spec.json --preflight-only --json` → `schguard synth --spec <scratch>/board_spec.json --output-dir <dir> --json` | 宿主用自己的 `question` 工具问用户，不要嵌套调用 `--prompt` 的二次 LLM |
-| 宿主 Agent 增量附着已打开本地 `.eprj3` | `schguard synth --attach --new-page P2_Power --spec <scratch>/power_spec.json --json` | 新模块复用既有电源轨/地网络与位号 |
+| 宿主 Agent 增量附着已打开本地 `.eprj3` | `schguard synth --attach --new-page "3.3V电源模块" --spec <scratch>/power_spec.json --json` | 新模块复用既有电源轨/地网络与位号；显式页名建议用中文内容总结 |
 | 终端用户直接自然语言许愿 | `schguard synth --prompt "..." --output-dir <dir>` | TTY 下默认开启有上限的多轮澄清（`--interview`），结束展示选型确认单 |
 | 终端非交互默认收敛 | `schguard synth --prompt "..." --preflight-only --accept-defaults --json` | 直接要求模型采用推荐默认值收敛；适合脚本/CI |
 | 终端关闭澄清 | `schguard synth --prompt "..." --no-interview ...` | 保持旧的一次性规划行为 |

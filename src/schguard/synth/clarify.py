@@ -263,7 +263,7 @@ def build_wish_clarify_messages(
             "其余不确定项全部采用推荐默认值完成可编译的 `draft_spec`，并逐条写入 `assumptions`。"
         )
 
-    guide = build_wish_spec_guide(project_name=project_name, target_page=target_page or "P1")
+    guide = build_wish_spec_guide(project_name=project_name, target_page=target_page)
     answered_json = json.dumps(
         [
             {

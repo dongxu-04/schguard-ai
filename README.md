@@ -110,7 +110,7 @@ schguard synth --spec board.json --preflight-only --json
 schguard synth --spec board.json --output-dir .my_new_board --json
 
 # 3. 增量附着到已打开的本地 .eprj3 窗口的新图页
-schguard synth --attach --new-page P2_Power --spec power.json --json
+schguard synth --attach --new-page "3.3V电源模块" --spec power.json --json
 ```
 
 - **许愿式选型收敛（宿主 Agent 闭环）**：宿主 LLM 负责与用户沟通并起草无坐标 spec，
@@ -135,6 +135,10 @@ schguard synth --attach --new-page P2_Power --spec power.json --json
   模块图框默认显示中文主标题（可按 `BlockKind` 自动生成，或用 `FunctionalBlockSpec.title_zh`
   覆盖，`title` 作为可选副标题），并完全包住该模块所有器件。`extra_passives` 会在分区块内
   自动换行排布，放不下时以 `SYNTH_BLOCK_ZONE_OVERFLOW` fail-closed，绝不静默截断或越界。
+- **中文内容总结图页命名**：从零合成时 `page_hint` 可留空（不再使用 `P1/P2/P3` 作为最终页名），
+  编译器会在预规划阶段按每页实际落到的功能块内容自动生成简洁中文总结页名（如
+  `USB-C供电、3.3V稳压`、`STM32F103主控最小系统`、`UART串口接口`），并同步写入 EDA 页签、
+  `.eprj3` 索引、`.esch2` 文件名/`@Page Name` 标题栏及 PNG 预览文件名；增量 `--new-page` 仍可显式指定页名。
 
 ### 示例：STM32F103C8T6 最小系统板（`examples/case07_stm32f103_minsys_synth`）
 
@@ -152,14 +156,14 @@ schguard synth \
   --output-dir .tmp_case07_stm32_min_sys --json
 ```
 
-| 图页 | 主要内容 |
+| 图页（自动中文总结页名） | 主要内容 |
 | :--- | :--- |
-| P1 | USB Type-C 5V 输入、AMS1117-3.3 LDO、复位按键、SWD 调试排针 |
-| P2 | STM32F103C8T6 MCU、8MHz HSE 晶振 + 2×22pF 负载电容、NRST RC、BOOT0/BOOT1 下拉、3.3V 去耦、电源 LED |
-| P3 | UART 串口排针（3V3 / TX / RX / GND） |
+| `USB-C供电、3.3V稳压` | USB Type-C 5V 输入、AMS1117-3.3 LDO、复位按键、SWD 调试排针 |
+| `STM32F103主控最小系统` | STM32F103C8T6 MCU、8MHz HSE 晶振 + 2×22pF 负载电容、NRST RC、BOOT0/BOOT1 下拉、3.3V 去耦、电源 LED |
+| `UART串口接口` | UART 串口排针（3V3 / TX / RX / GND） |
 
 - 案例说明：[examples/case07_stm32f103_minsys_synth/README.md](examples/case07_stm32f103_minsys_synth/README.md)
-- 预览图：[P1 电源/复位/SWD](examples/case07_stm32f103_minsys_synth/previews/schematic_P1.png) · [P2 MCU 核心](examples/case07_stm32f103_minsys_synth/previews/schematic_P2.png) · [P3 UART](examples/case07_stm32f103_minsys_synth/previews/schematic_P3.png)
+- 预览图：[USB-C供电、3.3V稳压](examples/case07_stm32f103_minsys_synth/previews/schematic_USB-C供电、3.3V稳压.png) · [STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) · [UART串口接口](examples/case07_stm32f103_minsys_synth/previews/schematic_UART串口接口.png)
 - 选型/网表预览：[schematic_preview.md](examples/case07_stm32f103_minsys_synth/previews/schematic_preview.md)
 
 ## 项目架构

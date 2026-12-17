@@ -2203,7 +2203,7 @@ def synth(
     new_page: str | None = typer.Option(
         None,
         "--new-page",
-        help="在目标工程中新建并命名原理图页用于存放合成模块（如 P2_Power）",
+        help="在增量工程中新建并命名原理图页用于存放合成模块（如 3.3V电源模块）；从零合成时按页内容自动生成中文页名",
     ),
     project_name: str = typer.Option(
         "schguard_board",

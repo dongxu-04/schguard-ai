@@ -31,10 +31,13 @@ from .blocks import SynthesisContext, _zone_footprint_for_block, synthesize_func
 from .page_templates import (
     SHEET_SPECS,
     find_page_size_issues,
+    page_esch2_path,
+    rename_sheet_page,
     sanitize_esch2_text_records,
     seed_sheet_pages,
     validate_page_sheet_sizes,
 )
+from .page_titles import plan_page_titles, sanitize_page_name
 from .placer import DesignatorAllocator, ZoneShelfPacker
 from .preflight import PreflightReport, run_preflight
 from .preview import write_schematic_preview
@@ -480,36 +483,62 @@ def synthesize_board(
             notes.extend(auto_completions)
 
         seeded_pages: set[str] = set()
+        block_actual_page: dict[str, str] = {}
+        needed_pages: list[str] = []
         try:
             if mode == "from_scratch":
                 # Dry-run page planning with the final normalized footprints BEFORE opening the
                 # editor session, then offline-clone exactly the required A4 template pages.
+                # Logical keys P1/P2/... are temporary only; every page is renamed to a concise
+                # Chinese content-summary title derived from the blocks that actually land on it.
                 dry_packer = ZoneShelfPacker(
                     sheet_size=spec.sheet_size,
                     proj_dir=proj_dir,
                     initial_page="P1",
                 )
                 allow_auto = spec.multi_page_strategy != "single_page"
+                logical_pages: list[str] = []
+                block_logical_page: dict[str, str] = {}
                 for blk in spec.blocks:
                     fw, fh = _zone_footprint_for_block(blk, sheet_size=spec.sheet_size)
-                    pref = blk.page_hint.strip() or None
-                    if spec.multi_page_strategy == "single_page":
-                        pref = dry_packer.page_order[0]
-                    dry_packer.allocate_zone(
+                    zone = dry_packer.allocate_zone(
                         width=fw,
                         height=fh,
-                        preferred_page=pref,
+                        preferred_page=None,
                         allow_auto_page=allow_auto,
                         create_page_fn=lambda req: req,
                     )
-                needed_pages = list(dry_packer.page_order)
-                if new_page_name and new_page_name not in needed_pages:
-                    needed_pages.append(new_page_name)
-                to_seed = [pg for pg in needed_pages if pg != "P1"]
+                    block_logical_page[blk.block_id] = zone.page_name
+                    if zone.page_name not in logical_pages:
+                        logical_pages.append(zone.page_name)
+                if not logical_pages:
+                    logical_pages = list(dry_packer.page_order) or ["P1"]
+                titles_by_logical = plan_page_titles(
+                    spec.blocks,
+                    block_logical_page,
+                    logical_pages,
+                )
+                first_logical = logical_pages[0]
+                if new_page_name:
+                    titles_by_logical[first_logical] = sanitize_page_name(new_page_name)
+                needed_pages = [titles_by_logical[key] for key in logical_pages]
+                block_actual_page = {
+                    blk.block_id: titles_by_logical[block_logical_page[blk.block_id]]
+                    for blk in spec.blocks
+                    if blk.block_id in block_logical_page
+                }
+                rename_sheet_page(
+                    proj_dir,
+                    current_name="P1",
+                    new_name=needed_pages[0],
+                )
+                to_seed = needed_pages[1:]
                 if to_seed:
                     seed_sheet_pages(proj_dir, sheet_size=spec.sheet_size, page_names=to_seed)
                 seeded_pages = set(needed_pages)
                 validate_page_sheet_sizes(proj_dir, needed_pages, spec.sheet_size)
+                if needed_pages:
+                    notes.append("已按页面内容自动命名图页: " + " / ".join(needed_pages))
 
             session_ctx = (
                 eda.session(idx_path, headless=headless)
@@ -537,18 +566,16 @@ def synthesize_board(
                     canvas_by_page[pg.page_name] = eda.get_elements_in_region(handle, page_name=pg.page_name)
 
                 target_initial_page = handle.identity.page_name
-                if new_page_name:
-                    if mode == "from_scratch":
-                        target_initial_page = new_page_name
-                    else:
-                        created_pg = eda.create_schematic_page(handle, page_name=new_page_name)
-                        target_initial_page = created_pg.page_name
+                if mode == "from_scratch":
+                    if needed_pages:
+                        target_initial_page = needed_pages[0]
+                elif new_page_name:
+                    created_pg = eda.create_schematic_page(handle, page_name=new_page_name)
+                    target_initial_page = created_pg.page_name
 
                 def _create_page(req_name: str) -> str:
                     if mode == "from_scratch":
-                        if req_name in seeded_pages and any(
-                            (proj_dir / "sch").rglob(f"{req_name}.esch2")
-                        ):
+                        if req_name in seeded_pages and page_esch2_path(proj_dir, req_name) is not None:
                             return req_name
                         raise EdaCliError(
                             f"图页 {req_name} 未在离线模板预置阶段创建；拒绝通过 API 创建默认 "
@@ -591,7 +618,11 @@ def synthesize_board(
                 # Synthesize every functional block
                 for blk in spec.blocks:
                     eff_blk = blk
-                    if new_page_name and mode == "attach_incremental":
+                    if mode == "from_scratch":
+                        actual_page = block_actual_page.get(blk.block_id)
+                        if actual_page:
+                            eff_blk = blk.model_copy(update={"page_hint": actual_page})
+                    elif new_page_name and mode == "attach_incremental":
                         eff_blk = blk.model_copy(update={"page_hint": target_initial_page})
                     synthesize_functional_block(ctx, eff_blk)
 

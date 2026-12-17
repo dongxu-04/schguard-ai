@@ -103,8 +103,15 @@ def _approx_rect(a: Rect, b: Rect, tol: float = _BOUND_TOLERANCE) -> bool:
 
 
 def page_esch2_path(proj_dir: Path, page_name: str) -> Path | None:
-    matches = sorted((proj_dir / "sch").rglob(f"{page_name}.esch2"))
+    sch_dir = proj_dir / "sch"
+    if not sch_dir.is_dir():
+        return None
+    matches = sorted(p for p in sch_dir.rglob("*.esch2") if p.stem == page_name)
     return matches[0] if matches else None
+
+
+def _escape_json_string(text: str) -> str:
+    return json.dumps(text, ensure_ascii=False)[1:-1]
 
 
 def find_page_size_issues(
@@ -218,6 +225,13 @@ def _clone_page_bytes(
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = text.split(newline)
     changed = {"dochead": False, "page_meta": False, "page_name": False, "page_no": False}
+    title_escaped = _escape_json_string(title)
+
+    def _replace_title(_m: re.Match[str]) -> str:
+        return f'"title":"{title_escaped}"'
+
+    def _replace_page_name(_m: re.Match[str]) -> str:
+        return f'"value":"{title_escaped}"'
 
     for idx, line in enumerate(lines):
         if '"type":"DOCHEAD"' in line and '"docType":"SCH_PAGE"' in line:
@@ -228,13 +242,13 @@ def _clone_page_bytes(
                 lines[idx] = updated
                 changed["dochead"] = True
         elif '"type":"META"' in line and '"schematic":' in line:
-            updated, c1 = re.subn(r'"title":"[^"]*"', f'"title":"{title}"', line, count=1)
+            updated, c1 = re.subn(r'"title":"[^"]*"', _replace_title, line, count=1)
             updated, c2 = re.subn(r'"zIndex":\d+', f'"zIndex":{z_index}', updated, count=1)
             if c1 and c2:
                 lines[idx] = updated
                 changed["page_meta"] = True
         elif '"key":"@Page Name"' in line:
-            updated, count = re.subn(r'"value":"[^"]*"', f'"value":"{title}"', line, count=1)
+            updated, count = re.subn(r'"value":"[^"]*"', _replace_page_name, line, count=1)
             if count:
                 lines[idx] = updated
                 changed["page_name"] = True
@@ -275,6 +289,81 @@ def _find_project_index(proj_dir: Path) -> Path:
             code="SYNTH_TEMPLATE_MISSING",
         )
     return indexes[0]
+
+
+def rename_sheet_page(
+    proj_dir: Path,
+    *,
+    current_name: str,
+    new_name: str,
+) -> Path:
+    """Offline-rename an existing sheet page (title metadata, @Page Name, filename and index)."""
+    new_title = new_name.strip()
+    if not new_title:
+        raise EdaCliError("新图页名称不能为空。", code="SYNTH_TEMPLATE_INVALID")
+    old_path = page_esch2_path(proj_dir, current_name)
+    if old_path is None:
+        raise EdaCliError(
+            f"未找到待重命名的图页文件: {current_name}.esch2",
+            code="SYNTH_TEMPLATE_INVALID",
+        )
+    if current_name == new_title:
+        return old_path
+
+    raw = old_path.read_bytes()
+    text = raw.decode("utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+    escaped = _escape_json_string(new_title)
+    changed = {"page_meta": False, "page_name": False}
+    for idx, line in enumerate(lines):
+        if '"type":"META"' in line and '"schematic":' in line:
+            updated, count = re.subn(
+                r'"title":"[^"]*"', lambda _m: f'"title":"{escaped}"', line, count=1
+            )
+            if count:
+                lines[idx] = updated
+                changed["page_meta"] = True
+        elif '"key":"@Page Name"' in line and '"value":"' in line:
+            updated, count = re.subn(
+                r'"value":"[^"]*"', lambda _m: f'"value":"{escaped}"', line, count=1
+            )
+            if count:
+                lines[idx] = updated
+                changed["page_name"] = True
+    if not all(changed.values()):
+        raise EdaCliError(
+            f"图页 {current_name} 缺少可重命名的 META/@Page Name 记录，无法离线重命名。",
+            code="SYNTH_TEMPLATE_INVALID",
+            details=changed,
+        )
+
+    idx_path = _find_project_index(proj_dir)
+    index_data = json.loads(idx_path.read_text(encoding="utf-8"))
+    profile = index_data.setdefault("profile", {})
+    sheets: dict[str, Any] = profile.setdefault("sheets", {})
+    matched = False
+    for entry in sheets.values():
+        if isinstance(entry, dict) and str(entry.get("title") or "") == current_name:
+            entry["title"] = new_title
+            matched = True
+    if not matched:
+        raise EdaCliError(
+            f"工程索引 profile.sheets 中未找到图页 {current_name!r}，无法重命名。",
+            code="SYNTH_TEMPLATE_INVALID",
+        )
+
+    new_path = old_path.with_name(f"{new_title}.esch2")
+    if new_path.exists() and new_path.resolve() != old_path.resolve():
+        raise EdaCliError(
+            f"目标图页文件已存在，拒绝覆盖: {new_path}",
+            code="SYNTH_TEMPLATE_INVALID",
+        )
+    new_path.write_bytes(newline.join(lines).encode("utf-8"))
+    if old_path.resolve() != new_path.resolve():
+        old_path.unlink()
+    idx_path.write_text(json.dumps(index_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return new_path
 
 
 def seed_sheet_pages(

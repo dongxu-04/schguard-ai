@@ -343,7 +343,12 @@ class ZoneShelfPacker:
             return self.pages[page_name]
         bounds, title_blocks = self._default_bounds_for_size()
         if self.proj_dir is not None:
-            matches = list((self.proj_dir / "sch").rglob(f"{page_name}.esch2"))
+            sch_dir = self.proj_dir / "sch"
+            matches = (
+                sorted(p for p in sch_dir.rglob("*.esch2") if p.stem == page_name)
+                if sch_dir.is_dir()
+                else []
+            )
             if matches:
                 bounds, title_blocks = extract_sheet_bounds_from_esch2(matches[0])
         omap = PageObstacleMap(sheet_bounds=bounds, title_blocks=title_blocks)
