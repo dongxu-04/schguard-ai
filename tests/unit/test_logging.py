@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from schguard import log
+from schguard.core.knowledge import ChipKnowledgeStore
 from schguard.eda import EdaClient, EdaCliError, SessionHandle
 from schguard.eda.client import EdaClient as EdaClientClass
 
@@ -189,3 +190,15 @@ def test_the_document_a_user_had_open_is_reported_when_it_cannot_be_restored(mon
         "WARNING schguard.eda.client: Document page-1 could not be put back in front in window s1: window closed\n"
     )
     assert [name for name in ("SessionHandle", "EdaClientClass") if name] and EdaClientClass is EdaClient
+
+
+def test_corrupted_chip_spec_cache_logs_warning_and_skips(tmp_path: Path, logs: io.StringIO) -> None:
+    bad_json = tmp_path / "broken.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+
+    store = ChipKnowledgeStore()
+    loaded = store.load_cache_dir(tmp_path)
+
+    assert loaded == 0
+    assert "WARNING schguard.core.knowledge:" in logs.getvalue()
+    assert "broken.json" in logs.getvalue()

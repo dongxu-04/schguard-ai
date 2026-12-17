@@ -29,10 +29,13 @@ from schguard.eco import (
     write_eco_reports,
 )
 from schguard.eda import EdaClient, EdaCliError, resolve_project_index
+from schguard.log import get_logger
 
 from .datasheet import find_local_datasheet, learn_chip_spec_card
 from .prompts import build_intent_messages, build_plan_messages, build_summary_messages
 from .providers import LlmClient, ProviderConfig
+
+logger = get_logger(__name__)
 
 
 class AgentIntent(BaseModel):
@@ -449,7 +452,8 @@ def run_agent(
                             try:
                                 dev = eda.get_device_by_lcsc(handle, comp.lcsc_id)
                                 url_hint = dev.datasheet_url
-                            except Exception:
+                            except Exception as exc:
+                                logger.debug("从 EDA 器件库获取 %s 数据手册直链失败: %s", comp.lcsc_id, exc)
                                 url_hint = ""
                         fetch_res = fetch_datasheet_by_lcsc(
                             comp.lcsc_id,

@@ -17,6 +17,9 @@ from schguard.core.units import (
     parse_voltage_volts,
 )
 from schguard.eda import DeviceRecord, EdaClient, SessionHandle
+from schguard.log import get_logger
+
+logger = get_logger(__name__)
 
 # Live-verified JLCPCB Basic Part catalog: footprint -> [(numeric_value, lcsc_id)]
 VERIFIED_BASIC_RESISTORS: dict[str, list[tuple[float, str]]] = {
@@ -339,7 +342,8 @@ def resolve_basic_part(
                 min_dielectric_rank=min_dielectric_rank,
             ):
                 return dev
-        except Exception:
+        except Exception as exc:
+            logger.debug("查询优选基础库料号 %s 失败，继续尝试下一候选: %s", cid, exc)
             continue
 
     if category == "resistor" and target_ohms:
@@ -358,7 +362,8 @@ def resolve_basic_part(
             if cand.lcsc_id:
                 try:
                     full = client.get_device_by_lcsc(handle, cand.lcsc_id)
-                except Exception:
+                except Exception as exc:
+                    logger.debug("拉取候选料号 %s 完整属性失败，回退至搜索摘要: %s", cand.lcsc_id, exc)
                     full = cand
             else:
                 full = cand
@@ -374,6 +379,7 @@ def resolve_basic_part(
                 min_dielectric_rank=min_dielectric_rank,
             ):
                 return full
-    except Exception:
+    except Exception as exc:
+        logger.debug("批量搜索基础库料号 %r 失败: %s", wd, exc)
         return None
     return None

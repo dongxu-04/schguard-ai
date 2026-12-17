@@ -1928,5 +1928,631 @@ def datasheet_cache(
     console.print(table)
 
 
+def _print_clarify_draft(step: Any, session: Any) -> None:
+    """Render the current understood requirements + candidate component choices."""
+    from schguard.synth import summarize_spec_selection
+
+    understood = list(step.turn.understood or session.understood or [])
+    assumptions = list(step.turn.assumptions or [])
+    if understood or assumptions:
+        lines: list[str] = []
+        if understood:
+            lines.append("[bold]已理解需求[/bold]")
+            lines.extend(f"  • {escape(str(x))}" for x in understood[:6])
+        if assumptions:
+            lines.append("[bold]当前默认假设[/bold]")
+            lines.extend(f"  • {escape(str(x))}" for x in assumptions[:8])
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title=f"SchGuard-AI 需求澄清 · 第 {step.round_index} 轮",
+                border_style="cyan",
+            )
+        )
+    selection = list(step.turn.selection or [])
+    if not selection and step.spec is not None:
+        selection = summarize_spec_selection(step.spec)
+    if selection:
+        tbl = Table(title="当前候选选型")
+        tbl.add_column("模块", style="cyan", no_wrap=True)
+        tbl.add_column("功能块", overflow="fold")
+        tbl.add_column("主器件", overflow="fold")
+        tbl.add_column("说明", overflow="fold")
+        for row in selection:
+            part = row.primary_lcsc or ""
+            if row.mpn:
+                part = f"{part} ({row.mpn})" if part else row.mpn
+            if row.part_query and row.part_query not in part:
+                part = f"{part} / {row.part_query}" if part else row.part_query
+            tbl.add_row(row.block_id or "-", row.kind or "-", part or "-", row.reason or "-")
+        console.print(tbl)
+
+
+def _ask_clarify_questions(step: Any, session: Any, llm_client: LlmClient) -> Any:
+    """Interactively ask one question batch; returns the next ClarifyStep."""
+    from schguard.synth import resolve_answer_choice
+
+    answers: list[Any] = []
+    use_defaults = False
+    for idx, question in enumerate(step.questions, 1):
+        title = f"问题 {idx}/{len(step.questions)} · {question.header or '选型决策'} · {question.id}"
+        console.print(Panel(escape(question.question or question.header or question.id), title=escape(title), border_style="blue"))
+        if question.options:
+            opt_tbl = Table(show_header=True, header_style="bold")
+            opt_tbl.add_column("#", justify="right", no_wrap=True)
+            opt_tbl.add_column("选项", overflow="fold")
+            opt_tbl.add_column("推荐", no_wrap=True)
+            opt_tbl.add_column("影响/说明", overflow="fold")
+            for oi, opt in enumerate(question.options, 1):
+                opt_tbl.add_row(
+                    str(oi),
+                    escape(opt.label),
+                    "[bold green]推荐[/bold green]" if opt.recommended else "",
+                    escape(opt.impact or "-"),
+                )
+            console.print(opt_tbl)
+        try:
+            raw = typer.prompt(
+                "请输入编号/自定义回答（直接回车采用推荐，输入 d 表示其余全部按推荐默认）",
+                default="",
+                show_default=False,
+            )
+        except (EOFError, KeyboardInterrupt, typer.Abort):
+            console.print("[yellow]未读取到输入，剩余问题自动采用推荐默认方案。[/yellow]")
+            use_defaults = True
+            break
+        if raw.strip().lower() in {"d", "default", "默认", "全部默认", "全部按推荐", "全部按默认"}:
+            use_defaults = True
+            break
+        answers.append(resolve_answer_choice(question, raw))
+    if use_defaults:
+        if answers:
+            session.record_answers(answers)
+        return session.accept_defaults(llm_client)
+    return session.submit_answers(llm_client, answers)
+
+
+def _print_clarify_confirmation(step: Any, session: Any) -> None:
+    """Render the final selection confirmation sheet and assumptions."""
+    from schguard.synth import summarize_spec_selection
+
+    selection = list(step.turn.selection or [])
+    if step.spec is not None:
+        # Always show what will actually be compiled (spec is the source of truth).
+        canonical = summarize_spec_selection(step.spec)
+        if canonical:
+            selection = canonical
+    tbl = Table(title="选型确认单（确认后将按此无坐标方案生成/校验原理图）")
+    tbl.add_column("模块", style="cyan", no_wrap=True)
+    tbl.add_column("功能块", overflow="fold")
+    tbl.add_column("主器件", overflow="fold")
+    tbl.add_column("关键参数", overflow="fold")
+    for row in selection:
+        part = row.primary_lcsc or ""
+        if row.mpn:
+            part = f"{part} ({row.mpn})" if part and row.mpn != row.primary_lcsc else (row.mpn or part)
+        if row.part_query and row.part_query not in part:
+            part = f"{part} / {row.part_query}" if part else row.part_query
+        params_txt = ", ".join(
+            f"{k}={v}" for k, v in row.key_params.items() if v not in ("", None, [], {}, False)
+        )
+        tbl.add_row(row.block_id or "-", row.kind or "-", part or "-", params_txt or "-")
+    console.print(tbl)
+
+    assumptions = list(session.assumptions or (step.turn.assumptions if step.turn else []) or [])
+    if assumptions:
+        console.print(
+            Panel(
+                "\n".join(f"• {escape(str(a))}" for a in assumptions),
+                title="采用的推荐默认/假设（未逐项询问）",
+                border_style="yellow",
+            )
+        )
+    if step.preflight is not None and step.preflight.auto_completions:
+        console.print(
+            Panel(
+                "\n".join(f"• {escape(str(a))}" for a in step.preflight.auto_completions),
+                title="离线预检自动补全决策",
+                border_style="dim",
+            )
+        )
+    for note in step.notes:
+        console.print(f"[dim]{escape(note)}[/dim]")
+
+
+def _run_synth_clarify(
+    prompt: str,
+    llm_client: LlmClient,
+    *,
+    existing_ir: SchematicIR | None,
+    project_name: str,
+    target_page: str,
+    max_rounds: int,
+    interactive: bool,
+    auto_defaults: bool,
+    quiet: bool = False,
+) -> Any:
+    """Run the bounded wish clarification loop and return the confirmed BoardSynthesisSpec."""
+    from schguard.synth import (
+        WishInterviewSession,
+        default_answer_for_question,
+    )
+
+    session = WishInterviewSession(
+        prompt,
+        project_name=project_name,
+        target_page=target_page,
+        existing_ir=existing_ir,
+        max_rounds=max_rounds,
+    )
+    if auto_defaults:
+        step = session.converge_with_defaults(llm_client)
+    else:
+        step = session.start(llm_client)
+
+    max_loops = max(3, max_rounds + 4)
+    for _ in range(max_loops):
+        if step.phase == "questions":
+            if interactive:
+                if not quiet:
+                    _print_clarify_draft(step, session)
+                step = _ask_clarify_questions(step, session, llm_client)
+            else:
+                answers = [default_answer_for_question(q) for q in step.questions]
+                step = session.submit_answers(llm_client, answers)
+            continue
+        if step.phase == "confirm":
+            if not quiet:
+                _print_clarify_confirmation(step, session)
+            if not interactive:
+                spec = step.spec or session.draft_spec
+                if spec is None:
+                    raise EdaCliError("澄清会话未生成可编译方案。", code="SYNTH_CLARIFY_NO_SPEC")
+                return spec
+            try:
+                confirmed = typer.confirm("确认按以上选型方案生成原理图吗？", default=True)
+            except (EOFError, KeyboardInterrupt, typer.Abort):
+                confirmed = True
+            if confirmed:
+                spec = step.spec or session.draft_spec
+                if spec is None:
+                    raise EdaCliError("澄清会话未生成可编译方案。", code="SYNTH_CLARIFY_NO_SPEC")
+                return spec
+            try:
+                feedback = typer.prompt("请输入修改意见（例如：MCU 换成 STM32F103）", default="", show_default=False)
+            except (EOFError, KeyboardInterrupt, typer.Abort):
+                spec = step.spec or session.draft_spec
+                if spec is None:
+                    raise EdaCliError(
+                        "澄清会话未生成可编译方案。", code="SYNTH_CLARIFY_NO_SPEC"
+                    ) from None
+                return spec
+            if not feedback.strip():
+                continue
+            step = session.revise(llm_client, feedback)
+            continue
+        # phase == "refused": fall through with the last candidate spec so offline preflight reports reasons
+        spec = step.spec or session.draft_spec
+        if spec is None:
+            raise EdaCliError("澄清会话未能收敛出可行方案且没有候选摘要。", code="SYNTH_CLARIFY_REFUSED")
+        return spec
+    raise EdaCliError("多轮需求澄清超过安全轮数上限仍未收敛，已停止。", code="SYNTH_CLARIFY_MAX_LOOPS")
+
+
+@app.command()
+def synth(
+    spec_file: Path | None = typer.Option(
+        None,
+        "--spec",
+        help="声明式无坐标 BoardSynthesisSpec (.json/.yaml) 文件路径（免额外 API Key 确定性编译）",
+    ),
+    prompt: str = typer.Option(
+        "",
+        "--prompt",
+        "-p",
+        help="自然语言许愿需求（由 LLM 规划为无坐标 DSL 再交由确定性编译器合成与 5 重闸门验真）",
+    ),
+    interview: bool = typer.Option(
+        False,
+        "--interview",
+        help="使用多轮问答澄清模糊需求并收敛元件选型（TTY 下 --prompt 默认自动开启）",
+    ),
+    no_interview: bool = typer.Option(
+        False,
+        "--no-interview",
+        help="禁用多轮需求澄清问答，保持一次性规划生成",
+    ),
+    max_rounds: int = typer.Option(
+        4,
+        "--max-rounds",
+        min=1,
+        max=10,
+        help="多轮需求澄清最多提问轮数（到达上限自动采用推荐默认值收敛）",
+    ),
+    accept_defaults: bool = typer.Option(
+        False,
+        "--accept-defaults",
+        help="不进行人工问答，直接要求模型采用推荐默认器件/参数收敛选型",
+    ),
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        "-o",
+        help="从零创建新 .eprj3 工程的输出目录（安全空目录或 SchGuard 已有输出目录）",
+    ),
+    project: Path | None = typer.Option(
+        None,
+        "--project",
+        help="增量合成目标本地 .eprj3 工程路径（配合 --output-dir 可先克隆副本再合成）",
+    ),
+    attach: bool = typer.Option(
+        False,
+        "--attach",
+        help="附着当前打开的嘉立创 EDA 本地 .eprj3 窗口增量合成新功能模块/图页",
+    ),
+    session_id: str | None = typer.Option(
+        None,
+        "--session",
+        help="配合 --attach 指定目标窗口 sessionId（支持前缀匹配）",
+    ),
+    board_name: str | None = typer.Option(
+        None,
+        "--board",
+        help="多板工程下指定目标板子或原理图名称",
+    ),
+    new_page: str | None = typer.Option(
+        None,
+        "--new-page",
+        help="在目标工程中新建并命名原理图页用于存放合成模块（如 P2_Power）",
+    ),
+    project_name: str = typer.Option(
+        "schguard_board",
+        "--name",
+        help="使用 --prompt 从零合成时的默认工程名称",
+    ),
+    vendor: str = typer.Option("deepseek", "--vendor", help="自然语言 --prompt / 手册学习模型厂商"),
+    model: str | None = typer.Option(None, "--model", help="自定义模型名称"),
+    base_url: str | None = typer.Option(None, "--base-url", help="自定义 OpenAI 兼容端点 URL"),
+    api_key_env: str | None = typer.Option(None, "--api-key-env", help="自定义 API Key 环境变量名"),
+    datasheet_path: list[Path] | None = typer.Option(
+        None,
+        "--datasheet",
+        help="附加本地芯片数据手册 PDF/TXT/MD 文件或目录（可多次传入）",
+    ),
+    offline_datasheets: bool = typer.Option(
+        False,
+        "--offline-datasheets",
+        help="仅使用本地与全局缓存数据手册，禁止联网从 LCSC 拉取 PDF",
+    ),
+    auto_heal: bool = typer.Option(
+        True,
+        "--auto-heal/--no-auto-heal",
+        help="Gate 5 体检发现可自动修复项时是否自动串联 ECO 闭环自愈（默认开启）",
+    ),
+    export_pngs: bool = typer.Option(
+        True,
+        "--png/--no-png",
+        help="通过 5 重闸门后是否导出每页高清 PNG 预览图（默认开启）",
+    ),
+    visible: bool = typer.Option(False, "--visible", help="使用可见 EDA 窗口而非无头模式"),
+    simulate_fault: bool = typer.Option(
+        False,
+        "--simulate-fault",
+        help="注入器件重叠故障以验证 5 重闸门拦截与 SHA-256 原子回滚",
+    ),
+    save_spec: Path | None = typer.Option(
+        None,
+        "--save-spec",
+        help="将最终编译使用的无坐标 BoardSynthesisSpec JSON 落盘保存以便复现",
+    ),
+    preflight_only: bool = typer.Option(
+        False,
+        "--preflight-only",
+        help="仅运行离线预检（零 EDA、零网络）：可行性/拒答原因/自动补全建议，不接触任何工程",
+    ),
+    list_blocks: bool = typer.Option(
+        False,
+        "--list-blocks",
+        help="列出全部受支持的确定性功能块类型、默认器件与可配置参数",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="以结构化 JSON 输出完整合成报告"),
+) -> None:
+    """编译级闭环「许愿式画原理图」：无坐标 DSL 规划 -> 真库/手册锚定 -> 网格对齐落图 -> 5 重闸门验真。"""
+    from schguard.synth import (
+        describe_supported_blocks,
+        load_spec_file,
+        plan_board_from_wish,
+        run_preflight,
+        synthesize_board,
+    )
+
+    if list_blocks:
+        catalogue = describe_supported_blocks()
+        if as_json:
+            typer.echo(json.dumps(catalogue, ensure_ascii=False, indent=2, default=str))
+            return
+        tbl = Table(title="SchGuard-AI 受支持功能块 (Synth v2)")
+        tbl.add_column("BlockKind", style="cyan", no_wrap=True)
+        tbl.add_column("默认 LCSC", no_wrap=True)
+        tbl.add_column("说明", overflow="fold")
+        tbl.add_column("可选参数", overflow="fold")
+        for item in catalogue:
+            kind = item["kind"]
+            tbl.add_row(
+                getattr(kind, "value", str(kind)),
+                item.get("default_lcsc") or "-",
+                item.get("title", ""),
+                ", ".join(item.get("optional_params", [])),
+            )
+        console.print(tbl)
+        return
+
+    _load_dotenv_if_present()
+    if spec_file is None and not prompt.strip():
+        Console(stderr=True).print("[red]请至少指定 `--spec <file.json|yaml>` 或 `--prompt \"<需求>\"`。[/red]")
+        raise typer.Exit(2)
+    if interview and no_interview:
+        Console(stderr=True).print("[red]`--interview` 与 `--no-interview` 不能同时使用。[/red]")
+        raise typer.Exit(2)
+    prompt_mode = spec_file is None and bool(prompt.strip())
+    if (interview or accept_defaults) and not prompt_mode:
+        Console(stderr=True).print("[red]`--interview` / `--accept-defaults` 仅用于 `--prompt` 自然语言模式。[/red]")
+        raise typer.Exit(2)
+    if interview and as_json:
+        Console(stderr=True).print(
+            "[red]`--interview` 交互问答不能与 `--json` 同时使用；非交互 JSON 模式请改用 `--accept-defaults`。[/red]"
+        )
+        raise typer.Exit(2)
+    use_auto_defaults = bool(accept_defaults and prompt_mode)
+    use_interactive_clarify = bool(
+        prompt_mode
+        and not use_auto_defaults
+        and not no_interview
+        and (interview or (not as_json and sys.stdin.isatty() and sys.stdout.isatty()))
+    )
+    if not preflight_only and not attach and project is None and output_dir is None:
+        Console(stderr=True).print("[red]从零合成模式请指定 `--output-dir <目标目录>`（或使用 `--attach` / `--project` 增量合成）。[/red]")
+        raise typer.Exit(2)
+
+    llm_client: LlmClient | None = None
+    if prompt.strip():
+        try:
+            cfg = build_provider_config(
+                vendor,
+                model=model,
+                base_url=base_url,
+                api_key_env=api_key_env,
+            )
+            llm_client = LlmClient(cfg)
+        except Exception as exc:
+            Console(stderr=True).print(f"[red]初始化大模型客户端失败: {escape(str(exc))}[/red]")
+            raise typer.Exit(2) from exc
+    else:
+        # Optional LLM client if an API key is already present (enables on-demand unknown-IC PDF learning)
+        try:
+            cfg = build_provider_config(vendor, model=model, base_url=base_url, api_key_env=api_key_env)
+            if os.environ.get(cfg.api_key_env, "").strip():
+                llm_client = LlmClient(cfg)
+        except Exception:
+            llm_client = None
+
+    if preflight_only:
+        try:
+            if spec_file is not None:
+                board_spec = load_spec_file(spec_file)
+            else:
+                assert llm_client is not None
+                if use_interactive_clarify or use_auto_defaults:
+                    board_spec = _run_synth_clarify(
+                        prompt,
+                        llm_client,
+                        existing_ir=None,
+                        project_name=project_name,
+                        target_page=new_page or "",
+                        max_rounds=max_rounds,
+                        interactive=use_interactive_clarify,
+                        auto_defaults=use_auto_defaults,
+                        quiet=as_json,
+                    )
+                else:
+                    board_spec, _plan_resp = plan_board_from_wish(
+                        prompt,
+                        llm_client,
+                        existing_ir=None,
+                        project_name=project_name,
+                        target_page=new_page or "",
+                    )
+        except EdaCliError as exc:
+            _print_cli_error(exc)
+            raise typer.Exit(2) from exc
+        report_pf = run_preflight(board_spec)
+        if save_spec is not None:
+            save_spec.parent.mkdir(parents=True, exist_ok=True)
+            payload = report_pf.normalized_spec or board_spec
+            save_spec.write_text(payload.model_dump_json(indent=2), encoding="utf-8")
+        if llm_client is not None:
+            llm_client.close()
+        if as_json:
+            typer.echo(report_pf.model_dump_json(indent=2))
+        else:
+            verdict = "[bold green]FEASIBLE[/bold green]" if report_pf.feasible else "[bold red]REFUSED[/bold red]"
+            console.print(
+                Panel(
+                    f"[bold]工程[/bold]: {escape(board_spec.project_name)}\n"
+                    f"[bold]功能块[/bold]: {len(board_spec.blocks)}  |  [bold]预检结论[/bold]: {verdict}\n"
+                    f"[bold]自动补全[/bold]: {len(report_pf.auto_completions)} 项  |  "
+                    f"[bold]拒答原因[/bold]: {len(report_pf.refusal_reasons)} 项",
+                    title="SchGuard-AI 离线预检 (零 EDA 会话)",
+                )
+            )
+            if report_pf.auto_completions:
+                ptbl = Table(title="自动补全决策")
+                ptbl.add_column("决策", overflow="fold")
+                for decision in report_pf.auto_completions:
+                    ptbl.add_row(decision)
+                console.print(ptbl)
+            if report_pf.refusal_reasons:
+                rtbl = Table(title="结构化拒答原因")
+                rtbl.add_column("代码", style="red", no_wrap=True)
+                rtbl.add_column("原因", overflow="fold")
+                rtbl.add_column("可行替代方案", overflow="fold")
+                for reason in report_pf.refusal_reasons:
+                    rtbl.add_row(reason.code, reason.detail, "\n".join(reason.alternatives) or "-")
+                console.print(rtbl)
+        if not report_pf.feasible:
+            raise typer.Exit(1)
+        return
+
+    eda = EdaClient()
+    attach_ctx: AbstractContextManager[SessionHandle | None] = (
+        eda.attached_session(session_id=session_id, project_path=project, board_name=board_name)
+        if attach
+        else nullcontext(None)
+    )
+
+    try:
+        with attach_ctx as attached_handle:
+            target_existing: Path | None = None
+            target_out: Path | None = output_dir
+            existing_ir: SchematicIR | None = None
+
+            if attached_handle is not None:
+                if not attached_handle.is_local_eprj3 or attached_handle.project_index is None:
+                    raise EdaCliError(
+                        "当前附着窗口不是本地 `.eprj3` 工程，无法执行事务级增量合成。",
+                        code="NON_LOCAL_EPRJ3_ATTACH",
+                    )
+                if output_dir is not None:
+                    eda.save_and_sync(attached_handle)
+                    target_existing = _prepare_target_project(attached_handle.project_index, output_dir)
+                    attached_handle = None
+                    target_out = None
+                if prompt.strip() and attached_handle is not None:
+                    nl = eda.get_netlist(attached_handle)
+                    if nl:
+                        existing_ir = build_ir_from_netlist(nl, project_name=attached_handle.display_name)
+            elif project is not None:
+                target_existing = _prepare_target_project(project, output_dir)
+                target_out = None
+                if prompt.strip():
+                    try:
+                        existing_ir = build_ir_from_eprj3_offline(target_existing)
+                    except Exception:
+                        existing_ir = None
+
+            if spec_file is not None:
+                board_spec = load_spec_file(spec_file)
+            else:
+                assert llm_client is not None
+                if use_interactive_clarify or use_auto_defaults:
+                    board_spec = _run_synth_clarify(
+                        prompt,
+                        llm_client,
+                        existing_ir=existing_ir,
+                        project_name=project_name,
+                        target_page=new_page or "",
+                        max_rounds=max_rounds,
+                        interactive=use_interactive_clarify,
+                        auto_defaults=use_auto_defaults,
+                        quiet=as_json,
+                    )
+                else:
+                    board_spec, _plan_resp = plan_board_from_wish(
+                        prompt,
+                        llm_client,
+                        existing_ir=existing_ir,
+                        project_name=project_name,
+                        target_page=new_page or "",
+                    )
+
+            if save_spec is not None:
+                save_spec.parent.mkdir(parents=True, exist_ok=True)
+                save_spec.write_text(board_spec.model_dump_json(indent=2), encoding="utf-8")
+
+            kb_dir = (attached_handle.project_dir if attached_handle else (target_existing.parent if target_existing else None))
+            store = _build_knowledge_store(kb_dir)
+            report = synthesize_board(
+                board_spec,
+                output_dir=target_out,
+                existing_project=target_existing,
+                existing_handle=attached_handle,
+                new_page_name=new_page,
+                headless=not visible,
+                export_pngs=export_pngs,
+                auto_heal=auto_heal,
+                fetch_remote_datasheets=not offline_datasheets,
+                local_datasheet_paths=datasheet_path or [],
+                knowledge_store=store,
+                llm_client=llm_client,
+                client=eda,
+                simulate_fault=simulate_fault,
+            )
+    except EdaCliError as exc:
+        _print_cli_error(exc)
+        raise typer.Exit(2) from exc
+    except Exception as exc:
+        Console(stderr=True).print(f"[red]✗ 原理图合成失败: {escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+    finally:
+        if llm_client is not None:
+            llm_client.close()
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        if report.status != "COMMITTED":
+            raise typer.Exit(1)
+        return
+
+    if report.status == "REFUSED":
+        console.print(
+            Panel(
+                f"[bold]工程[/bold]: {escape(report.project_name)}\n"
+                f"[bold]状态[/bold]: [bold red]REFUSED[/bold red]（离线预检拒绝，未打开任何 EDA 会话）\n"
+                f"[bold]拒答原因[/bold]: {len(report.preflight_refusal_reasons)} 项",
+                title="SchGuard-AI 离线预检拒答",
+            )
+        )
+        for reason in report.preflight_refusal_reasons:
+            console.print(f"[red]{escape(reason.code)}[/red]: {escape(reason.detail)}")
+            for alt in reason.alternatives:
+                console.print(f"  [green]→ {escape(alt)}[/green]")
+        raise typer.Exit(1)
+
+    status_badge = (
+        "[bold green]COMMITTED[/bold green]"
+        if report.status == "COMMITTED"
+        else "[bold red]ROLLED_BACK[/bold red]"
+    )
+    console.print(
+        Panel(
+            f"[bold]工程[/bold]: {escape(report.project_name)}  ({escape(report.project_dir)})\n"
+            f"[bold]模式[/bold]: {report.mode}  |  [bold]状态[/bold]: {status_badge}  |  [bold]图页[/bold]: {', '.join(report.pages_used) or '-'}\n"
+            f"[bold]器件数[/bold]: {len(report.placed_components)}  |  "
+            f"[bold]阻容基础库占比[/bold]: {report.basic_passive_ratio * 100:.1f}% ({report.basic_passive_count}/{report.basic_passive_count + report.extended_passive_count})\n"
+            f"[bold]DRC[/bold]: err={report.drc_errors}, offgrid={report.offgrid_warnings}  |  "
+            f"[bold]重叠[/bold]: {report.overlaps}  |  [bold]R1–R6 严重缺陷[/bold]: {report.audit_critical_or_error_count}",
+            title="SchGuard-AI 编译级原理图合成报告",
+        )
+    )
+
+    gtbl = Table(title="五重确定性合成质量闸门")
+    gtbl.add_column("闸门 ID", style="cyan", no_wrap=True)
+    gtbl.add_column("校验项", style="white")
+    gtbl.add_column("结果", no_wrap=True)
+    gtbl.add_column("详情", overflow="fold")
+    for g in report.gates:
+        gtbl.add_row(g.gate_id, g.name, "[green]PASS[/green]" if g.passed else "[red]FAIL[/red]", g.detail)
+    console.print(gtbl)
+
+    if report.png_paths:
+        for pg, png in report.png_paths.items():
+            console.print(f"[dim]预览图 ({pg}): {escape(png)}[/dim]")
+    if report.preview_markdown_path:
+        console.print(f"[dim]网表预览: {escape(report.preview_markdown_path)}[/dim]")
+    if report.rollback_reason:
+        console.print(f"[red]回滚原因: {escape(report.rollback_reason)}[/red]")
+        raise typer.Exit(1)
+
+
 if __name__ == "__main__":
     app()

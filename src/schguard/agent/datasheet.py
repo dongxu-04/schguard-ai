@@ -72,6 +72,60 @@ class DatasheetLearnOutput(BaseModel):
     evidence: list[SpecEvidence] = Field(default_factory=list)
 
 
+PinElectricalRole = Literal[
+    "power_in",
+    "power_out",
+    "ground",
+    "enable",
+    "reset",
+    "feedback",
+    "switch",
+    "bootstrap",
+    "i2c_scl",
+    "i2c_sda",
+    "spi_sck",
+    "spi_mosi",
+    "spi_miso",
+    "spi_cs",
+    "uart_tx",
+    "uart_rx",
+    "usb_dp",
+    "usb_dm",
+    "clock",
+    "analog",
+    "gpio",
+    "nc",
+    "other",
+]
+
+
+class PinApplicationHint(BaseModel):
+    """Evidence-backed functional role for one IC pin extracted from a datasheet."""
+
+    pin_name: str
+    role: PinElectricalRole = "other"
+    recommended_connection: str = ""
+    passive_value: str = ""
+    note: str = ""
+
+
+class DatasheetApplicationLearnOutput(DatasheetLearnOutput):
+    """Extended datasheet learning output including typical-application pin roles."""
+
+    pin_roles: list[PinApplicationHint] = Field(default_factory=list)
+    typical_passives: list[str] = Field(default_factory=list)
+
+
+class ChipApplicationCard(BaseModel):
+    """Synthesis-ready application card combining verified ChipSpecCard and pin-role topology hints."""
+
+    spec: ChipSpecCard
+    pin_roles: list[PinApplicationHint] = Field(default_factory=list)
+    typical_passives: list[str] = Field(default_factory=list)
+    symbol_bound_pins: list[str] = Field(default_factory=list)
+    symbol_unbound_pins: list[str] = Field(default_factory=list)
+
+
 def _normalize_token(text: str) -> str:
     return re.sub(r"[^A-Z0-9]+", "", text.upper())
 
@@ -682,3 +736,170 @@ def learn_chip_spec_card(
         latency_ms=latency_ms,
     )
     return card, usage
+
+
+def build_datasheet_application_messages(
+    *,
+    mpn: str,
+    lcsc_id: str,
+    file_path: Path,
+    excerpts: list[tuple[int, str]],
+    symbol_pin_names: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Construct evidence-grounded prompt for extracting ChipApplicationCard pin roles & electrical specs."""
+    joined = "\n\n".join(f"--- [Page {pnum}] ---\n{txt}" for pnum, txt in excerpts)
+    field_table = "\n".join(f"| `{name}` | {kind} | {unit} | {meaning} |" for name, kind, unit, meaning in _SPEC_FIELD_TABLE)
+    pin_hint_block = ""
+    if symbol_pin_names:
+        unique_pins = ", ".join(dict.fromkeys(str(p).strip() for p in symbol_pin_names if str(p).strip()))
+        pin_hint_block = (
+            f"\n立创 EDA 符号实测引脚名称列表（pin_roles[].pin_name 必须优先使用下列精确引脚名）：\n"
+            f"[{unique_pins}]\n"
+        )
+    sys_msg = (
+        "你是一位严谨的资深硬件原理图应用工程师。"
+        "你只能依据下方芯片数据手册原文切片提取电气规格和典型应用引脚职责，严禁凭记忆猜参数或编造引脚。"
+        "每个数值参数都必须在 evidence 列表中给出逐字原文摘录（quote）与页码（page）。"
+    )
+    user_msg = f"""[STAGE_DATASHEET_APP_LEARN]
+目标器件：MPN={mpn or 'N/A'} | LCSC={lcsc_id or 'N/A'}
+数据手册文件：{file_path.name}
+{pin_hint_block}
+数据手册原文切片（每页以 "--- [Page N] ---" 开头，N 是页码）：
+\"\"\"
+{joined}
+\"\"\"
+
+请输出一个 JSON 对象，包含电气参数字段及 `pin_roles`、`typical_passives`：
+| 字段 | 类型 | 单位 | 含义 |
+| :--- | :--- | :--- | :--- |
+{field_table}
+| `pin_roles` | 对象数组 | - | 每个关键引脚的角色：`pin_name`, `role`, `recommended_connection`, `passive_value`, `note` |
+| `typical_passives` | 字符串数组 | - | 典型应用电路中推荐的外围阻容电感摘要 |
+
+`role` 允许取值：power_in, power_out, ground, enable, reset, feedback, switch, bootstrap, i2c_scl, i2c_sda, spi_sck, spi_mosi, spi_miso, spi_cs, uart_tx, uart_rx, usb_dp, usb_dm, clock, analog, gpio, nc, other。
+
+只输出一个 JSON 对象，不要输出解释文字。
+"""
+    return [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": user_msg},
+    ]
+
+
+def learn_chip_application_card(
+    *,
+    mpn: str,
+    lcsc_id: str,
+    datasheet_path: Path,
+    llm_client: LlmClient,
+    symbol_pin_names: Sequence[str] | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[ChipApplicationCard, LlmResponse]:
+    """Learn a synthesis-ready ChipApplicationCard grounded in datasheet quotes & symbol pins."""
+    excerpts = extract_datasheet_excerpts(datasheet_path, max_chars=11000)
+    if not excerpts:
+        raise ValueError(f"未能从数据手册 {datasheet_path} 提取出有效文本。")
+
+    source_tag = "datasheet_pdf" if datasheet_path.suffix.lower() == ".pdf" else "datasheet_text"
+    convo = build_datasheet_application_messages(
+        mpn=mpn,
+        lcsc_id=lcsc_id,
+        file_path=datasheet_path,
+        excerpts=excerpts,
+        symbol_pin_names=symbol_pin_names,
+    )
+    extracted, resp = llm_client.complete_structured(convo, DatasheetApplicationLearnOutput, max_retries=2)
+    rejections, notes = _check_learned_output(extracted, excerpts, source_tag)
+    prompt_tokens, completion_tokens, latency_ms = resp.prompt_tokens, resp.completion_tokens, resp.latency_ms
+
+    if rejections or notes:
+        convo.append({"role": "assistant", "content": resp.text})
+        convo.append({"role": "user", "content": build_datasheet_recheck_message([*rejections, *notes])})
+        retried: tuple[DatasheetApplicationLearnOutput, LlmResponse] | None
+        try:
+            retried = llm_client.complete_structured(convo, DatasheetApplicationLearnOutput, max_retries=2)
+        except ProviderError:
+            if rejections:
+                raise
+            retried = None
+        if retried is not None:
+            retry_out, retry_resp = retried
+            retry_rejections, retry_notes = _check_learned_output(retry_out, excerpts, source_tag)
+            prompt_tokens += retry_resp.prompt_tokens
+            completion_tokens += retry_resp.completion_tokens
+            latency_ms += retry_resp.latency_ms
+            if not retry_rejections:
+                extracted, resp, rejections, notes = retry_out, retry_resp, [], retry_notes
+            elif not rejections:
+                notes = [*notes, "重问后的结果未通过校验，已采用首轮结果: " + "；".join(retry_rejections)]
+
+    if rejections:
+        raise ValueError(f"数据手册应用卡抽取未通过物理/引证校验: {'; '.join(rejections)}")
+
+    spec_card = ChipSpecCard(
+        mpn=mpn or lcsc_id or "UNKNOWN",
+        lcsc_id=lcsc_id,
+        vref_v=extracted.vref_v,
+        vref_formula=extracted.vref_formula,
+        vin_min_v=extracted.vin_min_v,
+        vin_max_v=extracted.vin_max_v,
+        dropout_v=extracted.dropout_v,
+        output_voltage_v=extracted.output_voltage_v,
+        io_5v_tolerant=extracted.io_5v_tolerant,
+        reset_pin=extracted.reset_pin,
+        reset_needs_external_pullup=extracted.reset_needs_external_pullup,
+        boot_pins=extracted.boot_pins,
+        special_pin_notes=extracted.special_pin_notes,
+        evidence=[
+            SpecEvidence(
+                source=source_tag,
+                page=ev.page,
+                quote=ev.quote,
+                field=ev.field or None,
+                verified=True,
+                match=ev.match,
+            )
+            for ev in extracted.evidence
+            if ev.verified
+        ],
+        verification_notes=notes,
+    )
+
+    # Cross-check extracted pin roles against actual JLCEDA symbol pins (fail-closed binding audit)
+    sym_norm_map = {
+        _normalize_token(p): str(p).strip()
+        for p in (symbol_pin_names or [])
+        if str(p).strip()
+    }
+    bound: list[str] = []
+    unbound: list[str] = []
+    for pr in extracted.pin_roles:
+        pnorm = _normalize_token(pr.pin_name)
+        if not sym_norm_map:
+            bound.append(pr.pin_name)
+        elif pnorm in sym_norm_map:
+            bound.append(sym_norm_map[pnorm])
+        else:
+            unbound.append(pr.pin_name)
+
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{sanitize_chip_key(lcsc_id or mpn)}.json"
+        (cache_dir / fname).write_text(spec_card.model_dump_json(indent=2), encoding="utf-8")
+
+    app_card = ChipApplicationCard(
+        spec=spec_card,
+        pin_roles=extracted.pin_roles,
+        typical_passives=extracted.typical_passives,
+        symbol_bound_pins=bound,
+        symbol_unbound_pins=unbound,
+    )
+    usage = LlmResponse(
+        text=resp.text,
+        model_reported=resp.model_reported,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        latency_ms=latency_ms,
+    )
+    return app_card, usage

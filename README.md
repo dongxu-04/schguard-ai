@@ -94,6 +94,48 @@ schguard bench --config bench/providers.local.yaml --include-datasheet-case --ou
 pytest tests/integration -v --run-eda
 ```
 
+## 许愿式原理图合成（Synth v2）
+
+用**无坐标 DSL**（`BoardSynthesisSpec`）描述功能块与引脚/网络意图，由确定性编译器完成选型、
+网格对齐落图、零交叉布线、5 重质量闸门验真，并输出可读网表预览：
+
+```bash
+# 0. 查看支持的功能块、默认器件与可配置参数
+schguard synth --list-blocks
+
+# 1. 纯离线预检（零 EDA、零网络）：可行性、自动补全与结构化拒答
+schguard synth --spec board.json --preflight-only --json
+
+# 2. 从零生成并通过 5 重闸门验证
+schguard synth --spec board.json --output-dir .my_new_board --json
+
+# 3. 增量附着到已打开的本地 .eprj3 窗口的新图页
+schguard synth --attach --new-page P2_Power --spec power.json --json
+```
+
+- **许愿式选型收敛（宿主 Agent 闭环）**：宿主 LLM 负责与用户沟通并起草无坐标 spec，
+  `schguard synth --spec ... --preflight-only --json` 作为事实与可行性裁判（返回 `refusal_reasons`/
+  `alternatives`、`auto_completions`、`normalized_spec` 与规范 `selection_summary`）。仅在会改变
+  主器件/架构或预检拒答需要选择时向用户提少量带推荐项的问题；确认单直接由 `normalized_spec` +
+  `selection_summary` 生成，保证确认的选型即最终编译方案。终端独立使用 `--prompt` 时在 TTY 下
+  默认提供有上限的本地多轮问答（`--interview` / `--no-interview` / `--max-rounds` / `--accept-defaults`）。
+- **离线预检**：自动补全缺失稳压器（如 3V3）、将 >16V 输入自动路由到 36V LMR33630
+  (`C2866787`)、保护 MCU Strapping/Flash/SWD 引脚、自动互连 USB-C D+/D- 与 USB-UART；
+  不可行时返回 `status="REFUSED"` + 结构化原因 + 可行替代方案，**不打开任何 EDA 会话**。
+- **硬件正确性**：同步 Buck 强制真实功率电感（`SW -> L -> VOUT`，拒绝 `add_inductor=False`
+  直通短路）、默认免晶振 CH340C (`C84681`)、CH340G 自动补 12MHz 晶振 + 2×22pF 与 V3/R232
+  去耦、LDO 压差/热耗散检查、USB-C CC 5.1kΩ 下拉。
+- **全引脚 Gate 3**：每颗新器件的每个物理引脚都必须落在预期网络或显式/自动 no-connect 上；
+  `pin_bindings` 匹配不到真实引脚时 fail-closed（`SYNTH_PIN_BINDING_UNMATCHED`），
+  杜绝「静默丢弃绑定 -> 假绿」。
+- **可读预览**：网表预览写入
+  `<输出目录同级>/.schguard_synth_previews_<工程名>/schematic_preview.md`，不改变工程摘要。
+- **图页/图框闭环**：从零合成的每个图页都离线克隆 A4 模板并严格校验为 `spec.sheet_size`
+  （当前模板包仅提供 A4；A3 缺模板会以 `SYNTH_PAGE_SIZE_MISMATCH` 拒绝，绝不静默用默认 A2）；
+  模块图框默认显示中文主标题（可按 `BlockKind` 自动生成，或用 `FunctionalBlockSpec.title_zh`
+  覆盖，`title` 作为可选副标题），并完全包住该模块所有器件。`extra_passives` 会在分区块内
+  自动换行排布，放不下时以 `SYNTH_BLOCK_ZONE_OVERFLOW` fail-closed，绝不静默截断或越界。
+
 ## 项目架构
 
 ```text

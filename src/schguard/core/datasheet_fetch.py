@@ -699,6 +699,52 @@ def fetch_datasheet_by_lcsc(
             http_client.close()
 
 
+def _resolve_local_or_cache_hit(
+    cid: str,
+    *,
+    mpn: str,
+    designators: list[str],
+    local_paths: Sequence[str | Path] | None,
+    effective_cache: Path,
+    out_dir: Path | None,
+    force: bool,
+) -> DatasheetFetchResult | None:
+    """Return a Tier 1 (local) or Tier 2 (global cache) hit without touching the network."""
+    if force:
+        return None
+    if local_paths:
+        local_fp = match_local_datasheet(lcsc_id=cid, mpn=mpn, local_paths=local_paths)
+        if local_fp is not None:
+            final_fp = _copy_to_out_dir(local_fp, out_dir)
+            return DatasheetFetchResult(
+                lcsc_id=cid,
+                mpn=mpn,
+                designators=designators,
+                status="local_hit",
+                source="local_project",
+                path=str(final_fp),
+                size_bytes=final_fp.stat().st_size if final_fp.is_file() else 0,
+            )
+
+    cached_fp = find_cached_datasheet(cid, cache_dir=effective_cache)
+    if cached_fp is not None:
+        inferred_mpn = mpn
+        if not inferred_mpn and "_" in cached_fp.stem:
+            _, rest = cached_fp.stem.split("_", 1)
+            inferred_mpn = rest
+        final_fp = _copy_to_out_dir(cached_fp, out_dir)
+        return DatasheetFetchResult(
+            lcsc_id=cid,
+            mpn=inferred_mpn,
+            designators=designators,
+            status="cache_hit",
+            source="global_cache",
+            path=str(final_fp),
+            size_bytes=final_fp.stat().st_size if final_fp.is_file() else 0,
+        )
+    return None
+
+
 def fetch_datasheets_batch(
     targets: list[DatasheetTarget],
     *,
@@ -716,12 +762,9 @@ def fetch_datasheets_batch(
     if not targets:
         return []
 
+    effective_cache = cache_dir if cache_dir is not None else default_datasheet_cache_dir()
     owns_client = client is None
-    http_client = client or httpx.Client(
-        follow_redirects=True,
-        headers=DEFAULT_HTTP_HEADERS,
-        timeout=timeout_s,
-    )
+    http_client: httpx.Client | None = client
     results: list[DatasheetFetchResult] = []
     remote_attempts = 0
     seen_ids: set[str] = set()
@@ -733,20 +776,30 @@ def fetch_datasheets_batch(
                 continue
             seen_ids.add(key)
 
-            # Check if this item will hit remote (so we only rate-limit between actual remote calls)
-            will_hit_remote = False
-            if cid and not offline:
-                effective_cache = cache_dir if cache_dir is not None else default_datasheet_cache_dir()
-                local_hit = (
-                    (not force)
-                    and bool(local_paths)
-                    and match_local_datasheet(lcsc_id=cid, mpn=tgt.mpn, local_paths=local_paths) is not None
+            if cid:
+                hit = _resolve_local_or_cache_hit(
+                    cid,
+                    mpn=tgt.mpn,
+                    designators=list(tgt.designators or []),
+                    local_paths=local_paths,
+                    effective_cache=effective_cache,
+                    out_dir=out_dir,
+                    force=force,
                 )
-                cache_hit = (not force) and (find_cached_datasheet(cid, cache_dir=effective_cache) is not None)
-                will_hit_remote = not local_hit and not cache_hit
+                if hit is not None:
+                    results.append(hit)
+                    continue
 
+            will_hit_remote = bool(cid and not offline)
             if will_hit_remote and remote_attempts > 0 and delay_s > 0:
                 time.sleep(delay_s)
+
+            if will_hit_remote and http_client is None:
+                http_client = httpx.Client(
+                    follow_redirects=True,
+                    headers=DEFAULT_HTTP_HEADERS,
+                    timeout=timeout_s,
+                )
 
             res = fetch_datasheet_by_lcsc(
                 tgt.lcsc_id,
@@ -754,7 +807,7 @@ def fetch_datasheets_batch(
                 designators=tgt.designators,
                 direct_url_hint=tgt.direct_url_hint,
                 local_paths=local_paths,
-                cache_dir=cache_dir,
+                cache_dir=effective_cache,
                 out_dir=out_dir,
                 force=force,
                 offline=offline,
@@ -766,6 +819,6 @@ def fetch_datasheets_batch(
                 remote_attempts += 1
             results.append(res)
     finally:
-        if owns_client:
+        if owns_client and http_client is not None:
             http_client.close()
     return results

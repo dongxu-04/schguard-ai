@@ -23,6 +23,7 @@ from schguard.core import (
 from schguard.core.rules import run_audit
 from schguard.core.units import is_ground_net, parse_capacitance_farads
 from schguard.eda import CanvasElement, DrcReport, EdaClient, OverlapReport, PinGeometry, SessionHandle
+from schguard.log import get_logger
 
 from .bom_matcher import derive_spec_floors, resolve_basic_part
 from .layout import (
@@ -35,6 +36,8 @@ from .layout import (
     wire_vertical_reset_rc_totem,
 )
 from .snapshot import ProjectSnapshot, compute_manifest, manifest_digest
+
+logger = get_logger(__name__)
 
 
 def _canonical(value: Any) -> Any:
@@ -215,7 +218,8 @@ def _find_target_pin_geometry(
     else:
         try:
             pins_geom = client.get_pin_geometry(handle, comp.primitive_id, page_name=page_name)
-        except Exception:
+        except Exception as exc:
+            logger.debug("获取器件 %s 引脚几何坐标失败: %s", comp.designator, exc)
             pins_geom = []
         if cache is not None:
             cache[comp.primitive_id] = pins_geom
@@ -483,7 +487,8 @@ def _live_fingerprint(eda: EdaClient, handle: SessionHandle) -> str:
     """Fingerprint of what a window shows right now; empty when the window cannot be read."""
     try:
         return netlist_fingerprint(eda.get_netlist(handle))
-    except Exception:
+    except Exception as exc:
+        logger.debug("读取附着窗口实时网表指纹失败: %s", exc)
         return ""
 
 

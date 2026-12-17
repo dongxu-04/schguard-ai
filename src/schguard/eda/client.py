@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import functools
+import io
 import json
+import os
 import subprocess
 import time
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -316,16 +319,45 @@ def _parse_scope_meta(
     return active_sch_uuid, active_sch_name, pages, resolved_all_boards, resolved_all_schematics
 
 
-@functools.lru_cache(maxsize=1)
-def _default_executable() -> str:
-    """Resolve, once per process, the executable used by `EdaClient()` when none is given.
+_EXECUTABLE_ENV_KEYS = (
+    "LCEDA_PRO_CLI",
+    "EASYEDA_PRO_CLI",
+    "PATH",
+    "PATHEXT",
+    "LOCALAPPDATA",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+)
 
-    Resolution is a pure path lookup (see `resolve_eda_executable`); failures are not cached.
+
+def _executable_env_key() -> tuple[str | None, ...]:
+    return tuple(os.environ.get(key) for key in _EXECUTABLE_ENV_KEYS)
+
+
+@functools.lru_cache(maxsize=8)
+def _resolve_default_executable_cached(_env_key: tuple[str | None, ...]) -> str | None:
+    return resolve_eda_executable()
+
+
+class _DefaultExecutableResolver:
+    """Resolve and cache the executable used by `EdaClient()` when none is given.
+
+    Resolution is a pure path lookup (see `resolve_eda_executable`). Both hits and misses (`None`)
+    are cached per environment snapshot (EDA env vars, PATH/PATHEXT, and default install roots),
+    so repeated lookups stay in memory while environment changes invalidate automatically.
     """
-    executable = resolve_eda_executable()
-    if not executable:
-        raise EdaCliError(_CLI_NOT_FOUND_MESSAGE, code="CLI_NOT_FOUND")
-    return executable
+
+    def __call__(self) -> str:
+        executable = _resolve_default_executable_cached(_executable_env_key())
+        if not executable:
+            raise EdaCliError(_CLI_NOT_FOUND_MESSAGE, code="CLI_NOT_FOUND")
+        return executable
+
+    def cache_clear(self) -> None:
+        _resolve_default_executable_cached.cache_clear()
+
+
+_default_executable = _DefaultExecutableResolver()
 
 
 class EdaClient:
@@ -1348,6 +1380,546 @@ return { sysLibUuid, out };
             raise EdaCliError(f"原地替换器件失败: {res}", code="COMPONENT_REPLACE_FAILED", details=res)
         return res["value"]
 
+    def update_component(
+        self,
+        handle: SessionHandle,
+        *,
+        primitive_id: str,
+        x: float | None = None,
+        y: float | None = None,
+        rotation: int | None = None,
+        mirror: bool | None = None,
+        designator: str | None = None,
+        page_name: str | None = None,
+    ) -> dict[str, Any]:
+        """In-place update component geometry or designator via SCH_SourcePrimitiveComponent.update."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
+        payload: dict[str, Any] = {
+            "projectId": handle.identity.project_id,
+            "schematicName": sch_name,
+            "pageName": pg_name,
+            "primitiveId": primitive_id,
+        }
+        if x is not None:
+            payload["x"] = float(x)
+        if y is not None:
+            payload["y"] = float(y)
+        if rotation is not None:
+            payload["rotation"] = int(rotation)
+        if mirror is not None:
+            payload["mirror"] = bool(mirror)
+        if designator is not None:
+            payload["designator"] = str(designator)
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveComponent.update(__CLI__.args);",
+            args=payload,
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"更新器件位置/属性失败: {res}", code="COMPONENT_UPDATE_FAILED", details=res)
+        return res["value"]
+
+    def apply_component_display_labels(
+        self,
+        handle: SessionHandle,
+        entries_by_page: dict[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Normalize visible value/name labels on synthesized components (multi-page aware).
+
+        Each entry must provide ``primitiveId``, ``designator``, ``valueCodes`` (Unicode code
+        points of the desired label text), ``compact`` (place below the designator when the
+        attribute has never been shown) and optional ``fallbackX`` / ``fallbackY`` coordinates.
+        Text travels as Unicode code points because the CLI argument transport replaces raw
+        non-ASCII characters with ``?``.
+        """
+        pages_payload: list[dict[str, Any]] = []
+        for page_name, entries in entries_by_page.items():
+            items: list[dict[str, Any]] = []
+            for entry in entries or []:
+                pid = str(entry.get("primitiveId") or "").strip()
+                if not pid:
+                    continue
+                codes = entry.get("valueCodes") or []
+                items.append(
+                    {
+                        "primitiveId": pid,
+                        "designator": str(entry.get("designator") or "").strip(),
+                        "valueCodes": [int(c) for c in codes],
+                        "compact": bool(entry.get("compact", False)),
+                        "fallbackX": entry.get("fallbackX"),
+                        "fallbackY": entry.get("fallbackY"),
+                    }
+                )
+            if not items:
+                continue
+            _sch_name, _pg_name, target_uuid = handle.resolve_page(page_name)
+            pages_payload.append(
+                {
+                    "pageName": page_name,
+                    "pageUuid": target_uuid,
+                    "items": items,
+                }
+            )
+        if not pages_payload:
+            return []
+
+        raw = self.invoke_js(
+            handle.session_id,
+            r"""
+const args = __CLI__.args;
+const pages = args.pages || [];
+const fromCodes = (codes) => String.fromCharCode(...(codes || []));
+const openAndActivate = async (docUuid) => {
+  const tabId = await eda.dmt_EditorControl.openDocument(docUuid);
+  if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  return tabId;
+};
+const findPageUuidByName = async (pageName) => {
+  if (!pageName) return '';
+  try {
+    const schs = (await eda.dmt_Schematic.getAllSchematicsInfo()) || [];
+    for (const s of schs) {
+      for (const p of (s.page || [])) {
+        if (p && p.name === pageName && p.uuid) return String(p.uuid);
+      }
+    }
+  } catch {}
+  return '';
+};
+const stateOf = (obj, method, prop) => {
+  try {
+    if (obj && typeof obj[method] === 'function') return obj[method]();
+  } catch {}
+  return obj ? obj[prop] : undefined;
+};
+const attrKey = (a) => String(stateOf(a, 'getState_Key', 'key') || '');
+const attrId = (a) => String(stateOf(a, 'getState_PrimitiveId', 'primitiveId') || stateOf(a, 'getId', 'id') || '');
+const attrVisible = (a) => stateOf(a, 'getState_ValueVisible', 'valueVisible') === true;
+const attrCoord = (a, method, prop) => {
+  const v = stateOf(a, method, prop);
+  return (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+};
+const readAttrs = async (pid, designator) => {
+  let attrs = [];
+  if (pid) {
+    try { attrs = (await eda.sch_PrimitiveAttribute.getAll(pid)) || []; } catch { attrs = []; }
+  }
+  if ((!attrs || attrs.length === 0) && designator) {
+    try {
+      const comps = (await eda.sch_PrimitiveComponent.getAll()) || [];
+      for (const c of comps) {
+        const d = String(stateOf(c, 'getState_Designator', 'designator') || '').trim();
+        if (d === designator) {
+          const realId = String(
+            stateOf(c, 'getState_PrimitiveId', 'primitiveId') || stateOf(c, 'getId', 'id') || ''
+          ).trim();
+          if (realId) {
+            pid = realId;
+            attrs = (await eda.sch_PrimitiveAttribute.getAll(realId)) || [];
+          }
+          break;
+        }
+      }
+    } catch {}
+  }
+  return { pid, attrs };
+};
+
+let prevUuid = '';
+try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+let curUuid = prevUuid;
+const results = [];
+for (const pg of pages) {
+  let targetUuid = String(pg.pageUuid || '');
+  if (!targetUuid) targetUuid = await findPageUuidByName(pg.pageName);
+  if (targetUuid && targetUuid !== curUuid) {
+    await openAndActivate(targetUuid);
+    curUuid = targetUuid;
+  }
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+  for (const item of (pg.items || [])) {
+    let pid = String(item.primitiveId || '');
+    const displayText = fromCodes(item.valueCodes);
+    let attrs = [];
+    try {
+      const got = await readAttrs(pid, item.designator);
+      pid = got.pid || pid;
+      attrs = got.attrs || [];
+    } catch (e) {
+      results.push({ primitiveId: pid, designator: item.designator || '', ok: false, error: String(e && e.message || e) });
+      continue;
+    }
+    const nameAttr = attrs.find(a => attrKey(a) === 'Name');
+    const valueAttr = attrs.find(a => attrKey(a) === 'Value');
+    const desAttr = attrs.find(a => attrKey(a) === 'Designator');
+    const target = nameAttr || valueAttr;
+    const other = nameAttr ? valueAttr : nameAttr;
+    if (!target) {
+      results.push({ primitiveId: pid, designator: item.designator || '', ok: false, error: 'NO_NAME_OR_VALUE_ATTR' });
+      continue;
+    }
+    const wasVisible = attrVisible(target);
+    const oldX = attrCoord(target, 'getState_X', 'x');
+    const oldY = attrCoord(target, 'getState_Y', 'y');
+    const props = { value: displayText, valueVisible: true };
+    if (!(wasVisible && oldX !== null && oldY !== null)) {
+      let px = null;
+      let py = null;
+      if (item.compact && desAttr) {
+        const dx = attrCoord(desAttr, 'getState_X', 'x');
+        const dy = attrCoord(desAttr, 'getState_Y', 'y');
+        if (dx !== null && dy !== null) {
+          px = dx;
+          py = dy - 10;
+        }
+      }
+      if ((px === null || py === null) && typeof item.fallbackX === 'number' && typeof item.fallbackY === 'number') {
+        px = item.fallbackX;
+        py = item.fallbackY;
+      }
+      if (px !== null && py !== null) {
+        props.x = px;
+        props.y = py;
+      }
+    }
+    try {
+      const targetId = attrId(target) || target;
+      const modified = await eda.sch_PrimitiveAttribute.modify(targetId, props);
+      if (other && attrVisible(other)) {
+        const otherId = attrId(other) || other;
+        await eda.sch_PrimitiveAttribute.modify(otherId, { valueVisible: false });
+      }
+      results.push({
+        primitiveId: pid,
+        designator: item.designator || '',
+        targetKey: attrKey(target),
+        value: displayText,
+        ok: Boolean(modified),
+        pageName: pg.pageName || '',
+      });
+    } catch (e) {
+      results.push({
+        primitiveId: pid,
+        designator: item.designator || '',
+        targetKey: attrKey(target),
+        ok: false,
+        error: String(e && e.message || e),
+      });
+    }
+  }
+}
+await eda.sch_Document.save();
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+if (prevUuid && prevUuid !== curUuid) {
+  try { await openAndActivate(prevUuid); } catch {}
+}
+return { results };
+""",
+            args={"pages": pages_payload},
+            timeout_ms=90000,
+        )
+        if not isinstance(raw, dict):
+            raise EdaCliError(f"设置器件值标签返回格式异常: {raw!r}", code="COMPONENT_LABEL_FAILED", details=raw)
+        return list(raw.get("results") or [])
+
+    def remove_component(
+        self,
+        handle: SessionHandle,
+        *,
+        primitive_id: str,
+        page_name: str | None = None,
+    ) -> bool:
+        """Remove a schematic component via SCH_SourcePrimitiveComponent.remove."""
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
+        res = self.invoke_js(
+            handle.session_id,
+            "return await eda.sch_SourcePrimitiveComponent.remove(__CLI__.args);",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": sch_name,
+                "pageName": pg_name,
+                "primitiveId": primitive_id,
+            },
+            timeout_ms=30000,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise EdaCliError(f"删除器件失败: {res}", code="COMPONENT_REMOVE_FAILED", details=res)
+        return True
+
+    def create_schematic_page(
+        self,
+        handle: SessionHandle,
+        *,
+        page_name: str | None = None,
+    ) -> PageIdentity:
+        """Create a new schematic page inside the active schematic, optionally renaming it."""
+        sch_uuid = handle.identity.schematic_uuid
+        if not sch_uuid:
+            raise EdaCliError("当前会话缺少 schematic_uuid，无法新建原理图图页。", code="PAGE_CREATE_FAILED")
+        res = self.invoke_js(
+            handle.session_id,
+            """
+const args = __CLI__.args;
+const newUuid = await eda.dmt_Schematic.createSchematicPage(args.schematicUuid);
+if (!newUuid) {
+  throw new Error('CREATE_PAGE_RETURNED_EMPTY');
+}
+const openAndActivate = async (docUuid) => {
+  const tabId = await eda.dmt_EditorControl.openDocument(docUuid);
+  if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  return tabId;
+};
+await openAndActivate(newUuid);
+if (args.pageName) {
+  try {
+    await eda.dmt_Schematic.modifySchematicPageName(newUuid, args.pageName);
+  } catch {}
+}
+await eda.sch_Document.save();
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+let resolvedName = '';
+try {
+  const schs = (await eda.dmt_Schematic.getAllSchematicsInfo()) || [];
+  for (const s of schs) {
+    for (const p of (s.page || [])) {
+      if (p && p.uuid === newUuid && p.name) {
+        resolvedName = String(p.name);
+        break;
+      }
+    }
+    if (resolvedName) break;
+  }
+} catch {}
+if (!resolvedName) {
+  const allPages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+  const hit = allPages.find(p => p && p.uuid === newUuid) || null;
+  resolvedName = String(hit?.name || '');
+}
+return {
+  pageUuid: String(newUuid),
+  pageName: resolvedName || args.pageName || 'P2',
+};
+""",
+            args={"schematicUuid": sch_uuid, "pageName": (page_name or "").strip()},
+            timeout_ms=60000,
+        )
+        actual_uuid = str((res or {}).get("pageUuid") or "")
+        actual_name = str((res or {}).get("pageName") or page_name or "P2")
+        if not actual_uuid:
+            raise EdaCliError(f"创建原理图图页失败: {res}", code="PAGE_CREATE_FAILED", details=res)
+        page_id = PageIdentity(
+            schematic_uuid=sch_uuid,
+            schematic_name=handle.identity.schematic_name,
+            page_uuid=actual_uuid,
+            page_name=actual_name,
+        )
+        if not any(p.page_uuid == actual_uuid for p in handle.pages):
+            handle.pages.append(page_id)
+        return page_id
+
+    def add_zone_box(
+        self,
+        handle: SessionHandle,
+        *,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        title: str,
+        subtitle: str = "",
+        page_name: str | None = None,
+        border_color: str = "#4A6FA5",
+        title_color: str = "#2B4C7E",
+    ) -> dict[str, Any]:
+        """Draw a dashed functional zone frame plus Chinese title/subtitle text on the target page.
+
+        Non-ASCII text is passed to the editor as Unicode code-point arrays and reconstructed in JS
+        (the CLI argument transport replaces raw non-ASCII characters with ``?``). A CJK-capable
+        font name is set so Chinese labels serialize/display correctly.
+        """
+        _sch_name, _pg_name, target_uuid = handle.resolve_page(page_name)
+        left = float(min(x0, x1))
+        right = float(max(x0, x1))
+        bottom = float(min(y0, y1))
+        top = float(max(y0, y1))
+        width = max(20.0, right - left)
+        height = max(20.0, top - bottom)
+        title_s = title.strip()
+        subtitle_s = subtitle.strip()
+        res = self.invoke_js(
+            handle.session_id,
+            """
+const args = __CLI__.args;
+const fromCodes = (codes) => String.fromCharCode(...(codes || []));
+const titleText = fromCodes(args.titleCodes);
+const subtitleText = fromCodes(args.subtitleCodes);
+let prevUuid = '';
+try { prevUuid = (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid || ''; } catch {}
+const openAndActivate = async (docUuid) => {
+  const tabId = await eda.dmt_EditorControl.openDocument(docUuid);
+  if (tabId) {
+    if (typeof eda.dmt_EditorControl.activateDocument === 'function') {
+      await eda.dmt_EditorControl.activateDocument(tabId);
+    }
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+  }
+  return tabId;
+};
+const needSwitch = Boolean(args.targetUuid && args.targetUuid !== prevUuid);
+if (needSwitch) {
+  await openAndActivate(args.targetUuid);
+}
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+const rect = await eda.sch_PrimitiveRectangle.create(
+  args.left,
+  args.top,
+  args.width,
+  args.height,
+  4,
+  0,
+  args.borderColor,
+  'none',
+  1,
+  1,
+  'None',
+);
+let titlePrim = null;
+let subtitlePrim = null;
+if (titleText) {
+  titlePrim = await eda.sch_PrimitiveText.create(
+    args.left + 14,
+    args.top - 10,
+    titleText,
+    0,
+    args.titleColor,
+    'Microsoft YaHei',
+    16,
+    true,
+    false,
+    false,
+    1,
+  );
+}
+if (subtitleText) {
+  subtitlePrim = await eda.sch_PrimitiveText.create(
+    args.left + 14,
+    args.top - 32,
+    subtitleText,
+    0,
+    args.titleColor,
+    'Microsoft YaHei',
+    11,
+    false,
+    false,
+    false,
+    1,
+  );
+}
+await eda.sch_Document.save();
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+if (needSwitch && prevUuid) {
+  await openAndActivate(prevUuid);
+}
+return {
+  rectOk: Boolean(rect),
+  textOk: titleText ? Boolean(titlePrim) : false,
+  subtitleOk: subtitleText ? Boolean(subtitlePrim) : true,
+};
+""",
+            args={
+                "targetUuid": target_uuid,
+                "left": left,
+                "top": top,
+                "width": width,
+                "height": height,
+                "titleCodes": [ord(ch) for ch in title_s],
+                "subtitleCodes": [ord(ch) for ch in subtitle_s],
+                "borderColor": border_color,
+                "titleColor": title_color,
+            },
+            timeout_ms=60000,
+        )
+        if not isinstance(res, dict):
+            return {"rectOk": False, "textOk": False, "subtitleOk": False}
+        return res
+
+    def batch_source_draw(
+        self,
+        handle: SessionHandle,
+        ops: list[dict[str, Any]],
+        *,
+        page_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute a batch of Source API wire / net_flag / net_label operations in a single CLI invoke."""
+        if not ops:
+            return []
+        sch_name, pg_name, _ = handle.resolve_page(page_name)
+        res = self.invoke_js(
+            handle.session_id,
+            """
+const args = __CLI__.args;
+const base = {
+  projectId: args.projectId,
+  schematicName: args.schematicName,
+  pageName: args.pageName,
+};
+const results = [];
+for (let i = 0; i < (args.ops || []).length; i++) {
+  const op = args.ops[i];
+  let r = null;
+  if (op.op === 'wire') {
+    const payload = { ...base, line: op.points };
+    if (op.net) payload.net = op.net;
+    r = await eda.sch_SourcePrimitiveWire.add(payload);
+  } else if (op.op === 'net_flag') {
+    r = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+      ...base,
+      type: op.flag_type,
+      net: op.net,
+      x: op.x,
+      y: op.y,
+      rotation: op.rotation || 0,
+      mirror: Boolean(op.mirror),
+    });
+  } else if (op.op === 'net_label') {
+    r = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+      ...base,
+      x: op.x,
+      y: op.y,
+      net: op.net,
+      rotation: op.rotation || 0,
+    });
+  } else {
+    throw new Error('UNKNOWN_BATCH_OP: ' + String(op.op));
+  }
+  if (!r || !r.ok) {
+    throw new Error(`BATCH_OP_FAILED[${i} ${op.op} ${op.net || ''}]: ` + JSON.stringify(r));
+  }
+  results.push(r.value || { ok: true });
+}
+return results;
+""",
+            args={
+                "projectId": handle.identity.project_id,
+                "schematicName": sch_name,
+                "pageName": pg_name,
+                "ops": ops,
+            },
+            timeout_ms=60000,
+        )
+        return list(res) if isinstance(res, list) else []
+
     def add_wire(
         self,
         handle: SessionHandle,
@@ -1560,8 +2132,20 @@ return { consistent, persist };
             problems=problems,
         )
 
-    def export_png(self, handle: SessionHandle, out_path: Path, width: int = 1600) -> Path | None:
-        """Export active schematic page as a PNG image via `eda.sch_ManufactureData.getPngFile`."""
+    def export_png(
+        self,
+        handle: SessionHandle,
+        out_path: Path,
+        width: int = 1600,
+        *,
+        page_name: str | None = None,
+    ) -> Path | None:
+        """Export schematic page as a genuine PNG image via `eda.sch_ManufactureData.getPngFile`.
+
+        JLCEDA Pro v4.1.128 returns a raw PNG for single-page schematics and a ZIP archive
+        containing one PNG per page (`SCH_<sch>_<idx>-<page>_<date>.png`) for multi-page
+        schematics. This method transparently unpacks the matching page PNG when a ZIP is returned.
+        """
         try:
             raw = self.invoke_js(
                 handle.session_id,
@@ -1583,9 +2167,24 @@ return { ok: true, name: file.name || 'schematic.png', mime: file.type || 'image
             )
             if not isinstance(raw, dict) or not raw.get("ok") or not raw.get("b64"):
                 return None
+            payload = base64.b64decode(raw["b64"])
+            if payload[:4] == b"PK\x03\x04":
+                target_pg = (page_name or handle.identity.page_name or "").strip().lower()
+                with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+                    png_members = [n for n in zf.namelist() if n.lower().endswith(".png")]
+                    if not png_members:
+                        return None
+                    chosen = png_members[0]
+                    if target_pg:
+                        for member in png_members:
+                            ml = member.lower()
+                            if f"-{target_pg}_" in ml or f"-{target_pg}." in ml or f"_{target_pg}_" in ml:
+                                chosen = member
+                                break
+                    payload = zf.read(chosen)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(base64.b64decode(raw["b64"]))
+            out_path.write_bytes(payload)
             return out_path
-        except (EdaCliError, OSError, ValueError, TypeError) as exc:
-            logger.warning("Page %s could not be exported to %s: %s", handle.identity.page_name, out_path, exc)
+        except (EdaCliError, OSError, ValueError, TypeError, zipfile.BadZipFile) as exc:
+            logger.warning("Page %s could not be exported to %s: %s", page_name or handle.identity.page_name, out_path, exc)
             return None

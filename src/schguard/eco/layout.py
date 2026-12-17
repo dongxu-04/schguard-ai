@@ -9,6 +9,9 @@ from typing import Literal
 from schguard.core.ir import ComponentIR, SchematicIR
 from schguard.core.units import classify_rail, is_ground_net
 from schguard.eda import CanvasElement, EdaClient, PinGeometry, SessionHandle
+from schguard.log import get_logger
+
+logger = get_logger(__name__)
 
 Rect = tuple[float, float, float, float]
 NetFlagType = Literal["Power", "Ground", "AnalogGround", "ProtectGround"]
@@ -85,6 +88,9 @@ def extract_sheet_bounds_from_esch2(esch2_path: Path) -> tuple[Rect, list[Rect]]
         return sheet_bounds, [DEFAULT_TITLE_BLOCK]
 
     is_a3 = False
+    is_a2 = False
+    attr_width: float | None = None
+    attr_height: float | None = None
     try:
         for raw_line in esch2_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if "||" not in raw_line:
@@ -102,33 +108,62 @@ def extract_sheet_bounds_from_esch2(esch2_path: Path) -> tuple[Rect, list[Rect]]
                     is_a3 = True
                     sheet_bounds = (45.0, 40.0, 1620.0, 1140.0)
                 elif "A2" in title.upper():
+                    is_a2 = True
                     sheet_bounds = (45.0, 40.0, 2280.0, 1620.0)
+            elif rec_type == "ATTR":
+                body = json.loads(body_s)
+                akey = str(body.get("key") or "")
+                aval = body.get("value")
+                if akey in ("Width", "Height") and aval not in (None, ""):
+                    try:
+                        fval = float(aval)
+                    except (TypeError, ValueError):
+                        fval = -1.0
+                    if 400.0 <= fval <= 6000.0:
+                        if akey == "Width":
+                            attr_width = fval
+                        else:
+                            attr_height = fval
             elif rec_type == "TABLE":
                 body = json.loads(body_s)
                 sx = body.get("startX")
                 sy = body.get("startY")
                 rows = body.get("rowSizes") or []
                 cols = body.get("colSizes") or []
-                if sx is not None and sy is not None and rows and cols:
+                # Only accept world-space lower-right title tables (ignore symbol-local negative startY)
+                if sx is not None and sy is not None and rows and cols and float(sx) >= 300.0 and 40.0 <= float(sy) <= 350.0:
                     w = sum(float(c) for c in cols)
                     h = sum(float(r) for r in rows)
-                    # TABLE startY is top-left in Y-up canvas
-                    tb = (float(sx) - 25.0, max(0.0, float(sy) - h - 25.0), float(sx) + w + 20.0, float(sy) + 30.0)
-                    title_blocks.append(tb)
+                    if 300.0 <= w <= 950.0 and 60.0 <= h <= 350.0:
+                        tb_y0 = max(0.0, float(sy) - h - 25.0)
+                        tb_y1 = float(sy) + 30.0
+                        if tb_y1 > tb_y0:
+                            title_blocks.append((float(sx) - 25.0, tb_y0, float(sx) + w + 20.0, tb_y1))
             elif rec_type == "PART" and not title_blocks:
                 body = json.loads(body_s)
                 bb = body.get("BBOX")
                 if isinstance(bb, list) and len(bb) == 4:
                     x0, y0, x1, y1 = (float(v) for v in bb)
-                    bw, bh = abs(x1 - x0), abs(y1 - y0)
-                    # Large lower-right frame table BBOX (e.g. [459.5, 190.5, 1160.5, 7])
-                    if bw >= 450.0 and bh >= 120.0 and min(y0, y1) <= 40.0:
-                        title_blocks.append((min(x0, x1) - 25.0, 0.0, max(x0, x1) + 20.0, max(y0, y1) + 30.0))
-    except Exception:
-        pass
+                    lx, rx = min(x0, x1), max(x0, x1)
+                    by, ty = min(y0, y1), max(y0, y1)
+                    bw, bh = rx - lx, ty - by
+                    # Lower-right title block only (strictly exclude full-sheet outer drawing borders!)
+                    if 420.0 <= bw <= 950.0 and 100.0 <= bh <= 350.0 and lx >= 350.0 and by <= 40.0:
+                        title_blocks.append((lx - 25.0, 0.0, rx + 20.0, ty + 30.0))
+    except (OSError, ValueError, TypeError) as exc:
+        logger.debug("解析图框几何信息 %s 失败，将使用默认图框边界: %s", esch2_path, exc)
 
-    if not title_blocks:
-        if is_a3:
+    # Parametric sheet frame ATTRs (`Width` / `Height`) are authoritative over template META titles
+    # (e.g., JLCEDA Pro v4.1.128 newly created pages embed `Sheet-Symbol_A2` resized to 1170x825).
+    if attr_width is not None and attr_height is not None:
+        sheet_bounds = (45.0, 40.0, attr_width - 45.0, attr_height - 40.0)
+        if not title_blocks:
+            tb_w = min(735.0, attr_width * 0.65)
+            title_blocks.append((attr_width - tb_w, 0.0, attr_width + 10.0, 220.0))
+    elif not title_blocks:
+        if is_a2:
+            title_blocks.append((1550.0, 0.0, 2340.0, 220.0))
+        elif is_a3:
             title_blocks.append((920.0, 0.0, 1680.0, 220.0))
         else:
             title_blocks.append(DEFAULT_TITLE_BLOCK)

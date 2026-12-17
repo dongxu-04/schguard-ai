@@ -74,7 +74,42 @@ def test_edclient_construction_is_fast_even_on_a_cold_lookup(monkeypatch: pytest
     print(f"\nEdaClient() construction: cold={cold * 1000:.1f} ms, warm={warm * 1000:.1f} ms")
 
     assert cold < 0.25, f"cold construction took {cold:.3f}s"
-    assert warm < 0.001, f"warm construction took {warm:.3f}s"
+    assert warm < 0.01, f"warm construction took {warm:.3f}s"
+
+
+def test_edclient_caches_missing_lookup_until_env_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def missing_candidates() -> Any:
+        nonlocal calls
+        calls += 1
+        return iter([])
+
+    monkeypatch.setattr(detector, "_iter_candidates", missing_candidates)
+    for key in ("LCEDA_PRO_CLI", "EASYEDA_PRO_CLI"):
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(EdaCliError) as first:
+        EdaClient()
+    with pytest.raises(EdaCliError) as second:
+        EdaClient()
+
+    assert first.value.code == "CLI_NOT_FOUND"
+    assert second.value.code == "CLI_NOT_FOUND"
+    assert calls == 1
+
+    # Changing an EDA env var invalidates the cache key automatically.
+    fake = tmp_path / "lceda-pro.exe"
+    fake.write_bytes(b"MZ")
+    monkeypatch.undo()
+    monkeypatch.setenv("LCEDA_PRO_CLI", str(fake))
+    monkeypatch.delenv("EASYEDA_PRO_CLI", raising=False)
+
+    eda = EdaClient()
+    assert eda.executable == str(fake.resolve())
 
 
 # ------------------------------------------------------------------

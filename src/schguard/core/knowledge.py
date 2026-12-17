@@ -8,7 +8,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from schguard.log import get_logger
+
 from .ir import ComponentIR
+
+logger = get_logger(__name__)
 
 # Built-in curated verified regulator feedback reference voltages (Vref in Volts)
 # NOTE: Unknown chips NEVER fall back to blind guessing — they require a Datasheet Spec Card.
@@ -190,7 +194,8 @@ class ChipKnowledgeStore:
                 card = ChipSpecCard.model_validate_json(fp.read_text(encoding="utf-8"))
                 self.register_card(card)
                 loaded += 1
-            except Exception:
+            except (OSError, ValueError) as exc:
+                logger.warning("跳过无效的芯片规格卡缓存 %s: %s", fp, exc)
                 continue
         return loaded
 

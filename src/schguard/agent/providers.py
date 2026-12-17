@@ -633,7 +633,128 @@ class LlmClient:
             ),
             "",
         )
-        if "[STAGE_INTENT]" in last_user:
+        if "[STAGE_SYNTH_WISH_CLARIFY]" in last_user:
+            force_defaults = any(
+                "【收敛轮】" in str(m.get("content") or "")
+                for m in messages
+                if m.get("role") == "system"
+            )
+            has_answers = False
+            m_ans = re.search(
+                r"已确认的用户回答（必须遵守，禁止重复询问）：\s*(\[[\s\S]*?\])\s*已记录的默认假设",
+                last_user,
+            )
+            if m_ans:
+                try:
+                    has_answers = bool(json.loads(m_ans.group(1)))
+                except json.JSONDecodeError:
+                    has_answers = m_ans.group(1).strip() != "[]"
+            ready = bool(force_defaults or has_answers)
+            blocks = [
+                {
+                    "block_id": "usbc_in",
+                    "title": "[01] USB Type-C 5V Power Input",
+                    "kind": "usbc_power_in",
+                    "primary_lcsc": "C2765186",
+                    "part_query": "",
+                    "params": {
+                        "vbus_rail": "VBUS",
+                        "cc1_net": "USB_CC1",
+                        "cc2_net": "USB_CC2",
+                    },
+                    "pin_bindings": {},
+                    "extra_passives": [],
+                    "no_connect": [],
+                }
+            ]
+            selection = [
+                {
+                    "block_id": "usbc_in",
+                    "kind": "usbc_power_in",
+                    "primary_lcsc": "C2765186",
+                    "part_query": "",
+                    "mpn": "TYPE-C 16PIN 2MD(073)",
+                    "key_params": {"vbus_rail": "VBUS"},
+                    "reason": "推荐默认",
+                }
+            ]
+            if ready:
+                blocks.append(
+                    {
+                        "block_id": "ldo_3v3",
+                        "title": "[02] AMS1117-3.3 5V -> 3.3V LDO",
+                        "kind": "ldo_regulator",
+                        "primary_lcsc": "C6186",
+                        "part_query": "",
+                        "params": {
+                            "vin_rail": "VBUS",
+                            "vout_rail": "3V3",
+                            "vout_v": 3.3,
+                            "load_current_ma": 100,
+                        },
+                        "pin_bindings": {},
+                        "extra_passives": [],
+                        "no_connect": [],
+                    }
+                )
+                selection.append(
+                    {
+                        "block_id": "ldo_3v3",
+                        "kind": "ldo_regulator",
+                        "primary_lcsc": "C6186",
+                        "part_query": "",
+                        "mpn": "AMS1117-3.3",
+                        "key_params": {"vin_rail": "VBUS", "vout_rail": "3V3", "vout_v": 3.3},
+                        "reason": "推荐默认",
+                    }
+                )
+            payload = {
+                "understood": ["已理解：需要一块小型供电/控制板"],
+                "assumptions": (
+                    ["默认采用 USB Type-C 5V 输入", "默认使用 AMS1117-3.3 输出 3.3V"]
+                    if ready
+                    else ["暂按 USB Type-C 5V 输入假设，等待用户确认"]
+                ),
+                "draft_spec": {
+                    "project_name": "schguard_board",
+                    "description": "基于 USB Type-C 5V 与 AMS1117-3.3 LDO 的最小方案",
+                    "sheet_size": "A4",
+                    "multi_page_strategy": "auto",
+                    "power_rails": {"VBUS": 5.0, "3V3": 3.3},
+                    "ground_net": "GND",
+                    "prefer_basic_parts": True,
+                    "draw_zone_frames": True,
+                    "blocks": blocks,
+                },
+                "selection": selection,
+                "questions": []
+                if ready
+                else [
+                    {
+                        "id": "power.input",
+                        "header": "供电输入",
+                        "question": "板子准备从哪里取电？",
+                        "options": [
+                            {
+                                "label": "USB Type-C 5V",
+                                "value": "USB Type-C 5V",
+                                "impact": "最简单，适合 5V 小功率场景",
+                                "recommended": True,
+                            },
+                            {
+                                "label": "DC 12V 适配器",
+                                "value": "DC 12V",
+                                "impact": "需要 Buck 降压到逻辑电压",
+                                "recommended": False,
+                            },
+                        ],
+                        "allow_custom": True,
+                    }
+                ],
+                "ready": ready,
+            }
+            text = json.dumps(payload, ensure_ascii=False)
+        elif "[STAGE_INTENT]" in last_user:
             m_prompt = re.search(r'"""([\s\S]*?)"""', last_user)
             user_only = m_prompt.group(1) if m_prompt else last_user
             locks_c = sorted(set(re.findall(r"\b(R\d+|C\d+|U\d+|J\d+)\b", user_only))) if "锁定" in user_only else []
