@@ -1,0 +1,62 @@
+# Case 07 · 许愿式原理图合成示例：STM32F103C8T6 最小系统板
+
+本工程是由 `schguard synth` 从无坐标 `BoardSynthesisSpec`（`board_spec.json`）**从零自动合成**的 3 页 STM32F103C8T6 最小系统板案例，可直接在 **嘉立创 EDA 专业版（v4.1.118+）** 中打开编辑，也可用于复现：
+
+- 自然语言/无坐标 spec → 真实 LCSC 器件选型 → 网格对齐落图 → 自动连线与打标 → **5 重确定性质量闸门**（DRC/零重叠/全引脚拓扑同构/官方格式校验/R1–R6 体检）的完整闭环；
+- 合成器自动补齐所有器件具体值标签（如 `C5=100nF`、`C8/C9=22pF`、`U1=AMS1117-3.3`），并在交付前展示/确认选型。
+
+## 工程组成
+
+`board_spec.json` 共 6 个功能块、3 页图纸（A4 / 自动多页），最终合成 **25 颗器件、118 个物理引脚**：
+
+| 功能块 (`block_id`) | 类型 (`kind`) | 主器件 / 选型 | 关键电路内容 | 所在图页 |
+| :--- | :--- | :--- | :--- | :--- |
+| `usbc_in` | `usbc_power_in` | Type-C 16P `C2765186` | USB-C 5V 输入、CC1/CC2 5.1kΩ 下拉、VBUS 10uF 滤波 | P1 |
+| `ldo_3v3` | `ldo_regulator` | `AMS1117-3.3` `C6186` | 5V → 3.3V LDO 及输入/输出 10uF + 100nF 去耦 | P1 |
+| `mcu_core` | `mcu_core` | `STM32F103C8T6` `C8734` | 8MHz HSE 晶振 + 2×22pF、NRST RC、BOOT0/BOOT1 10kΩ 下拉、3V3 去耦、电源指示灯 | P2 |
+| `reset_btn` | `button_bank` | `TS-1187A-B-A-B` `C318884` | NRST → GND 复位按键 | P1 |
+| `swd_header` | `header_io` | 1x4P 2.54mm `C124378` | `3V3 / SWDIO / SWCLK / GND` 调试排针 | P1 |
+| `uart_header` | `header_io` | 1x4P 2.54mm `C124378` | `3V3 / UART_TX / UART_RX / GND` 串口排针 | P3 |
+
+主要电气网络：`VBUS`、`3V3`、`GND`、`NRST`、`BOOT0`、`BOOT1`、`OSC_IN`、`OSC_OUT`、`SWDIO`、`SWCLK`、`UART_TX`、`UART_RX`、`USB_CC1/2`、`MCU_CORE_LED_A`。
+
+## 文件说明
+
+| 路径 | 说明 |
+| :--- | :--- |
+| `board_spec.json` | 无坐标功能块规格（可直接供 `schguard synth --spec` 复现） |
+| `case07_stm32f103_minsys_synth.eprj3` | 已合成并通过 5 重闸门的标准 `.eprj3` 文件夹工程索引 |
+| `sch/Schematic1/P1.esch2` ~ `P3.esch2` | 3 页真实原理图源文件 |
+| `previews/schematic_P1.png` ~ `schematic_P3.png` | 每页高清 PNG 预览图 |
+| `previews/schematic_preview.md` | 自动生成的选型清单、预期网表、质量闸门与备注 |
+
+## 一键复现命令
+
+```bash
+# 1. 纯离线预检（零 EDA / 零网络）：可行性 + normalized_spec + selection_summary
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
+  --preflight-only --json
+
+# 2. 从零合成并通过 5 重闸门验真（输出到临时目录，不覆盖仓库示例）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
+  --output-dir .tmp_case07_stm32_min_sys --json
+
+# 3. 对已提交示例工程直接做静态体检（可选）
+schguard check examples/case07_stm32f103_minsys_synth --with-plan
+```
+
+## 预期验收结果
+
+- `status = COMMITTED`，共 3 页（P1/P2/P3）、25 颗器件、82 条预期连接；
+- 5 重质量闸门全部 `PASS`：
+  - `G1_DRC_GRID`：增量 DRC 0 错误、0 离格；
+  - `G2_OVERLAP`：多页器件零重叠、所有器件在图纸安全区内且模块图框完整包住器件；
+  - `G3_TOPOLOGY`：25 颗器件、118 个物理引脚与实读 JLCEDA 网表 **100% 同构**（0 虚连、0 短接、0 意外连接）；
+  - `G4_FORMAT`：3 页 `.esch2` 官方格式静态校验通过；
+  - `G5_SCHGUARD_AUDIT`：Critical/Error = 0，可自动收敛项由闭环 ECO 自愈处理；
+- `previews/schematic_preview.md` 中的器件值标签完整显示：`C5=100nF`、`C8/C9=22pF`、`C10/C11=100nF`、`U1=AMS1117-3.3` 等；
+- 合成输出包含每页 PNG 预览与 Markdown 网表预览，且不改变 `.eprj3` 工程摘要。
+
+预览图：[P1 电源/复位/SWD](previews/schematic_P1.png) · [P2 MCU 核心](previews/schematic_P2.png) · [P3 UART 接口](previews/schematic_P3.png)

@@ -1,0 +1,144 @@
+{
+  "project_name": "stm32f103c8t6_min_system",
+  "description": "STM32F103C8T6 minimal system: USB-C 5V input, AMS1117-3.3, 8MHz HSE crystal, NRST RC + button, BOOT0 pulldown, power LED, SWD + UART headers",
+  "sheet_size": "A4",
+  "multi_page_strategy": "auto",
+  "power_rails": {
+    "VBUS": 5.0,
+    "3V3": 3.3
+  },
+  "ground_net": "GND",
+  "prefer_basic_parts": true,
+  "draw_zone_frames": true,
+  "blocks": [
+    {
+      "block_id": "usbc_in",
+      "title": "[01] USB Type-C 5V Power Input",
+      "kind": "usbc_power_in",
+      "primary_lcsc": "C2765186",
+      "params": {
+        "vbus_rail": "VBUS",
+        "add_vbus_cap": true
+      }
+    },
+    {
+      "block_id": "ldo_3v3",
+      "title": "[02] AMS1117-3.3 5V -> 3.3V LDO",
+      "kind": "ldo_regulator",
+      "primary_lcsc": "C6186",
+      "params": {
+        "vin_rail": "VBUS",
+        "vout_rail": "3V3",
+        "vout_v": 3.3,
+        "load_current_ma": 250
+      }
+    },
+    {
+      "block_id": "mcu_core",
+      "title": "[03] STM32F103C8T6 MCU + 8MHz HSE",
+      "kind": "mcu_core",
+      "primary_lcsc": "C8734",
+      "params": {
+        "mcu_family": "STM32F103",
+        "vdd_rail": "3V3",
+        "reset_net": "NRST",
+        "boot_net": "BOOT0",
+        "uart_tx_net": "UART_TX",
+        "uart_rx_net": "UART_RX"
+      },
+      "pin_bindings": {
+        "7": "NRST",
+        "44": "BOOT0",
+        "5": "OSC_IN",
+        "6": "OSC_OUT",
+        "20": "BOOT1",
+        "34": "SWDIO",
+        "37": "SWCLK",
+        "30": "UART_TX",
+        "31": "UART_RX"
+      },
+      "extra_passives": [
+        {
+          "kind": "crystal",
+          "designator": "Y1",
+          "net_a": "OSC_IN",
+          "net_b": "OSC_OUT",
+          "ground_net": "GND",
+          "frequency_hz": 8000000,
+          "farads": 2.2e-11,
+          "footprint": "0603"
+        },
+        {
+          "kind": "decoupling_cap",
+          "net_a": "3V3",
+          "net_b": "GND",
+          "farads": 1e-7,
+          "footprint": "0603"
+        },
+        {
+          "kind": "decoupling_cap",
+          "net_a": "3V3",
+          "net_b": "GND",
+          "farads": 1e-7,
+          "footprint": "0603"
+        },
+        {
+          "kind": "pull_down",
+          "net_a": "BOOT1",
+          "net_b": "GND",
+          "ohms": 10000,
+          "footprint": "0603"
+        },
+        {
+          "kind": "led_indicator",
+          "designator": "D1",
+          "net_a": "3V3",
+          "net_b": "GND",
+          "led_color": "green",
+          "current_ma": 2,
+          "footprint": "0603"
+        }
+      ]
+    },
+    {
+      "block_id": "reset_btn",
+      "title": "[04] Reset Button (NRST -> GND)",
+      "kind": "button_bank",
+      "params": {
+        "buttons": [
+          {
+            "signal_net": "NRST"
+          }
+        ],
+        "add_pullup": false,
+        "add_debounce_cap": false
+      }
+    },
+    {
+      "block_id": "swd_header",
+      "title": "[05] SWD Header",
+      "kind": "header_io",
+      "params": {
+        "signals": [
+          "3V3",
+          "SWDIO",
+          "SWCLK",
+          "GND"
+        ]
+      }
+    },
+    {
+      "block_id": "uart_header",
+      "title": "[06] UART Header",
+      "kind": "header_io",
+      "params": {
+        "signals": [
+          "3V3",
+          "UART_TX",
+          "UART_RX",
+          "GND"
+        ]
+      }
+    }
+  ]
+}

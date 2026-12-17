@@ -90,7 +90,7 @@ schguard agent examples/case05_unknown_ic_datasheet \
 #    先将 bench/providers.example.yaml 复制为 bench/providers.local.yaml 并在 .env 中配置 API Key
 schguard bench --config bench/providers.local.yaml --include-datasheet-case --out docs/model-compatibility-report.md
 
-# 9. 运行实机端到端集成测试（覆盖全部 5 块真实 .eprj3 工程与实时窗口 --attach，需安装嘉立创 EDA 专业版 >= 4.1.118）
+# 9. 运行实机端到端集成测试（覆盖 examples/ 示例工程与实时窗口 --attach，需安装嘉立创 EDA 专业版 >= 4.1.118）
 pytest tests/integration -v --run-eda
 ```
 
@@ -136,6 +136,32 @@ schguard synth --attach --new-page P2_Power --spec power.json --json
   覆盖，`title` 作为可选副标题），并完全包住该模块所有器件。`extra_passives` 会在分区块内
   自动换行排布，放不下时以 `SYNTH_BLOCK_ZONE_OVERFLOW` fail-closed，绝不静默截断或越界。
 
+### 示例：STM32F103C8T6 最小系统板（`examples/case07_stm32f103_minsys_synth`）
+
+该案例由 6 个无坐标功能块 `BoardSynthesisSpec` 从零生成 3 页 A4 原理图（25 颗真实立创器件、82 条预期连接），覆盖 USB Type-C 5V 输入、AMS1117-3.3 LDO、STM32F103C8T6 + 8MHz HSE 最小系统、复位按键、SWD/UART 排针，并自动显示全部器件具体值（如 `C5=100nF`、`C8/C9=22pF`、`U1=AMS1117-3.3`），5 重质量闸门全部 `PASS`：
+
+```bash
+# 离线预检：查看归一化 spec 与规范 selection_summary（零 EDA / 零网络）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
+  --preflight-only --json
+
+# 从零合成并通过 5 重闸门（输出到临时目录，不覆盖仓库示例）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
+  --output-dir .tmp_case07_stm32_min_sys --json
+```
+
+| 图页 | 主要内容 |
+| :--- | :--- |
+| P1 | USB Type-C 5V 输入、AMS1117-3.3 LDO、复位按键、SWD 调试排针 |
+| P2 | STM32F103C8T6 MCU、8MHz HSE 晶振 + 2×22pF 负载电容、NRST RC、BOOT0/BOOT1 下拉、3.3V 去耦、电源 LED |
+| P3 | UART 串口排针（3V3 / TX / RX / GND） |
+
+- 案例说明：[examples/case07_stm32f103_minsys_synth/README.md](examples/case07_stm32f103_minsys_synth/README.md)
+- 预览图：[P1 电源/复位/SWD](examples/case07_stm32f103_minsys_synth/previews/schematic_P1.png) · [P2 MCU 核心](examples/case07_stm32f103_minsys_synth/previews/schematic_P2.png) · [P3 UART](examples/case07_stm32f103_minsys_synth/previews/schematic_P3.png)
+- 选型/网表预览：[schematic_preview.md](examples/case07_stm32f103_minsys_synth/previews/schematic_preview.md)
+
 ## 项目架构
 
 ```text
@@ -147,7 +173,7 @@ schguard-ai/
 │   ├── agent/        # 安全多厂商适配层、按需 Datasheet PDF 学习器与单会话 Agent 编排循环
 │   └── bench/        # 同版本同样例多厂商模型自动化兼容矩阵评测器
 ├── skills/schguard-ai/SKILL.md  # 跨宿主 Agent Skill（支持宿主免二次配 Key 直驱）
-├── examples/         # 5 个可复现 .eprj3 测试工程（含未知芯片读手册 PDF 专项 case05）
+├── examples/         # 可复现示例：case01–case06（审查/ECO/手册学习）+ case07（STM32F103C8T6 许愿式合成）
 ├── docs/             # 立项书、目标验收表与多模型兼容性实测报告
 └── tests/            # 离线单元测试与实机集成测试
 ```
@@ -161,7 +187,7 @@ schguard-ai/
 | EDA 深度接入与双屏障闭环 | 支持 `.eprj3` 多页无头打开、Source API 读写、双等待屏障与 `format validate` 校验 | 已验证（v4.1.126 实机闭环通过） |
 | 6 大电路/BOM 规则 + 手册知识卡 | 覆盖 R1–R6、L1 立创电气属性与 L3 按需读手册 PDF 抽取带引证 `ChipSpecCard` | 已验证（离线全覆盖 + 5 块真板全检出） |
 | 事务级可回滚 ECO 闭环 | 增量 DRC=0、多页重叠=0、锁定网表穿透 0 变更、异常/故障必回滚 SHA-256 100% 一致 | 已验证（`case01`–`case05` 实机全绿，含悬空脚拉线与故障原子回滚） |
-| ≥ 3 个可复现测试工程 | 提供 5 个标准 `.eprj3` 测试工程与 `--output-dir` 无损复现命令 | 已交付（`examples/case01`–`case05` 全部通过 `format validate` 0 ERROR） |
+| ≥ 3 个可复现测试工程 | 提供标准 `.eprj3` 测试工程与无损复现命令 | 已交付（`examples/case01`–`case06` 为审查/ECO/手册学习工程，`case07_stm32f103_minsys_synth` 为许愿式合成示例；均通过格式校验） |
 | 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | **证据对应 `cfb3132`，当前 HEAD 待复测**：同版本 `cfb3132` × 5 组 `.eprj3` 工程实测通过 **7 家独立真实厂商（35/35 全绿，含 `case05` 现场读 PDF）**，详见 [多模型兼容性实测报告](docs/model-compatibility-report.md)；`cfb3132` 之后的提交尚未重新运行该基准 |
 
 ## 开源协议
