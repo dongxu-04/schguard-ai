@@ -1,0 +1,35 @@
+{
+  "project_name": "incremental_power_module_3v3",
+  "description": "Incremental 3.3V power module page: USB-C 5V input with CC 5.1k pull-downs and AMS1117-3.3 LDO",
+  "sheet_size": "A4",
+  "power_rails": {
+    "VBUS": 5.0,
+    "3V3": 3.3
+  },
+  "ground_net": "GND",
+  "prefer_basic_parts": true,
+  "blocks": [
+    {
+      "block_id": "usbc_in",
+      "title": "[01] USB Type-C 5V Power Input",
+      "kind": "usbc_power_in",
+      "primary_lcsc": "C2765186",
+      "params": {
+        "vbus_rail": "VBUS",
+        "add_vbus_cap": true
+      }
+    },
+    {
+      "block_id": "ldo_3v3",
+      "title": "[02] AMS1117-3.3 5V -> 3.3V LDO",
+      "kind": "ldo_regulator",
+      "primary_lcsc": "C6186",
+      "params": {
+        "vin_rail": "VBUS",
+        "vout_rail": "3V3",
+        "vout_v": 3.3,
+        "load_current_ma": 250
+      }
+    }
+  ]
+}

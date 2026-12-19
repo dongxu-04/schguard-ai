@@ -2,7 +2,7 @@
 
 > **参赛话题**：`#嘉立创EDA AI生态热身赛`
 
-**SchGuard-AI** 是面向 **嘉立创EDA「AI驱动硬件开发—工具生态热身赛」· AI Agent 赛道** 的开源作品：一款深度接入嘉立创 EDA `.eprj3` 工程格式与 `lceda-pro` CLI Source API 的**原理图深度体检、按需芯片数据手册学习与事务级可回滚自动改版（ECO）AI Agent**。
+**SchGuard-AI** 是面向 **嘉立创EDA「AI驱动硬件开发—工具生态热身赛」· AI Agent 赛道** 的开源作品：一款深度接入嘉立创 EDA `.eprj3` 工程格式与 `lceda-pro` CLI Source API 的**原理图深度体检、按需芯片数据手册学习、事务级可回滚自动改版（ECO）与许愿式原理图合成（Synth v2）AI Agent**。
 
 ## 为什么做 SchGuard-AI？
 
@@ -20,7 +20,7 @@
 | 组件 | 要求 |
 | :--- | :--- |
 | Python | `>= 3.11` |
-| 嘉立创 EDA 专业版桌面端 | `>= 4.1.118`（支持 CLI Source API、`--headless`、双等待屏障与 `format validate`；实测环境 `4.1.126`） |
+| 嘉立创 EDA 专业版桌面端 | `>= 4.1.118`（支持 CLI Source API、`--headless`、双等待屏障与 `format validate`；实测环境 `4.1.126`–`4.1.128`） |
 | 操作系统 | Windows / macOS / Linux |
 
 ## 快速安装
@@ -142,18 +142,28 @@ schguard synth --attach --new-page "3.3V电源模块" --spec power.json --json
 
 ### 示例：STM32F103C8T6 最小系统板（`examples/case07_stm32f103_minsys_synth`）
 
-该案例由 6 个无坐标功能块 `BoardSynthesisSpec` 从零生成 3 页 A4 原理图（25 颗真实立创器件、82 条预期连接），覆盖 USB Type-C 5V 输入、AMS1117-3.3 LDO、STM32F103C8T6 + 8MHz HSE 最小系统、复位按键、SWD/UART 排针，并自动显示全部器件具体值（如 `C5=100nF`、`C8/C9=22pF`、`U1=AMS1117-3.3`），5 重质量闸门全部 `PASS`：
+该案例由 6 个无坐标功能块 `BoardSynthesisSpec` 从零生成 3 页 A4 原理图（25 颗真实立创器件、82 条预期连接 / 118 个物理引脚），覆盖 USB Type-C 5V 输入、AMS1117-3.3 LDO、STM32F103C8T6 + 8MHz HSE 最小系统、复位按键、SWD/UART 排针，并自动显示全部器件具体值（如 `C5=100nF`、`C8/C9=22pF`、`U1=AMS1117-3.3`），5 重质量闸门全部 `PASS`（其中 G5 直接复用 R1–R6 体检闭环）：
 
 ```bash
-# 离线预检：查看归一化 spec 与规范 selection_summary（零 EDA / 零网络）
+# 1. 坏需求离线拒答演示（24V 直进 AMS1117 -> 超压 + 5.17W 过热拒答 + 3 条替代方案，零 EDA / 零网络）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/specs/refusal_24v_ldo.json \
+  --preflight-only
+
+# 2. 离线预检：查看归一化 spec 与规范 selection_summary（零 EDA / 零网络）
 schguard synth \
   --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
   --preflight-only --json
 
-# 从零合成并通过 5 重闸门（输出到临时目录，不覆盖仓库示例）
+# 3. 从零合成并通过 5 重闸门（输出到临时目录，不覆盖仓库示例）
 schguard synth \
   --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
   --output-dir .tmp_case07_stm32_min_sys --json
+
+# 4. 增量补页示例规格离线预检（附着打开的 A4 工程可追加一页 3.3V 电源模块，已有 3 页 0 字节改动）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/specs/power_module_3v3.json \
+  --preflight-only
 ```
 
 | 图页（自动中文总结页名） | 主要内容 |
@@ -162,8 +172,12 @@ schguard synth \
 | `STM32F103主控最小系统` | STM32F103C8T6 MCU、8MHz HSE 晶振 + 2×22pF 负载电容、NRST RC、BOOT0/BOOT1 下拉、3.3V 去耦、电源 LED |
 | `UART串口接口` | UART 串口排针（3V3 / TX / RX / GND） |
 
+| 第 1 页 · USB-C 供电与 3.3V 稳压 | 第 2 页 · STM32F103 主控最小系统 |
+| :---: | :---: |
+| ![USB-C供电、3.3V稳压](examples/case07_stm32f103_minsys_synth/previews/schematic_USB-C供电、3.3V稳压.png) | ![STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) |
+
 - 案例说明：[examples/case07_stm32f103_minsys_synth/README.md](examples/case07_stm32f103_minsys_synth/README.md)
-- 预览图：[USB-C供电、3.3V稳压](examples/case07_stm32f103_minsys_synth/previews/schematic_USB-C供电、3.3V稳压.png) · [STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) · [UART串口接口](examples/case07_stm32f103_minsys_synth/previews/schematic_UART串口接口.png)
+- 全部预览图：[USB-C供电、3.3V稳压](examples/case07_stm32f103_minsys_synth/previews/schematic_USB-C供电、3.3V稳压.png) · [STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) · [UART串口接口](examples/case07_stm32f103_minsys_synth/previews/schematic_UART串口接口.png)
 - 选型/网表预览：[schematic_preview.md](examples/case07_stm32f103_minsys_synth/previews/schematic_preview.md)
 
 ## 项目架构
@@ -174,25 +188,29 @@ schguard-ai/
 │   ├── eda/          # lceda-pro CLI 跨平台探测、多页无头会话、Source API 与双等待屏障
 │   ├── core/         # .eprj3(含BBOX与L1电气属性)/Netlist 融合 IR、三级芯片知识库与 R1-R6 规则
 │   ├── eco/          # 异常必回滚快照、AABB 避障、悬空脚拉线、耐压功率防降级与四重质量闸门
+│   ├── synth/        # 许愿式合成（Synth v2）：无坐标 DSL、离线预检拒答、中文页名、落图布线与五重闸门
 │   ├── agent/        # 安全多厂商适配层、按需 Datasheet PDF 学习器与单会话 Agent 编排循环
 │   └── bench/        # 同版本同样例多厂商模型自动化兼容矩阵评测器
 ├── skills/schguard-ai/SKILL.md  # 跨宿主 Agent Skill（支持宿主免二次配 Key 直驱）
-├── examples/         # 可复现示例：case01–case06（审查/ECO/手册学习）+ case07（STM32F103C8T6 许愿式合成）
+├── examples/         # 可复现示例：case01–case06（审查/ECO/手册学习）+ case07（STM32F103 合成/拒答/增量规格）
 ├── docs/             # 立项书、目标验收表与多模型兼容性实测报告
 └── tests/            # 离线单元测试与实机集成测试
 ```
 
-## 目标验收表（开发中持续更新）
+## 目标验收表与现有限制
 
 详见 [docs/proposal.md](docs/proposal.md)。
 
 | 验收项 | 量化目标 | 状态 |
 | :--- | :--- | :--- |
-| EDA 深度接入与双屏障闭环 | 支持 `.eprj3` 多页无头打开、Source API 读写、双等待屏障与 `format validate` 校验 | 已验证（v4.1.126 实机闭环通过） |
-| 6 大电路/BOM 规则 + 手册知识卡 | 覆盖 R1–R6、L1 立创电气属性与 L3 按需读手册 PDF 抽取带引证 `ChipSpecCard` | 已验证（离线全覆盖 + 5 块真板全检出） |
+| EDA 深度接入与双屏障闭环 | 支持 `.eprj3` 多页无头打开、实时窗口 `--attach`、Source API 读写、双等待屏障与 `format validate` 校验 | 已验证（`v4.1.126`–`4.1.128` 实机闭环通过） |
+| 6 大电路/BOM 规则 + 手册知识卡 | 覆盖 R1–R6、L1 立创电气属性与 L3 按需读手册 PDF 抽取带引证 `ChipSpecCard` | 已验证（离线全覆盖 + 真实工程全检出） |
 | 事务级可回滚 ECO 闭环 | 增量 DRC=0、多页重叠=0、锁定网表穿透 0 变更、异常/故障必回滚 SHA-256 100% 一致 | 已验证（`case01`–`case05` 实机全绿，含悬空脚拉线与故障原子回滚） |
-| ≥ 3 个可复现测试工程 | 提供标准 `.eprj3` 测试工程与无损复现命令 | 已交付（`examples/case01`–`case06` 为审查/ECO/手册学习工程，`case07_stm32f103_minsys_synth` 为许愿式合成示例；均通过格式校验） |
+| 许愿式原理图合成与增量改版（Synth v2） | 坏需求离线拒答、无坐标多页合成、中文内容页名、5 重闸门（G5 直接复用 R1–R6 体检）及精准增量补页 | 已验证（`case07` 3 页 25 器件全绿 + 增量补页原 3 页 0 字节改动） |
+| ≥ 3 个可复现测试工程 | 提供标准 `.eprj3` 测试工程与无损复现命令 | 已交付（`examples/case01`–`case06` 为审查/ECO/手册学习，`case07` 含从零合成、24V 拒答与增量补页规格；均通过格式校验） |
 | 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | **证据对应 `cfb3132`，当前 HEAD 待复测**：同版本 `cfb3132` × 5 组 `.eprj3` 工程实测通过 **7 家独立真实厂商（35/35 全绿，含 `case05` 现场读 PDF）**，详见 [多模型兼容性实测报告](docs/model-compatibility-report.md)；`cfb3132` 之后的提交尚未重新运行该基准 |
+
+> **现有限制**：图页模板包目前仅提供 **A4**（A3 缺模板会以 `SYNTH_PAGE_SIZE_MISMATCH` 拒绝，绝不静默降级为默认 A2）；当前聚焦**原理图层**，PCB 自动布线暂未实现。
 
 ## 开源协议
 

@@ -26,6 +26,8 @@
 | 路径 | 说明 |
 | :--- | :--- |
 | `board_spec.json` | 无坐标功能块规格（可直接供 `schguard synth --spec` 复现） |
+| `specs/refusal_24v_ldo.json` | 坏需求离线拒答示例规格（24V 工业输入直进 AMS1117-3.3 → 超压 + 5.17W 过热拒答） |
+| `specs/power_module_3v3.json` | 增量补页示例规格（USB-C 5V 输入 + AMS1117-3.3 电源模块，可附加至已打开的 A4 工程新图页） |
 | `case07_stm32f103_minsys_synth.eprj3` | 已合成并通过 5 重闸门的标准 `.eprj3` 文件夹工程索引 |
 | `sch/Schematic1/USB-C供电、3.3V稳压.esch2` | 第 1 页原理图源文件（USB-C 输入、LDO、复位、SWD） |
 | `sch/Schematic1/STM32F103主控最小系统.esch2` | 第 2 页原理图源文件（STM32F103C8T6 最小系统） |
@@ -48,6 +50,16 @@ schguard synth \
 
 # 3. 对已提交示例工程直接做静态体检（可选）
 schguard check examples/case07_stm32f103_minsys_synth --with-plan
+
+# 4. 坏需求结构化拒答演示（零 EDA / 零网络：返回 REFUSED + PART_OVERVOLTAGE + LDO_THERMAL_RISK 5.17W）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/specs/refusal_24v_ldo.json \
+  --preflight-only
+
+# 5. 增量补页规格离线预检（附着到已打开的 A4 工程可追加一页 3.3V 电源模块，已有图页 0 字节改动）
+schguard synth \
+  --spec examples/case07_stm32f103_minsys_synth/specs/power_module_3v3.json \
+  --preflight-only
 ```
 
 ## 预期验收结果

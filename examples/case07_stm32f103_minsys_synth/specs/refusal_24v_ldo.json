@@ -1,0 +1,37 @@
+{
+  "project_name": "refusal_demo_24v_ldo",
+  "description": "Deliberately infeasible wish: 24V industrial input straight into an AMS1117-3.3 LDO",
+  "sheet_size": "A4",
+  "power_rails": {
+    "VIN": 24.0,
+    "3V3": 3.3
+  },
+  "ground_net": "GND",
+  "prefer_basic_parts": true,
+  "blocks": [
+    {
+      "block_id": "ldo_3v3",
+      "title": "[01] AMS1117-3.3 24V -> 3.3V LDO",
+      "kind": "ldo_regulator",
+      "primary_lcsc": "C6186",
+      "params": {
+        "vin_rail": "VIN",
+        "vout_rail": "3V3",
+        "vout_v": 3.3,
+        "load_current_ma": 250
+      }
+    },
+    {
+      "block_id": "mcu_core",
+      "title": "[02] STM32F103C8T6 MCU",
+      "kind": "mcu_core",
+      "primary_lcsc": "C8734",
+      "params": {
+        "mcu_family": "STM32F103",
+        "vdd_rail": "3V3",
+        "reset_net": "NRST",
+        "boot_net": "BOOT0"
+      }
+    }
+  ]
+}
