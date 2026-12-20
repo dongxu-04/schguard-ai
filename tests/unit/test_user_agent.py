@@ -10,7 +10,7 @@ import schguard
 from schguard.core import datasheet_fetch
 from schguard.core.datasheet_fetch import DEFAULT_HTTP_HEADERS, _user_agent
 
-PROJECT_URL = "(+https://github.com/dongxuw40-alt/schguard-ai)"
+PROJECT_URL = "(+https://github.com/dongxu-04/schguard-ai)"
 
 
 def test_the_user_agent_names_the_installed_version() -> None:

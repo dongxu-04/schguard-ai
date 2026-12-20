@@ -26,7 +26,7 @@
 ## 快速安装
 
 ```bash
-git clone https://github.com/dongxuw40-alt/schguard-ai.git
+git clone https://github.com/dongxu-04/schguard-ai.git
 cd schguard-ai
 python -m venv .venv
 # Windows PowerShell:

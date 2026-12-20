@@ -35,7 +35,7 @@ def _user_agent() -> str:
         installed = installed_version("schguard-ai")
     except PackageNotFoundError:
         installed = __version__
-    return f"SchGuard-AI/{installed} (+https://github.com/dongxuw40-alt/schguard-ai)"
+    return f"SchGuard-AI/{installed} (+https://github.com/dongxu-04/schguard-ai)"
 
 
 DEFAULT_HTTP_HEADERS: dict[str, str] = {
