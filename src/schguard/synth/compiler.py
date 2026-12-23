@@ -51,17 +51,32 @@ from .spec import (
 )
 
 _OUTPUT_MARKER = ".schguard_output"
-_TEMPLATE_DIR = Path(__file__).resolve().parent / "templates" / "minimal_board"
+_TEMPLATE_ROOT = Path(__file__).resolve().parent / "templates"
+_TEMPLATE_DIRS: dict[str, Path] = {
+    "A4": _TEMPLATE_ROOT / "minimal_board",
+    "A3": _TEMPLATE_ROOT / "minimal_board_a3",
+}
 
 
-def get_minimal_board_template() -> Path:
-    """Locate the packaged blank `.eprj3` skeleton project."""
-    if _TEMPLATE_DIR.is_dir():
-        return _TEMPLATE_DIR
-    repo_fallback = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "minimal_board"
-    if repo_fallback.is_dir():
-        return repo_fallback
-    raise EdaCliError("未找到空白 .eprj3 模板工程 (minimal_board)。", code="SYNTH_TEMPLATE_MISSING")
+def get_minimal_board_template(sheet_size: str = "A4") -> Path:
+    """Locate the packaged blank `.eprj3` skeleton project for the requested sheet size."""
+    want = (sheet_size or "A4").strip().upper()
+    if want not in _TEMPLATE_DIRS:
+        raise EdaCliError(
+            f"不支持的图纸尺寸 {sheet_size!r}（仅支持 {sorted(_TEMPLATE_DIRS)}）。",
+            code="SYNTH_TEMPLATE_MISSING",
+        )
+    template_dir = _TEMPLATE_DIRS[want]
+    if template_dir.is_dir():
+        return template_dir
+    if want == "A4":
+        repo_fallback = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "minimal_board"
+        if repo_fallback.is_dir():
+            return repo_fallback
+    raise EdaCliError(
+        f"未找到空白 .eprj3 模板工程 (minimal_board / {want})。",
+        code="SYNTH_TEMPLATE_MISSING",
+    )
 
 
 def _safe_project_slug(name: str) -> str:
@@ -69,7 +84,12 @@ def _safe_project_slug(name: str) -> str:
     return cleaned.strip("_-") or "schguard_board"
 
 
-def prepare_blank_project(output_dir: Path, project_name: str) -> Path:
+def prepare_blank_project(
+    output_dir: Path,
+    project_name: str,
+    *,
+    sheet_size: str = "A4",
+) -> Path:
     """Clone the packaged blank `.eprj3` skeleton into a safe new/owned `output_dir`."""
     dst = output_dir.resolve()
     if dst.exists():
@@ -85,12 +105,13 @@ def prepare_blank_project(output_dir: Path, project_name: str) -> Path:
         if has_content:
             shutil.rmtree(dst)
 
-    tpl = get_minimal_board_template()
+    tpl = get_minimal_board_template(sheet_size)
     shutil.copytree(tpl, dst, dirs_exist_ok=True)
     slug = _safe_project_slug(project_name)
-    old_idx = dst / "minimal_board.eprj3"
+    existing_indexes = sorted(dst.glob("*.eprj3"))
+    old_idx = existing_indexes[0] if existing_indexes else None
     new_idx = dst / f"{slug}.eprj3"
-    if old_idx.is_file() and old_idx != new_idx:
+    if old_idx is not None and old_idx != new_idx:
         old_idx.rename(new_idx)
     (dst / _OUTPUT_MARKER).write_text("synthesized_by_schguard\n", encoding="utf-8")
     return resolve_project_index(dst)
@@ -259,6 +280,34 @@ def find_label_component_collisions(
     return collisions
 
 
+def find_netflag_collisions(
+    elements_by_page: dict[str, list[CanvasElement]],
+    *,
+    min_dist: float = 20.0,
+) -> list[str]:
+    """Return same-page NetFlag pairs whose anchors overlap or sit too close (readability lint)."""
+    collisions: list[str] = []
+    for page_name, elements in sorted(elements_by_page.items()):
+        flags: list[tuple[float, float, str]] = []
+        for el in elements:
+            is_flag = "netflag" in (el.type or "").lower() or "netflag" in str(
+                el.raw.get("type") or ""
+            ).lower()
+            if not is_flag or el.x is None or el.y is None:
+                continue
+            flags.append((float(el.x), float(el.y), str(el.net or el.text or "?")))
+        for i in range(len(flags)):
+            ax, ay, anet = flags[i]
+            for j in range(i + 1, len(flags)):
+                bx, by, bnet = flags[j]
+                if abs(ax - bx) < 25.0 and abs(ay - by) < min_dist:
+                    collisions.append(
+                        f"{page_name}: 电源/地符号 {anet}@({ax:g},{ay:g}) 与 "
+                        f"{bnet}@({bx:g},{by:g}) 重叠/距离过近"
+                    )
+    return collisions
+
+
 def compute_direct_wire_ratio(graph: IntendedCircuitGraph) -> float:
     """Fraction of intended pins realized by direct pin-to-pin wires (0.0–1.0)."""
     total = len(graph.bindings)
@@ -303,6 +352,10 @@ def apply_synthesized_display_labels(
             and (bbox[2] - bbox[0]) <= 60.0
             and (bbox[3] - bbox[1]) <= 100.0
         )
+        force_position = comp.category in {"led", "crystal"} and bbox is not None
+        if force_position and bbox is not None:
+            fallback_x = float(bbox[0])
+            fallback_y = float(bbox[1]) - 14.0
         entries_by_page.setdefault(comp.page_name or "P1", []).append(
             {
                 "primitiveId": comp.primitive_id,
@@ -311,6 +364,7 @@ def apply_synthesized_display_labels(
                 "compact": compact,
                 "fallbackX": fallback_x,
                 "fallbackY": fallback_y,
+                "forcePosition": force_position,
             }
         )
     if not entries_by_page:
@@ -339,6 +393,7 @@ def validate_layout_gate2(
     zone_frames: Sequence[dict[str, object]],
     pages_used: Sequence[str],
     proj_dir: Path,
+    block_geometry_boxes: dict[str, list[tuple[float, float, float, float]]] | None = None,
 ) -> list[str]:
     """Gate 2 layout assertions: sheet bounds, page template sizes, and module frame enclosure."""
     issues: list[str] = []
@@ -357,6 +412,28 @@ def validate_layout_gate2(
                 f"{comp.page_name}: 器件 {comp.designator} bbox {comp.bbox} 超出 {spec.sheet_size} "
                 f"图纸安全区 {bounds}"
             )
+    if block_geometry_boxes:
+        frame_by_block: dict[str, tuple[float, float, float, float]] = {}
+        for frame_obj in zone_frames:
+            raw_rect = frame_obj.get("rect")
+            if isinstance(raw_rect, tuple) and len(raw_rect) == 4:
+                bid = str(frame_obj.get("block_id") or "")
+                if bid:
+                    frame_by_block[bid] = tuple(float(v) for v in raw_rect)  # type: ignore[assignment]
+        for block_id, geo_boxes in sorted(block_geometry_boxes.items()):
+            geo_frame = frame_by_block.get(block_id)
+            for geo_box in geo_boxes:
+                gx0, gy0, gx1, gy1 = geo_box
+                if gx0 < sx0 - 1.0 or gy0 < sy0 - 1.0 or gx1 > sx1 + 1.0 or gy1 > sy1 + 1.0:
+                    issues.append(
+                        f"模块 {block_id} 的走线/标签/符号包络 {geo_box} 超出 {spec.sheet_size} 图纸安全区 {bounds}"
+                    )
+                if geo_frame is not None:
+                    gfx0, gfy0, gfx1, gfy1 = geo_frame
+                    if gx0 < gfx0 - 0.5 or gy0 < gfy0 - 0.5 or gx1 > gfx1 + 0.5 or gy1 > gfy1 + 0.5:
+                        issues.append(
+                            f"模块 {block_id} 的走线/标签/符号包络 {geo_box} 超出模块图框 {geo_frame}"
+                        )
     if spec.draw_zone_frames:
         frames_by_key: dict[tuple[str, str], tuple[float, float, float, float]] = {}
         for frame in zone_frames:
@@ -438,7 +515,9 @@ def synthesize_board(
     if mode == "from_scratch":
         if output_dir is None:
             raise ValueError("from_scratch synthesis requires `output_dir`")
-        idx_path = prepare_blank_project(output_dir, spec.project_name)
+        idx_path = prepare_blank_project(
+            output_dir, spec.project_name, sheet_size=spec.sheet_size
+        )
         proj_dir = idx_path.parent
     else:
         if existing_handle is not None:
@@ -539,6 +618,16 @@ def synthesize_board(
                 validate_page_sheet_sizes(proj_dir, needed_pages, spec.sheet_size)
                 if needed_pages:
                     notes.append("已按页面内容自动命名图页: " + " / ".join(needed_pages))
+            elif mode == "attach_incremental" and new_page_name and owns_session:
+                # The EDA page-creation API always injects its default Sheet-Symbol_A2 template;
+                # clone the project's verified A4/A3 template page offline before opening so the
+                # new incremental page matches spec.sheet_size and passes the strict size gate.
+                attach_page = sanitize_page_name(new_page_name)
+                seed_sheet_pages(
+                    proj_dir, sheet_size=spec.sheet_size, page_names=[attach_page]
+                )
+                seeded_pages.add(attach_page)
+                validate_page_sheet_sizes(proj_dir, [attach_page], spec.sheet_size)
 
             session_ctx = (
                 eda.session(idx_path, headless=headless)
@@ -570,8 +659,12 @@ def synthesize_board(
                     if needed_pages:
                         target_initial_page = needed_pages[0]
                 elif new_page_name:
-                    created_pg = eda.create_schematic_page(handle, page_name=new_page_name)
-                    target_initial_page = created_pg.page_name
+                    attach_page = sanitize_page_name(new_page_name)
+                    if attach_page in seeded_pages:
+                        target_initial_page = attach_page
+                    else:
+                        created_pg = eda.create_schematic_page(handle, page_name=new_page_name)
+                        target_initial_page = created_pg.page_name
 
                 def _create_page(req_name: str) -> str:
                     if mode == "from_scratch":
@@ -724,24 +817,35 @@ def synthesize_board(
                     zone_frames=ctx.zone_frames,
                     pages_used=pages_used,
                     proj_dir=proj_dir,
+                    block_geometry_boxes=ctx.block_geometry_boxes,
                 )
                 layout_ok = not layout_issues
                 if layout_issues:
                     notes.append(f"布局/图框校验失败 {len(layout_issues)} 项")
                     notes.extend(layout_issues[:5])
-                g2_ok = overlaps_ok and layout_ok
                 label_collisions: list[str] = []
+                flag_collisions: list[str] = []
                 try:
                     canvas_after: dict[str, list[CanvasElement]] = {
                         pg_name: eda.get_elements_in_region(handle, page_name=pg_name)
                         for pg_name in pages_used
                     }
                     label_collisions = find_label_component_collisions(canvas_after, graph)
+                    flag_collisions = find_netflag_collisions(canvas_after)
                 except EdaCliError as exc:
                     notes.append(f"网络标签遮挡检查跳过: {exc}")
                 if label_collisions:
-                    notes.append(f"网络标签遮挡警告 {len(label_collisions)} 处（不影响电气连通性）")
+                    notes.append(f"网络标签遮挡 {len(label_collisions)} 处")
                     notes.extend(label_collisions[:5])
+                if flag_collisions:
+                    notes.append(f"电源/地符号重叠 {len(flag_collisions)} 处")
+                    notes.extend(flag_collisions[:5])
+                g2_ok = (
+                    overlaps_ok
+                    and layout_ok
+                    and len(label_collisions) == 0
+                    and len(flag_collisions) == 0
+                )
                 gates.append(
                     SynthesisGateResult(
                         gate_id="G2_OVERLAP",
@@ -751,6 +855,7 @@ def synthesize_board(
                             f"组件重叠数: {ov_before.overlap_count} -> {ov_after.overlap_count}"
                             f"；布局/图框校验: {'OK' if layout_ok else '; '.join(layout_issues[:3])}"
                             f"；网络标签遮挡: {len(label_collisions)} 处"
+                            f"；电源/地符号重叠: {len(flag_collisions)} 处"
                         ),
                     )
                 )

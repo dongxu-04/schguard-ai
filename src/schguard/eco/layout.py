@@ -106,7 +106,7 @@ def extract_sheet_bounds_from_esch2(esch2_path: Path) -> tuple[Rect, list[Rect]]
                 title = str(body.get("title") or "")
                 if "A3" in title.upper():
                     is_a3 = True
-                    sheet_bounds = (45.0, 40.0, 1620.0, 1140.0)
+                    sheet_bounds = (45.0, 40.0, 1610.0, 1130.0)
                 elif "A2" in title.upper():
                     is_a2 = True
                     sheet_bounds = (45.0, 40.0, 2280.0, 1620.0)
@@ -164,7 +164,7 @@ def extract_sheet_bounds_from_esch2(esch2_path: Path) -> tuple[Rect, list[Rect]]
         if is_a2:
             title_blocks.append((1550.0, 0.0, 2340.0, 220.0))
         elif is_a3:
-            title_blocks.append((920.0, 0.0, 1680.0, 220.0))
+            title_blocks.append((919.5, 0.0, 1665.5, 220.5))
         else:
             title_blocks.append(DEFAULT_TITLE_BLOCK)
     return sheet_bounds, title_blocks

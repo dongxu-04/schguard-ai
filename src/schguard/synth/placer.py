@@ -99,23 +99,49 @@ def are_pins_grid_aligned(
     )
 
 
-def resolve_device_display_value(device: DeviceRecord) -> str:
+_CRYSTAL_FREQUENCY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(MHz|kHz)", re.IGNORECASE)
+
+
+def _normalize_crystal_frequency_text(text: str) -> str:
+    """Collapse verbose catalog crystal descriptions (e.g. ``8Mhz/20PF/...``) to ``8MHz``."""
+    match = _CRYSTAL_FREQUENCY_RE.search(text)
+    if match is None:
+        return text
+    value = float(match.group(1))
+    value_txt = f"{value:g}"
+    unit = "MHz" if match.group(2).lower() == "mhz" else "kHz"
+    return f"{value_txt}{unit}"
+
+
+def resolve_device_display_value(device: DeviceRecord, *, category: str = "") -> str:
     """Choose the concrete label text displayed next to a placed component.
 
     Preference order: the library's human-readable electrical value (``100nF``, ``22pF``,
     ``10kΩ``), then the manufacturer part number, then the cleaned library device name.
-    Formula strings (``={Value}``) are never returned verbatim.
+    Formula strings (``={Value}``) are never returned verbatim. Verbose slash-delimited
+    crystal descriptions are normalized to a concise frequency label such as ``8MHz``.
     """
     value = (device.value or "").strip()
     if value and not value.startswith("="):
-        return value
-    mpn = (device.mpn or "").strip()
-    if mpn and not mpn.startswith("="):
-        return mpn
-    name = (device.name or "").strip()
-    if name.startswith("="):
-        return ""
-    return re.sub(r"_C\d+$", "", name)
+        text = value
+    else:
+        mpn = (device.mpn or "").strip()
+        if mpn and not mpn.startswith("="):
+            text = mpn
+        else:
+            name = (device.name or "").strip()
+            if name.startswith("="):
+                return ""
+            text = re.sub(r"_C\d+$", "", name)
+
+    is_crystal_category = category.strip().lower() == "crystal"
+    looks_like_verbose_crystal = (
+        "/" in text and len(text) > 18 and _CRYSTAL_FREQUENCY_RE.search(text) is not None
+    )
+    if is_crystal_category or looks_like_verbose_crystal:
+        if _CRYSTAL_FREQUENCY_RE.search(text) is not None:
+            return _normalize_crystal_frequency_text(text)
+    return text
 
 
 def place_component_grid_aligned(
@@ -215,7 +241,7 @@ def place_component_grid_aligned(
         lcsc_id=device.lcsc_id,
         mpn=device.mpn or device.name,
         name=device.name,
-        display_value=resolve_device_display_value(device),
+        display_value=resolve_device_display_value(device, category=category),
         role=role,
         block_id=block_id,
         page_name=page_name or handle.identity.page_name,
@@ -317,7 +343,7 @@ class ZoneShelfPacker:
 
     def _default_bounds_for_size(self) -> tuple[Rect, list[Rect]]:
         if self.sheet_size == "A3":
-            return (45.0, 40.0, 1620.0, 1140.0), [(920.0, 0.0, 1680.0, 220.0)]
+            return (45.0, 40.0, 1610.0, 1130.0), [(919.5, 0.0, 1665.5, 220.5)]
         return DEFAULT_SHEET_BOUNDS, [DEFAULT_TITLE_BLOCK]
 
     def max_zone_size(self) -> tuple[float, float]:

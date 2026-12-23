@@ -29,6 +29,7 @@ from schguard.core.units import (
 from schguard.eco.bom_matcher import (
     FOOTPRINT_POWER_W,
     VERIFIED_BASIC_RESISTORS,
+    is_candidate_non_degrading,
     resolve_basic_part,
 )
 from schguard.eda import DeviceRecord, EdaClient, EdaCliError, SessionHandle
@@ -55,6 +56,16 @@ DEFAULT_HIGH_VIN_BUCK_LCSC = "C2866787"        # LMR33630ADDA, 3.8V-36V, Vref=1.
 
 # Verified common SMD power inductor fallback (4.7uH 3A shielded)
 DEFAULT_BUCK_INDUCTOR_LCSC = "C408412"
+
+# Live-verified 0603 Basic Part LEDs (queried via local lceda-pro):
+# - red:   KT-0603R (C2286) Basic Part, 0603
+# - white: KT-0603W (C2290) Basic Part, 0603
+# No green/blue/yellow 0603 LED is a JLCPCB Basic Part in the local library, so those colors
+# intentionally fall back to a live color-specific catalog search instead of mislabeling red.
+DEFAULT_LED_LCSC_BY_COLOR: dict[str, str] = {
+    "red": "C2286",
+    "white": "C2290",
+}
 
 # Common 0603 red LED (Basic Part fallback; runtime falls back to live search)
 DEFAULT_LED_LCSC = "C2286"
@@ -295,13 +306,25 @@ class CatalogResolver:
         preferred_lcsc: str = "",
     ) -> DeviceRecord:
         """Resolve a common 2-pin LED; never guesses polarity (callers must read real pin names)."""
-        dev = self._try_lcsc(preferred_lcsc) or self._try_lcsc(DEFAULT_LED_LCSC)
+        del forward_v  # kept for callers/signature compatibility; Vf is sourced from the real device card
+        dev = self._try_lcsc(preferred_lcsc)
         if dev is not None:
             return dev
-        color_txt = {"red": "红色", "green": "绿色", "blue": "蓝色", "yellow": "黄色"}.get(
-            (color or "").strip().lower(), color or "红色"
-        )
-        return self.search_best_device(f"{color_txt} LED {footprint} 贴片")
+        norm_color = (color or "red").strip().lower() or "red"
+        fp_raw = (footprint or "0603").strip() or "0603"
+        fp = fp_raw.lower()
+        if fp == "0603" and norm_color in DEFAULT_LED_LCSC_BY_COLOR:
+            dev = self._try_lcsc(DEFAULT_LED_LCSC_BY_COLOR[norm_color])
+            if dev is not None:
+                return dev
+        color_txt = {
+            "red": "红色",
+            "green": "绿色",
+            "blue": "蓝色",
+            "yellow": "黄色",
+            "white": "白色",
+        }.get(norm_color, color.strip() or "红色")
+        return self.search_best_device(f"{color_txt} LED {fp_raw} 贴片")
 
     def resolve_crystal(
         self,
@@ -456,19 +479,59 @@ class CatalogResolver:
         else:
             q = f"{farads * 1e9:g}nF {int(max(16, min_v))}V {footprint} X7R"
         self.notes.append(f"未在基础库命中 {q}，降级为立创系统库检索。")
-        dev = self.search_best_device(q)
-        actual_farads = parse_capacitance_farads(dev.value) or parse_capacitance_farads(dev.description)
-        if (
-            not _looks_like_capacitor(dev)
-            or actual_farads is None
-            or abs(actual_farads - farads) / max(farads, 1e-15) > 0.30
-        ):
+        # Rank live search candidates and validate every safety floor (real capacitor value,
+        # >=1.5x voltage headroom, X5R+ dielectric, tolerance) instead of trusting the single
+        # top-scored summary hit, which can be a mislabeled/junk catalog entry on a score tie.
+        fallback_fp = fp_chain[-1] if farads >= 1e-6 else footprint
+        groups = self.eda.batch_search_devices(self.handle, [{"wd": q, "limit": 16}])
+        raw_candidates = groups.get(q, [])
+        ordered = sorted(
+            raw_candidates, key=lambda c: score_search_candidate(c, q), reverse=True
+        )
+        picked: DeviceRecord | None = None
+        first_hit = ""
+        checked = 0
+        bad_hints = ("RELAY", "继电器", "RESISTOR", "电阻", "DIODE", "二极管", "INDUCTOR", "电感")
+        for cand in ordered:
+            cid = normalize_lcsc_id(cand.lcsc_id)
+            if not cid:
+                continue
+            hay = f"{cand.mpn} {cand.name} {cand.description} {cand.value}".upper()
+            if any(bad in hay for bad in bad_hints):
+                continue
+            if checked >= 10:
+                break
+            checked += 1
+            try:
+                full = self.get_by_lcsc(cid)
+            except EdaCliError:
+                if not first_hit:
+                    first_hit = f"{cid} {cand.name}"
+                continue
+            if is_candidate_non_degrading(
+                full,
+                category="capacitor",
+                footprint=fallback_fp,
+                target_farads=farads,
+                max_tolerance_pct=20.0,
+                min_voltage_v=min_v,
+                min_dielectric_rank=min_diel,
+                require_basic=False,
+            ):
+                picked = full
+                break
+            if not first_hit:
+                first_hit = f"{full.lcsc_id} {full.name}"
+        if picked is None:
             raise EdaCliError(
-                f"电容检索 {q!r} 未返回匹配的真实电容（命中 {dev.lcsc_id} {dev.name}），"
-                "已拒绝使用以免误装非电容或错误容值元件。",
+                f"电容检索 {q!r} 未返回匹配的真实电容（首选命中 {first_hit or '无候选'}），"
+                "已拒绝使用以免误装非电容、降额或错误容值元件。",
                 code="SYNTH_PASSIVE_MISMATCH",
             )
-        return dev
+        if normalize_lcsc_id(picked.lcsc_id):
+            self._by_lcsc[picked.lcsc_id.upper()] = picked
+        self._by_query[q.upper()] = picked
+        return picked
 
     def resolve_chip_spec(
         self,

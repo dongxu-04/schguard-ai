@@ -140,6 +140,37 @@ def _block_tag(block: FunctionalBlockSpec) -> str:
     return block.display_title
 
 
+def _compact_page_labels(blocks: Sequence[FunctionalBlockSpec]) -> list[str]:
+    """Compress multi-block pages into category labels that cover every block on the page."""
+    power_kinds = {
+        BlockKind.USBC_POWER_IN,
+        BlockKind.LDO_REGULATOR,
+        BlockKind.BUCK_REGULATOR,
+    }
+    labels: list[str] = []
+    seen: set[str] = set()
+    for block in blocks:
+        kind = block.kind
+        if kind in power_kinds:
+            key, label = "power", "电源稳压"
+        elif kind == BlockKind.BUTTON_BANK:
+            if "复位" in _block_tag(block):
+                key, label = "reset", "复位"
+            else:
+                key, label = "button", "按键"
+        elif kind == BlockKind.HEADER_IO:
+            key, label = "header", "接口"
+        elif kind == BlockKind.MCU_CORE:
+            key, label = "mcu", _block_tag(block)
+        else:
+            tag = _block_tag(block)
+            key, label = f"other:{tag}", tag
+        if key not in seen:
+            seen.add(key)
+            labels.append(label)
+    return labels
+
+
 def summarize_page_title(
     blocks: Sequence[FunctionalBlockSpec],
     *,
@@ -153,20 +184,17 @@ def summarize_page_title(
             tags.append(tag)
     if not tags:
         return _FALLBACK_TITLE
-    parts: list[str] = []
-    used = 0
-    for tag in tags:
-        sep = "、" if parts else ""
-        sep_w = display_width(sep)
-        tag_w = display_width(tag)
-        if not parts and tag_w > max_width:
-            tag = _truncate_to_width(tag, max_width)
-            tag_w = display_width(tag)
-        if parts and used + sep_w + tag_w > max_width:
-            break
-        parts.append(tag)
-        used += sep_w + tag_w
-    return sanitize_page_name("、".join(parts) or _FALLBACK_TITLE, max_width=max_width)
+    full = "、".join(tags)
+    if len(tags) <= 2:
+        return sanitize_page_name(full, max_width=max_width)
+    if display_width(full) <= max_width:
+        return sanitize_page_name(full, max_width=max_width)
+    compact = _compact_page_labels(blocks)
+    if len(compact) >= 3:
+        compact_text = "、".join(compact[:-1]) + "与" + compact[-1]
+    else:
+        compact_text = "、".join(compact)
+    return sanitize_page_name(compact_text or full, max_width=max_width)
 
 
 def _unique_title(base: str, used: set[str], *, max_width: int = MAX_PAGE_TITLE_WIDTH) -> str:

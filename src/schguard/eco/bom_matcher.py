@@ -26,6 +26,10 @@ VERIFIED_BASIC_RESISTORS: dict[str, list[tuple[float, str]]] = {
     "0603": [
         (47.0, "C23182"),
         (100.0, "C22775"),
+        (330.0, "C23138"),
+        (470.0, "C23179"),
+        (510.0, "C23193"),
+        (680.0, "C23228"),
         (1_000.0, "C21190"),
         (2_000.0, "C22975"),
         (4_700.0, "C23162"),
@@ -252,9 +256,10 @@ def is_candidate_non_degrading(
     min_voltage_v: float | None = None,
     min_power_w: float | None = None,
     min_dielectric_rank: int | None = None,
+    require_basic: bool = True,
 ) -> bool:
-    """Verify a candidate device is a genuine JLCPCB Basic Part without spec degradation (fail-closed)."""
-    if not cand.is_basic_part:
+    """Verify a candidate device is non-degrading (and a Basic Part by default), fail-closed."""
+    if require_basic and not cand.is_basic_part:
         return False
 
     expected_fp = normalize_footprint(footprint)

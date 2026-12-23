@@ -169,6 +169,81 @@ def test_device_display_value_prefers_electrical_value_then_mpn_then_clean_name(
     assert resolve_device_display_value(DeviceRecord(name="PART_C12345")) == "PART"
     assert resolve_device_display_value(DeviceRecord(name="X", value="={Value}", mpn="MPN1")) == "MPN1"
 
+    verbose_crystal = DeviceRecord(
+        name="8Mhz/20PF/10PPM/40R内阻/无源晶振3225",
+        value="8Mhz/20PF/10PPM/40R内阻/无源晶振3225",
+        mpn="8Mhz/20PF/10PPM/40R内阻/无源晶振3225",
+    )
+    assert resolve_device_display_value(verbose_crystal, category="crystal") == "8MHz"
+    assert resolve_device_display_value(verbose_crystal) == "8MHz"
+    assert (
+        resolve_device_display_value(
+            DeviceRecord(name="X", value="32.768kHz/12.5pF/20ppm/无源晶振3215"),
+            category="crystal",
+        )
+        == "32.768kHz"
+    )
+    assert (
+        resolve_device_display_value(DeviceRecord(name="X", value="12MHz/18pF/10ppm/3225"))
+        == "12MHz"
+    )
+
+
+def test_resolve_led_green_never_short_circuits_to_red_basic_part() -> None:
+    from schguard.synth.resolver import DEFAULT_LED_LCSC_BY_COLOR, CatalogResolver
+
+    assert DEFAULT_LED_LCSC_BY_COLOR["red"] == "C2286"
+    lcsc_calls: list[str] = []
+    search_queries: list[str] = []
+
+    class _LedEda:
+        def get_device_by_lcsc(self, handle: SessionHandle, lcsc_id: str) -> DeviceRecord:
+            lcsc_calls.append(lcsc_id)
+            if lcsc_id in {"C2286", "C2290"}:
+                return DeviceRecord(
+                    uuid=lcsc_id,
+                    name="KT-0603R" if lcsc_id == "C2286" else "KT-0603W",
+                    lcsc_id=lcsc_id,
+                    footprint="0603",
+                    jlc_part_class="Basic Part",
+                )
+            raise EdaCliError(f"missing {lcsc_id}", code="DEVICE_NOT_FOUND")
+
+        def batch_search_devices(
+            self, handle: SessionHandle, queries: list[dict[str, Any]]
+        ) -> dict[str, list[DeviceRecord]]:
+            wd = str(queries[0]["wd"])
+            search_queries.append(wd)
+            return {
+                wd: [
+                    DeviceRecord(
+                        uuid="green_led",
+                        name="绿色LED0603",
+                        lcsc_id="C9900005570",
+                        footprint="0603",
+                        description="发光颜色:绿色",
+                        jlc_part_class="Extended Part",
+                    )
+                ]
+            }
+
+    handle = SessionHandle(
+        session_id="s1",
+        identity=ProjectIdentity(project_id="p1", schematic_name="Schematic1", page_name="P1"),
+    )
+    resolver = CatalogResolver(_LedEda(), handle)  # type: ignore[arg-type]
+    green = resolver.resolve_led(color="green", footprint="0603")
+    assert green.lcsc_id != "C2286"
+    assert "C2286" not in lcsc_calls
+    assert search_queries and "绿色" in search_queries[0] and "0603" in search_queries[0]
+    red = resolver.resolve_led(color="red", footprint="0603")
+    assert red.lcsc_id == "C2286"
+
+
+def test_blocks_source_contains_no_mojibake_question_mark_placeholders() -> None:
+    source = Path("src/schguard/synth/blocks.py").read_text(encoding="utf-8")
+    assert "??" not in source
+
 
 def test_apply_synthesized_display_labels_batches_by_page_and_encodes_unicode() -> None:
     from schguard.synth.compiler import apply_synthesized_display_labels
@@ -239,6 +314,75 @@ def test_apply_synthesized_display_labels_batches_by_page_and_encodes_unicode() 
     u1_entry = captured["P1"][0]
     assert u1_entry["compact"] is False
     assert any("已统一显示 3 颗" in n for n in notes)
+
+
+def test_apply_synthesized_display_labels_forces_led_and_crystal_positions() -> None:
+    from schguard.synth.compiler import apply_synthesized_display_labels
+
+    captured: dict[str, list[dict[str, Any]]] = {}
+
+    class _LabelEda:
+        def apply_component_display_labels(
+            self, handle: SessionHandle, entries_by_page: dict[str, list[dict[str, Any]]]
+        ) -> list[dict[str, Any]]:
+            captured.update(entries_by_page)
+            return [
+                {"primitiveId": e["primitiveId"], "designator": e["designator"], "ok": True}
+                for entries in entries_by_page.values()
+                for e in entries
+            ]
+
+    handle = SessionHandle(
+        session_id="s1",
+        identity=ProjectIdentity(project_id="p1", schematic_name="Schematic1", page_name="P1"),
+    )
+    graph = IntendedCircuitGraph()
+    graph.register_component(
+        PlacedComponentRecord(
+            designator="D1",
+            primitive_id="pid_d1",
+            page_name="P1",
+            category="led",
+            display_value="绿色LED0603",
+            bbox=(100.0, 200.0, 160.0, 260.0),
+        )
+    )
+    graph.register_component(
+        PlacedComponentRecord(
+            designator="Y1",
+            primitive_id="pid_y1",
+            page_name="P1",
+            category="crystal",
+            display_value="8MHz",
+            bbox=(300.0, 400.0, 360.0, 460.0),
+        )
+    )
+    graph.register_component(
+        PlacedComponentRecord(
+            designator="R1",
+            primitive_id="pid_r1",
+            page_name="P1",
+            category="resistor",
+            display_value="10kΩ",
+            bbox=(500.0, 600.0, 560.0, 630.0),
+        )
+    )
+    results = apply_synthesized_display_labels(
+        _LabelEda(),  # type: ignore[arg-type]
+        handle,
+        graph,
+        [],
+    )
+    assert len(results) == 3
+    entries = {str(e["designator"]): e for e in captured["P1"]}
+    assert entries["D1"]["forcePosition"] is True
+    assert entries["D1"]["fallbackX"] == 100.0
+    assert entries["D1"]["fallbackY"] == 186.0
+    assert entries["Y1"]["forcePosition"] is True
+    assert entries["Y1"]["fallbackX"] == 300.0
+    assert entries["Y1"]["fallbackY"] == 386.0
+    assert entries["R1"]["forcePosition"] is False
+    assert entries["R1"]["fallbackY"] == 590.0
 
 
 def test_apply_synthesized_display_labels_records_failures_without_aborting() -> None:
@@ -343,10 +487,10 @@ def test_seed_sheet_pages_clones_a4_template_and_validates_size(tmp_path: Path) 
     # All template pages validate as A4.
     validate_page_sheet_sizes(proj_dir, ["P1", "P2", "P3"], "A4")
 
-    # A3 has no packaged template: must fail explicitly, never silently reuse A4.
-    with pytest.raises(EdaCliError) as exc_a3:
+    # An A4 project cannot silently seed an A3 page (template title mismatch).
+    with pytest.raises(EdaCliError) as exc_a3_from_a4:
         seed_sheet_pages(proj_dir, sheet_size="A3", page_names=["P4"])
-    assert exc_a3.value.code == "SYNTH_PAGE_SIZE_MISMATCH"
+    assert exc_a3_from_a4.value.code == "SYNTH_PAGE_SIZE_MISMATCH"
 
     # Corrupting a cloned page back to A2 dimensions must fail closed with the size code.
     raw_p2 = p2.read_text(encoding="utf-8")
@@ -359,6 +503,65 @@ def test_seed_sheet_pages_clones_a4_template_and_validates_size(tmp_path: Path) 
     with pytest.raises(EdaCliError) as exc_bad:
         validate_page_sheet_sizes(proj_dir, ["P2"], "A4")
     assert exc_bad.value.code == "SYNTH_PAGE_SIZE_MISMATCH"
+
+    # Genuine A3 template chain: clone, seed, and validate.
+    from schguard.synth.page_templates import page_esch2_path
+
+    idx_a3 = prepare_blank_project(
+        tmp_path / "paged_board_a3", "PageTemplateA3Test", sheet_size="A3"
+    )
+    proj_a3 = idx_a3.parent
+    p1_a3 = proj_a3 / "sch" / "Schematic1" / "P1.esch2"
+    info_p1_a3 = read_sheet_info(p1_a3)
+    assert info_p1_a3["title"] == "Drawing-Symbol_A3"
+    assert info_p1_a3["size"].upper() == "A3"
+    assert float(info_p1_a3["width"]) == 1655.0
+    assert float(info_p1_a3["height"]) == 1170.0
+    seeded_a3 = seed_sheet_pages(proj_a3, sheet_size="A3", page_names=["P2"])
+    assert set(seeded_a3) == {"P2"}
+    p2_a3 = page_esch2_path(proj_a3, "P2")
+    assert p2_a3 is not None and p2_a3.is_file()
+    info_p2_a3 = read_sheet_info(p2_a3)
+    assert info_p2_a3["title"] == "Drawing-Symbol_A3"
+    assert info_p2_a3["size"].upper() == "A3"
+    assert float(info_p2_a3["width"]) == 1655.0
+    assert float(info_p2_a3["height"]) == 1170.0
+    validate_page_sheet_sizes(proj_a3, ["P1", "P2"], "A3")
+
+    # Unsupported A2 size still fails closed.
+    with pytest.raises(EdaCliError) as exc_a2:
+        seed_sheet_pages(proj_a3, sheet_size="A2", page_names=["P4"])
+    assert exc_a2.value.code == "SYNTH_PAGE_SIZE_MISMATCH"
+
+    # A4-sized fake A3 page must be rejected as SYNTH_PAGE_SIZE_MISMATCH.
+    tampered_lines: list[str] = []
+    for line in p2_a3.read_text(encoding="utf-8").splitlines():
+        if "||" not in line:
+            tampered_lines.append(line)
+            continue
+        head_s, body_s = line.split("||", 1)
+        head = json.loads(head_s)
+        body = json.loads(body_s.rstrip("|"))
+        if head.get("type") == "META" and body.get("title") == "Drawing-Symbol_A3":
+            body["title"] = "Drawing-Symbol_A4"
+        elif head.get("type") == "ATTR":
+            key = body.get("key")
+            if key in {"Size", "Page Size"}:
+                body["value"] = "A4"
+            elif key == "Width":
+                body["value"] = "1170"
+            elif key == "Height":
+                body["value"] = "825"
+        tampered_lines.append(
+            json.dumps(head, ensure_ascii=False, separators=(",", ":"))
+            + "||"
+            + json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            + "|"
+        )
+    p2_a3.write_bytes(("\n".join(tampered_lines) + "\n").encode("utf-8"))
+    with pytest.raises(EdaCliError) as exc_fake_a3:
+        validate_page_sheet_sizes(proj_a3, ["P2"], "A3")
+    assert exc_fake_a3.value.code == "SYNTH_PAGE_SIZE_MISMATCH"
 
 
 def test_sanitize_esch2_text_records_injects_missing_strikeout(tmp_path: Path) -> None:

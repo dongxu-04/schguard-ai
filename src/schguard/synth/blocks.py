@@ -8,10 +8,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from schguard.agent.datasheet import ChipApplicationCard
-from schguard.core.units import classify_rail, format_ohms
-from schguard.eco.layout import MAJOR_GRID, Rect, signal_stub_length, snap_grid
+from schguard.core.units import classify_rail, format_ohms, normalize_footprint
+from schguard.eco.bom_matcher import VERIFIED_BASIC_RESISTORS
+from schguard.eco.layout import MAJOR_GRID, Rect, classify_net_flag, signal_stub_length, snap_grid
 from schguard.eda import EdaClient, EdaCliError, PinGeometry, SessionHandle
 
+from .page_titles import display_width
 from .placer import (
     AllocatedZone,
     DesignatorAllocator,
@@ -27,6 +29,8 @@ from .resolver import (
     solve_synthesis_divider,
 )
 from .router import (
+    estimate_ic_side_reaches,
+    place_and_wire_cap_bank,
     place_and_wire_crystal_sandwich,
     place_and_wire_divider_ladder,
     place_and_wire_freewheel_diode,
@@ -77,6 +81,11 @@ class SynthesisContext:
     pulled_i2c_nets: set[str] = field(default_factory=set)
     notes: list[str] = field(default_factory=list)
     zone_frames: list[dict[str, Any]] = field(default_factory=list)
+    block_geometry_boxes: dict[str, list[Rect]] = field(default_factory=dict)
+
+    def record_geometry(self, block_id: str, rect: Rect) -> None:
+        """Record one drawn primitive envelope (wire/label/NetFlag) for zone-frame planning."""
+        self.block_geometry_boxes.setdefault(block_id, []).append(rect)
 
     def rail_voltage(self, rail_name: str, default: float = 5.0) -> float:
         if rail_name in self.spec.power_rails:
@@ -90,6 +99,11 @@ class SynthesisContext:
 
 def _norm_pin(text: str) -> str:
     return re.sub(r"[^A-Z0-9+\-]+", "", (text or "").strip().upper())
+
+
+def _geo(ctx: SynthesisContext, block_id: str) -> list[Rect]:
+    """Return the mutable geometry-box sink for one functional block."""
+    return ctx.block_geometry_boxes.setdefault(block_id, [])
 
 
 def _apply_explicit_bindings(
@@ -317,9 +331,9 @@ def _extra_cell(item: PassiveAttachmentSpec) -> _ExtraCell | None:
         )
         return _ExtraCell(item=item, kind=kind, width=width, height=80.0)
     if kind == "led_indicator":
-        return _ExtraCell(item=item, kind=kind, width=300.0, height=120.0)
+        return _ExtraCell(item=item, kind=kind, width=280.0, height=120.0)
     if kind == "crystal":
-        return _ExtraCell(item=item, kind=kind, width=240.0, height=250.0)
+        return _ExtraCell(item=item, kind=kind, width=200.0, height=250.0)
     return None
 
 
@@ -358,7 +372,7 @@ def _extra_rows_height(rows: list[list[_ExtraCell]]) -> float:
 
 def _base_zone_footprint(kind: BlockKind) -> tuple[float, float]:
     if kind == BlockKind.USBC_POWER_IN:
-        return 500.0, 280.0
+        return 580.0, 300.0
     if kind == BlockKind.BUCK_REGULATOR:
         return 680.0, 360.0
     if kind == BlockKind.LDO_REGULATOR:
@@ -366,7 +380,7 @@ def _base_zone_footprint(kind: BlockKind) -> tuple[float, float]:
     if kind == BlockKind.MCU_CORE:
         return 680.0, 400.0
     if kind == BlockKind.USB_UART_BRIDGE:
-        return 560.0, 320.0
+        return 760.0, 420.0
     if kind == BlockKind.I2C_PERIPHERAL:
         return 540.0, 280.0
     if kind == BlockKind.HEADER_IO:
@@ -382,10 +396,66 @@ def _base_zone_footprint(kind: BlockKind) -> tuple[float, float]:
     return 480.0, 280.0
 
 
+def _title_min_width(title: str, subtitle: str) -> float:
+    return max(
+        display_width(title) * 9.5 + 36.0,
+        display_width(subtitle) * 7.2 + 36.0,
+        140.0,
+    )
+
+
+def _base_zone_footprint_for_block(block: FunctionalBlockSpec) -> tuple[float, float]:
+    """Content-aware base zone envelope before wrapping extra passives."""
+    kind = block.kind
+    min_title_w = _title_min_width(block.display_title, block.display_subtitle)
+    if kind == BlockKind.HEADER_IO:
+        raw_signals = block.params.get("signals")
+        sig_list = (
+            [str(s).strip() for s in raw_signals if str(s).strip()]
+            if isinstance(raw_signals, (list, tuple))
+            else []
+        )
+        sig_count = max(1, len(sig_list))
+        longest = max(sig_list, key=len) if sig_list else ""
+        stub_need = (
+            max(signal_stub_length(longest), len(longest) * 6.8 + 20.0)
+            if longest
+            else 40.0
+        )
+        width = _ceil_grid(max(220.0, 135.0 + stub_need, min_title_w + 20.0))
+        height = _ceil_grid(max(180.0, 130.0 + sig_count * 15.0))
+        return width, height
+    if kind == BlockKind.BUTTON_BANK:
+        raw_buttons = block.params.get("buttons")
+        if isinstance(raw_buttons, list):
+            btn_count = max(1, len(raw_buttons))
+        elif isinstance(raw_buttons, int) and raw_buttons > 0:
+            btn_count = raw_buttons
+        else:
+            btn_count = 1
+        add_pullup = bool(block.params.get("add_pullup", True))
+        add_debounce = bool(block.params.get("add_debounce_cap", True))
+        layout_w = (
+            220.0
+            + max(0, btn_count - 1) * 200.0
+            + (90.0 if add_pullup else 0.0)
+            + (70.0 if add_debounce else 0.0)
+        )
+        width = _ceil_grid(max(260.0, layout_w, min_title_w + 20.0))
+        height = _ceil_grid(
+            max(
+                190.0,
+                180.0 + (20.0 if add_pullup else 0.0) + (20.0 if add_debounce else 0.0),
+            )
+        )
+        return width, height
+    return _base_zone_footprint(kind)
+
+
 def _estimated_extra_start_offset(kind: BlockKind, base_w: float) -> float:
     """Conservative estimate of the x-offset where extra passives start, relative to zone left."""
     if kind == BlockKind.MCU_CORE:
-        return max(base_w - 50.0, base_w * 0.85 + 50.0)
+        return max(base_w - 10.0, base_w * 0.85 + 50.0)
     if kind == BlockKind.USBC_POWER_IN:
         return max(base_w + 30.0, base_w * 0.85 + 50.0)
     return max(base_w, base_w * 0.85 + 50.0)
@@ -395,7 +465,7 @@ def _zone_footprint_for_block(
     block: FunctionalBlockSpec, *, sheet_size: str = "A4"
 ) -> tuple[float, float]:
     """Return content-aware `(width, height)` envelope, wrapping extra passives inside the zone."""
-    base_w, base_h = _base_zone_footprint(block.kind)
+    base_w, base_h = _base_zone_footprint_for_block(block)
     if not block.extra_passives:
         return base_w, base_h
     cells = [c for c in (_extra_cell(item) for item in block.extra_passives) if c is not None]
@@ -403,7 +473,7 @@ def _zone_footprint_for_block(
         return base_w, base_h
 
     if sheet_size.upper() == "A3":
-        max_zone_w, max_zone_h = 1555.0, 880.0
+        max_zone_w, max_zone_h = 1545.0, 860.0
     else:
         max_zone_w, max_zone_h = 1060.0, 525.0
 
@@ -451,11 +521,12 @@ def _content_bbox_for_zone(
     zone: AllocatedZone,
     block_id: str = "",
 ) -> tuple[float, float, float, float] | None:
-    """Union of this block's component bboxes inside `zone` on the same page (content-aware frames).
+    """Union of this block's component bboxes and routed-primitive geometry inside `zone`.
 
-    When `block_id` is non-empty, every component belonging to that block on the page MUST lie
-    inside the allocated zone; any component outside fails closed with `SYNTH_BLOCK_ZONE_OVERFLOW`.
-    Legacy callers/tests with an empty `block_id` fall back to geometric inclusion.
+    When `block_id` is non-empty, every component and every recorded wire/flag/label box belonging
+    to that block MUST lie inside the allocated zone; any overflow fails closed with
+    `SYNTH_BLOCK_ZONE_OVERFLOW`. Legacy callers/tests with an empty `block_id` fall back to
+    geometric inclusion of component boxes.
     """
     zx0, zy0, zx1, zy1 = zone.rect
     boxes: list[tuple[float, float, float, float]] = []
@@ -479,6 +550,21 @@ def _content_bbox_for_zone(
                     },
                 )
             boxes.append(box)
+        for geo_box in ctx.block_geometry_boxes.get(block_id, []):
+            gx0, gy0, gx1, gy1 = geo_box
+            if gx0 < zx0 - 1.0 or gy0 < zy0 - 1.0 or gx1 > zx1 + 1.0 or gy1 > zy1 + 1.0:
+                raise EdaCliError(
+                    f"模块 {block_id} 的走线/标签/符号包络 {geo_box} 超出分区块 {zone.rect}"
+                    f"（页面 {zone.page_name}）。已按防静默截断策略拒绝合成。",
+                    code="SYNTH_BLOCK_ZONE_OVERFLOW",
+                    details={
+                        "block_id": block_id,
+                        "geometry_box": geo_box,
+                        "zone_rect": zone.rect,
+                        "page_name": zone.page_name,
+                    },
+                )
+            boxes.append(geo_box)
         if boxes:
             return (
                 min(b[0] for b in boxes),
@@ -517,6 +603,7 @@ def _draw_zone_frame(
     content = _content_bbox_for_zone(ctx, zone, block_id)
     if not ctx.spec.draw_zone_frames:
         return
+    min_title_w = _title_min_width(title, subtitle)
     if content is None:
         x0, y0, x1, y1 = (zx0, zy0, zx1, zy1)
     else:
@@ -536,6 +623,29 @@ def _draw_zone_frame(
             x1 = min(zx1, snap_grid(x0 + 140.0, MAJOR_GRID))
         if y1 - y0 < 120.0:
             y1 = min(zy1, snap_grid(y0 + 120.0, MAJOR_GRID))
+    # Ensure the title/subtitle real rendered width fits inside the dashed frame.
+    if x1 - x0 < min_title_w:
+        deficit = min_title_w - (x1 - x0)
+        if x1 + deficit <= zx1:
+            x1 = x1 + deficit
+        else:
+            x1 = zx1
+            x0 = max(zx0, x1 - min_title_w)
+            if content is not None:
+                x0 = min(x0, content[0])
+                x1 = max(x1, content[2])
+    if x1 - x0 < min_title_w - 1.0:
+        raise EdaCliError(
+            f"模块 {block_id or title} 标题宽度 {min_title_w:g} 超出分区块宽度 {zx1 - zx0:g}",
+            code="SYNTH_BLOCK_ZONE_OVERFLOW",
+            details={
+                "block_id": block_id,
+                "title": title,
+                "subtitle": subtitle,
+                "min_title_width": min_title_w,
+                "zone_rect": zone.rect,
+            },
+        )
     res = ctx.eda.add_zone_box(
         ctx.handle,
         x0=x0,
@@ -580,6 +690,103 @@ def _default_power_rail(ctx: SynthesisContext) -> str:
     return "3V3"
 
 
+def _shift_component_right_for_left_margin(
+    ctx: SynthesisContext,
+    *,
+    device: Any,
+    designator: str,
+    rec: PlacedComponentRecord,
+    pins: list[PinGeometry],
+    pin_to_net: dict[str, str],
+    x0: float,
+    page_name: str,
+    role: str,
+    category: str,
+    skip_pin_numbers: set[str] | None = None,
+    mirror: bool = False,
+    extra_left_margin: float = 0.0,
+    x1: float | None = None,
+) -> tuple[PlacedComponentRecord, list[PinGeometry]]:
+    """Fail-safe right-shift of a main component when left-side routing would cross its zone."""
+    if not hasattr(ctx.eda, "remove_component"):
+        return rec, pins
+    skipped = {s.strip().upper() for s in (skip_pin_numbers or set())}
+    left_pins: list[PinGeometry] = []
+    for p in pins:
+        if p.pin_number.strip().upper() in skipped:
+            continue
+        side = (p.side or "").strip().lower()
+        if side == "left" or (side not in {"right", "top", "bottom"} and p.x < rec.x):
+            left_pins.append(p)
+    if not left_pins:
+        return rec, pins
+    reaches = estimate_ic_side_reaches(
+        pins, pin_to_net, rec.x, rec.y, skip_pin_numbers=skip_pin_numbers
+    )
+    min_left_pin_x = min(p.x for p in left_pins)
+    required_left_edge = (
+        min_left_pin_x - reaches["left"] - 15.0 - max(0.0, extra_left_margin)
+    )
+    target_left_edge = x0 + 10.0
+    if required_left_edge >= target_left_edge - 1e-6:
+        return rec, pins
+    delta = _ceil_grid(target_left_edge - required_left_edge)
+    if x1 is not None:
+        rec_bbox = rec.bbox if rec.bbox is not None else pins_bounding_box(pins)
+        max_delta = _floor_grid(float(x1) - float(rec_bbox[2]))
+        if max_delta <= 0.0:
+            return rec, pins
+        delta = min(delta, max_delta)
+    if delta <= 0:
+        return rec, pins
+    ctx.eda.remove_component(
+        ctx.handle, primitive_id=rec.primitive_id, page_name=page_name
+    )
+    new_rec, new_pins = place_component_grid_aligned(
+        ctx.eda,
+        ctx.handle,
+        device=device,
+        designator=designator,
+        x=rec.x - rec.grid_shift_dx + delta,
+        y=rec.y - rec.grid_shift_dy,
+        rotation=rec.rotation,
+        mirror=mirror,
+        page_name=page_name,
+        role=role,
+        block_id=rec.block_id,
+        category=category,
+    )
+    new_rec.pin_groups = list(rec.pin_groups)
+    for idx, comp in enumerate(ctx.graph.components):
+        if comp.designator == rec.designator:
+            ctx.graph.components[idx] = new_rec
+            break
+    return new_rec, new_pins
+
+
+def _snap_led_current_limit_ohms(ohms: float, footprint: str) -> float:
+    """Snap a computed LED series resistor to the nearest verified Basic Part value.
+
+    Prefers a value >= target (never over-currenting the LED) within +40%/-15% bounds.
+    Explicit user-specified `ohms` bypasses this helper.
+    """
+    if ohms <= 0:
+        return ohms
+    fp = normalize_footprint(footprint) or "0603"
+    candidates = VERIFIED_BASIC_RESISTORS.get(fp, [])
+    in_range = [
+        float(val)
+        for val, _lcsc_id in candidates
+        if 0.85 * ohms <= float(val) <= 1.40 * ohms
+    ]
+    if not in_range:
+        return ohms
+    at_or_above = [val for val in in_range if val >= ohms]
+    if at_or_above:
+        return min(at_or_above)
+    return max(in_range)
+
+
 def _place_extra_cell(
     ctx: SynthesisContext,
     cell: _ExtraCell,
@@ -614,6 +821,7 @@ def _place_extra_cell(
             role="extra_decoupling_cap",
             block_id=block_id,
             page_name=page_name,
+            geometry_sink=_geo(ctx, block_id),
         )
         return
     if cell.kind in {"pull_up", "pull_down"}:
@@ -648,6 +856,7 @@ def _place_extra_cell(
             role=f"extra_{cell.kind}",
             block_id=block_id,
             page_name=page_name,
+            geometry_sink=_geo(ctx, block_id),
         )
         return
     if cell.kind == "series_resistor":
@@ -673,6 +882,7 @@ def _place_extra_cell(
             category="resistor",
             block_id=block_id,
             page_name=page_name,
+            geometry_sink=_geo(ctx, block_id),
         )
         return
     if cell.kind == "led_indicator":
@@ -685,12 +895,21 @@ def _place_extra_cell(
         v_source = ctx.rail_voltage(source, default=3.3)
         vf = float(item.forward_v if item.forward_v is not None else 2.0)
         i_ma = float(item.current_ma if item.current_ma is not None else 5.0)
-        ohms = float(item.ohms or max(100.0, (v_source - vf) / max(i_ma, 0.1) * 1000.0))
+        if item.ohms is not None:
+            ohms = float(item.ohms)
+        else:
+            ohms = max(100.0, (v_source - vf) / max(i_ma, 0.1) * 1000.0)
+            if ctx.spec.prefer_basic_parts:
+                ohms = _snap_led_current_limit_ohms(ohms, item.footprint)
         r_dev = ctx.resolver.resolve_resistor(ohms, footprint=item.footprint)
         led_dev = (
             ctx.resolver.get_by_lcsc(item.lcsc_id)
             if item.lcsc_id
-            else ctx.resolver.resolve_led(forward_v=vf, color=item.led_color)
+            else ctx.resolver.resolve_led(
+                forward_v=vf,
+                color=item.led_color,
+                footprint=item.footprint,
+            )
         )
         place_and_wire_led_chain(
             ctx.eda,
@@ -699,7 +918,7 @@ def _place_extra_cell(
             resistor_designator=ctx.des_alloc.claim(prefix="R"),
             led_device=led_dev,
             led_designator=ctx.des_alloc.claim(prefix="D"),
-            x=cell_x + 230.0,
+            x=cell_x + 220.0,
             y=row_top - 60.0,
             source_net=source,
             ground_net=sink,
@@ -710,6 +929,7 @@ def _place_extra_cell(
             led_forward_v=vf,
             led_current_ma=i_ma,
             normalize_anode_left=True,
+            geometry_sink=_geo(ctx, block_id),
         )
         return
     if cell.kind == "crystal":
@@ -725,7 +945,7 @@ def _place_extra_cell(
             ctx.handle,
             crystal_device=crystal_dev,
             crystal_designator=ctx.des_alloc.claim(item.designator, prefix="Y"),
-            x=cell_x + 120.0,
+            x=cell_x + 100.0,
             y=row_top - 80.0,
             net_a=item.net_a,
             net_b=item.net_b,
@@ -736,6 +956,7 @@ def _place_extra_cell(
             load_cap_designator_b=ctx.des_alloc.claim(prefix="C"),
             block_id=block_id,
             page_name=page_name,
+            geometry_sink=_geo(ctx, block_id),
         )
 
 
@@ -804,8 +1025,8 @@ def _place_extra_passives(
 
     if chosen is None:
         raise EdaCliError(
-            f"?? {block_id} ? {len(cells)} ? extra_passives ??????? {zone.rect} "
-            f"??? {zone.page_name}?????????????????????/???????",
+            f"模块 {block_id} 的 {len(cells)} 个 extra_passives 无法放入分区 {zone.rect} "
+            f"（页面 {zone.page_name}）。已按防静默截断策略拒绝合成，请减少附加无源器件或拆分模块。",
             code="SYNTH_BLOCK_ZONE_OVERFLOW",
             details={
                 "block_id": block_id,
@@ -818,7 +1039,60 @@ def _place_extra_passives(
     rx0, cur_top, rows = chosen
     for row in rows:
         x = rx0
-        for cell in row:
+        idx = 0
+        while idx < len(row):
+            cell = row[idx]
+            if cell.kind == "decoupling_cap":
+                gnd_net = cell.item.net_b.strip() or ctx.spec.ground_net
+                rail_net = cell.item.net_a.strip()
+                group = [cell]
+                j = idx + 1
+                while j < len(row):
+                    nxt = row[j]
+                    if nxt.kind != "decoupling_cap":
+                        break
+                    if nxt.item.net_a.strip().upper() != rail_net.upper():
+                        break
+                    nxt_gnd = nxt.item.net_b.strip() or ctx.spec.ground_net
+                    if nxt_gnd.upper() != gnd_net.upper():
+                        break
+                    group.append(nxt)
+                    j += 1
+                if len(group) > 1:
+                    devices = []
+                    designators = []
+                    for gcell in group:
+                        item = gcell.item
+                        farads = float(item.farads or 100e-9)
+                        v_rail = ctx.rail_voltage(item.net_a, default=5.0)
+                        dev = (
+                            ctx.resolver.get_by_lcsc(item.lcsc_id)
+                            if item.lcsc_id
+                            else ctx.resolver.resolve_capacitor(
+                                farads, rail_voltage_v=v_rail, footprint=item.footprint
+                            )
+                        )
+                        devices.append(dev)
+                        designators.append(ctx.des_alloc.claim(item.designator, prefix="C"))
+                    place_and_wire_cap_bank(
+                        ctx.eda,
+                        ctx.handle,
+                        devices=devices,
+                        designators=designators,
+                        x=snap_grid(x + cell.width / 2.0, MAJOR_GRID),
+                        y=snap_grid(cur_top - 60.0, MAJOR_GRID),
+                        rail_net=rail_net,
+                        ground_net=gnd_net,
+                        graph=ctx.graph,
+                        roles=["extra_decoupling_cap"] * len(group),
+                        block_id=block_id,
+                        page_name=page_name,
+                        geometry_sink=_geo(ctx, block_id),
+                    )
+                    for gcell in group:
+                        x += gcell.width + _EXTRA_ITEM_GAP
+                    idx = j
+                    continue
             _place_extra_cell(
                 ctx,
                 cell,
@@ -829,6 +1103,7 @@ def _place_extra_passives(
                 page_name=page_name,
             )
             x += cell.width + _EXTRA_ITEM_GAP
+            idx += 1
         cur_top -= max(c.height for c in row) + _EXTRA_ROW_GAP
 
     for comp in ctx.graph.components:
@@ -839,8 +1114,8 @@ def _place_extra_passives(
         b = comp.bbox
         if b[0] < zx0 - 1.0 or b[1] < zy0 - 1.0 or b[2] > zx1 + 1.0 or b[3] > zy1 + 1.0:
             raise EdaCliError(
-                f"?? {block_id} ????? {comp.designator} bbox {b} ????? {zone.rect}"
-                f"??? {page_name}????????????????",
+                f"模块 {block_id} 的器件 {comp.designator} bbox {b} 超出分区块 {zone.rect}"
+                f"（页面 {page_name}）。已按防静默截断策略拒绝合成。",
                 code="SYNTH_BLOCK_ZONE_OVERFLOW",
                 details={
                     "block_id": block_id,
@@ -947,7 +1222,7 @@ def _synth_usbc_power_in(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         block_id=block.block_id,
     )
     _finalize_block_pins(ctx, block, rec, pins, pin_to_net)
-    route_ic_pins_zero_crossing(
+    env = route_ic_pins_zero_crossing(
         ctx.eda,
         ctx.handle,
         comp_record=rec,
@@ -955,13 +1230,16 @@ def _synth_usbc_power_in(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     # Mandatory independent 5.1kΩ Basic pull-downs on CC1 and CC2 (satisfies R1 with 0 findings)
     bbox = pins_bounding_box(pins)
     r5k1_dev = ctx.resolver.resolve_resistor(5_100.0, footprint="0603", preferred_lcsc="C23186")
     stub_cc = max(signal_stub_length(cc1_net), signal_stub_length(cc2_net))
-    cc1_x = snap_grid(max(bbox[2] + 100.0, x0 + 280.0), MAJOR_GRID)
+    # Place CC pull-downs strictly right of J1's routing envelope (incl. VBUS vertical trunk),
+    # so R_cc1's left-going USB_CC1 stub can never cross the VBUS trunk or collide with its label.
+    cc1_x = snap_grid(max(env.max_x + stub_cc + 40.0, bbox[2] + 100.0), MAJOR_GRID)
     cc2_x = snap_grid(cc1_x + max(100.0, stub_cc + 40.0), MAJOR_GRID)
     r_cc1 = ctx.des_alloc.claim(prefix="R")
     r_cc2 = ctx.des_alloc.claim(prefix="R")
@@ -978,6 +1256,7 @@ def _synth_usbc_power_in(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         role="usbc_cc1_pulldown",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     place_and_wire_vertical_resistor(
         ctx.eda,
@@ -992,6 +1271,7 @@ def _synth_usbc_power_in(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         role="usbc_cc2_pulldown",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     next_x = cc2_x + 70.0
@@ -1010,6 +1290,7 @@ def _synth_usbc_power_in(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
             role="vbus_bulk_cap",
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
         next_x += 70.0
 
@@ -1128,7 +1409,9 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
             "power_in": True,
             "sw": True,
             "fb": True,
-            "bst": has_bst,
+            # A pin literally named BOOT (e.g. LMR33630) is classified as MCU `boot` by
+            # `_pin_role`, yet `has_bst` above already detected & bound it via `_BST_PIN_EXACT`.
+            "bst": has_bst and any(_pin_role(p) == "bst" for p in pins),
             "en": any(_pin_role(p) == "en" for p in pins),
         },
         block_id=block.block_id,
@@ -1145,7 +1428,18 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
     r_top_dev = ctx.resolver.resolve_resistor(divider.r_top_ohms, footprint="0603", preferred_lcsc=divider.r_top_lcsc)
     r_bot_dev = ctx.resolver.resolve_resistor(divider.r_bot_ohms, footprint="0603", preferred_lcsc=divider.r_bot_lcsc)
 
-    div_x = snap_grid(max(bbox[2] + 100.0, x0 + 340.0), MAJOR_GRID)
+    # Keep the divider vertical ladder strictly beyond every right-side signal stub reach so a
+    # bootstrap (BST/BOOT) or SW stub can never cross the BUCK_FB vertical wire.
+    right_reach = estimate_ic_side_reaches(
+        pins,
+        pin_to_net,
+        rec.x,
+        rec.y,
+        skip_pin_numbers={fb_pin.pin_number} if fb_pin is not None else None,
+    )["right"]
+    div_x = snap_grid(
+        max(bbox[2] + 100.0, bbox[2] + right_reach, x0 + 340.0), MAJOR_GRID
+    )
     direct_pin: PinGeometry | None = None
     div_mid_y = cy
     if fb_pin is not None and (fb_pin.side or "").strip().lower() == "right":
@@ -1166,8 +1460,10 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
         gnd_net=gnd,
         graph=ctx.graph,
         direct_left_pin=direct_pin,
+        direct_left_designator=des,
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     skip_pins: set[str] = set()
@@ -1190,6 +1486,7 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
         graph=ctx.graph,
         skip_pin_numbers=skip_pins,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     # Input bulk cap on left inside zone
@@ -1207,41 +1504,29 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
         role="buck_input_cap",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
-    # Output bulk cap (10uF Basic -> satisfies R3 bulk cap >= 1uF) + 100nF HF decoupling cap
+    # Output bulk cap (10uF Basic -> satisfies R3 bulk cap >= 1uF) + 100nF HF cap share ONE VOUT bus.
     c_out_bulk = ctx.resolver.resolve_capacitor(10e-6, rail_voltage_v=vout_v, preferred_lcsc="C19702")
     c_out_hf = ctx.resolver.resolve_capacitor(100e-9, rail_voltage_v=vout_v, preferred_lcsc="C14663")
     out_x1 = snap_grid(div_x + 70.0, MAJOR_GRID)
-    out_x2 = snap_grid(out_x1 + 60.0, MAJOR_GRID)
-    place_and_wire_vertical_cap(
+    place_and_wire_cap_bank(
         ctx.eda,
         ctx.handle,
-        device=c_out_bulk,
-        designator=ctx.des_alloc.claim(prefix="C"),
+        devices=[c_out_bulk, c_out_hf],
+        designators=[ctx.des_alloc.claim(prefix="C"), ctx.des_alloc.claim(prefix="C")],
         x=out_x1,
         y=cy,
         rail_net=vout_rail,
         ground_net=gnd,
         graph=ctx.graph,
-        role="buck_output_bulk_cap",
+        roles=["buck_output_bulk_cap", "buck_output_hf_cap"],
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
-    place_and_wire_vertical_cap(
-        ctx.eda,
-        ctx.handle,
-        device=c_out_hf,
-        designator=ctx.des_alloc.claim(prefix="C"),
-        x=out_x2,
-        y=cy,
-        rail_net=vout_rail,
-        ground_net=gnd,
-        graph=ctx.graph,
-        role="buck_output_hf_cap",
-        block_id=block.block_id,
-        page_name=zone.page_name,
-    )
+    out_x2 = snap_grid(out_x1 + 70.0, MAJOR_GRID)
 
     # Top shelf inside Buck zone (`y = y1 - 45`, strictly clear of lower row power flags)
     top_shelf_y = snap_grid(y1 - 45.0, MAJOR_GRID)
@@ -1265,6 +1550,7 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
             category="inductor",
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
 
     # Bootstrap capacitor placed horizontally on upper-left shelf (0 collision with input cap below)
@@ -1284,6 +1570,7 @@ def _synth_buck_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
             category="capacitor",
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
 
     if block.extra_passives:
@@ -1333,12 +1620,13 @@ def _synth_ldo_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
                 code="SYNTH_LDO_THERMAL_RISK",
             )
 
+    ic_x = snap_grid(x0 + 230.0, MAJOR_GRID)
     rec, pins = place_component_grid_aligned(
         ctx.eda,
         ctx.handle,
         device=dev,
         designator=des,
-        x=x0 + 180.0,
+        x=ic_x,
         y=cy,
         page_name=zone.page_name,
         role="ldo_regulator",
@@ -1366,38 +1654,231 @@ def _synth_ldo_regulator(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
     )
     _finalize_block_pins(ctx, block, rec, pins, pin_to_net)
 
-    route_ic_pins_zero_crossing(
+    def _pin_side(p: PinGeometry) -> str:
+        s = (p.side or "").strip().lower()
+        if s in {"left", "right", "top", "bottom"}:
+            return s
+        if abs(p.x - rec.x) >= abs(p.y - rec.y):
+            return "right" if p.x >= rec.x else "left"
+        return "top" if p.y >= rec.y else "bottom"
+
+    def _is_vin_pin(p: PinGeometry) -> bool:
+        pname = _norm_pin(p.pin_name)
+        return pname in _PWR_IN_PIN_EXACT or "VIN" in pname or pname == "IN"
+
+    def _is_vout_pin(p: PinGeometry) -> bool:
+        pname = _norm_pin(p.pin_name)
+        return pname in _PWR_OUT_PIN_EXACT or "OUT" in pname or "TAB" in pname
+
+    left_pins = [p for p in pins if _pin_side(p) == "left"]
+    left_vin_pins = [
+        p
+        for p in left_pins
+        if pin_to_net.get(p.pin_number) == vin_rail and _is_vin_pin(p)
+    ]
+    direct_left_vin = (
+        left_vin_pins[0] if len(left_vin_pins) == 1 and len(left_pins) >= 2 else None
+    )
+    right_pins = [p for p in pins if _pin_side(p) == "right"]
+    right_vout_pins = [
+        p
+        for p in right_pins
+        if pin_to_net.get(p.pin_number) == vout_rail and _is_vout_pin(p)
+    ]
+    direct_right_vout = right_vout_pins[0] if right_vout_pins else None
+
+    skip_pins: set[str] = set()
+    if direct_left_vin is not None:
+        skip_pins.add(direct_left_vin.pin_number)
+    if direct_right_vout is not None:
+        skip_pins.add(direct_right_vout.pin_number)
+
+    rec, pins = _shift_component_right_for_left_margin(
+        ctx,
+        device=dev,
+        designator=des,
+        rec=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        x0=x0,
+        page_name=zone.page_name,
+        role="ldo_regulator",
+        category="ic",
+        skip_pin_numbers=skip_pins,
+        extra_left_margin=60.0 if direct_left_vin is not None else 0.0,
+        x1=x1,
+    )
+    if direct_left_vin is not None:
+        direct_left_vin = next(
+            p for p in pins if p.pin_number == direct_left_vin.pin_number
+        )
+    if direct_right_vout is not None:
+        direct_right_vout = next(
+            p for p in pins if p.pin_number == direct_right_vout.pin_number
+        )
+    left_pins = [p for p in pins if _pin_side(p) == "left"]
+
+    c_in_x = snap_grid(x0 + 50.0, MAJOR_GRID)
+    if direct_left_vin is not None:
+        reaches = estimate_ic_side_reaches(
+            pins,
+            pin_to_net,
+            rec.x,
+            rec.y,
+            skip_pin_numbers=skip_pins,
+        )
+        min_left_pin_x = min(p.x for p in left_pins)
+        c_in_x = max(
+            _floor_grid(min_left_pin_x - reaches["left"] - 30.0),
+            snap_grid(x0 + 30.0, MAJOR_GRID),
+        )
+
+    env = route_ic_pins_zero_crossing(
         ctx.eda,
         ctx.handle,
         comp_record=rec,
         pins=pins,
         pin_to_net=pin_to_net,
         graph=ctx.graph,
+        skip_pin_numbers=skip_pins,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     c_in_dev = ctx.resolver.resolve_capacitor(10e-6, rail_voltage_v=vin_v, preferred_lcsc="C19702")
     c_out_bulk = ctx.resolver.resolve_capacitor(10e-6, rail_voltage_v=vout_v, preferred_lcsc="C19702")
     c_out_hf = ctx.resolver.resolve_capacitor(100e-9, rail_voltage_v=vout_v, preferred_lcsc="C14663")
 
-    place_and_wire_vertical_cap(
-        ctx.eda, ctx.handle, device=c_in_dev, designator=ctx.des_alloc.claim(prefix="C"),
-        x=x0 + 50.0, y=cy, rail_net=vin_rail, ground_net=gnd, graph=ctx.graph,
-        role="ldo_input_cap", block_id=block.block_id, page_name=zone.page_name,
-    )
+    if direct_left_vin is not None:
+        c_in_des = ctx.des_alloc.claim(prefix="C")
+        rec_cin, cin_pins_raw = place_component_grid_aligned(
+            ctx.eda,
+            ctx.handle,
+            device=c_in_dev,
+            designator=c_in_des,
+            x=c_in_x,
+            y=cy,
+            rotation=90,
+            page_name=zone.page_name,
+            role="ldo_input_cap",
+            block_id=block.block_id,
+            category="capacitor",
+        )
+        cin_ordered = sorted(cin_pins_raw[:2], key=lambda p: p.y, reverse=True)
+        cin_top, cin_bot = cin_ordered[0], cin_ordered[1]
+        pts = [
+            [direct_left_vin.x, direct_left_vin.y],
+            [cin_top.x, direct_left_vin.y],
+            [cin_top.x, cin_top.y],
+        ]
+        flag_y = snap_grid(cin_top.y + 10.0, MAJOR_GRID)
+        if flag_y <= cin_top.y:
+            flag_y = snap_grid(cin_top.y + 10.0, 5.0)
+        gnd_flag_y = snap_grid(cin_bot.y - 10.0, MAJOR_GRID)
+        if gnd_flag_y >= cin_bot.y:
+            gnd_flag_y = snap_grid(cin_bot.y - 10.0, 5.0)
+        top_stub = [[cin_top.x, cin_top.y], [cin_top.x, flag_y]]
+        bot_stub = [[cin_bot.x, cin_bot.y], [cin_bot.x, gnd_flag_y]]
+        if hasattr(ctx.eda, "add_canvas_wires"):
+            ctx.eda.add_canvas_wires(
+                ctx.handle,
+                segments=[pts, top_stub, bot_stub],
+                page_name=zone.page_name,
+            )
+        else:
+            for seg in (pts, top_stub, bot_stub):
+                ctx.eda.add_wire(ctx.handle, points=seg, page_name=zone.page_name)
+        for seg in (pts, top_stub, bot_stub):
+            ctx.record_geometry(
+                block.block_id,
+                (
+                    min(pt[0] for pt in seg),
+                    min(pt[1] for pt in seg),
+                    max(pt[0] for pt in seg),
+                    max(pt[1] for pt in seg),
+                ),
+            )
+        ctx.eda.add_net_flag(
+            ctx.handle,
+            flag_type="Power",
+            net=vin_rail,
+            x=cin_top.x,
+            y=flag_y,
+            rotation=0,
+            page_name=zone.page_name,
+        )
+        ctx.record_geometry(
+            block.block_id,
+            (cin_top.x - 20.0, flag_y - 20.0, cin_top.x + 20.0, flag_y + 20.0),
+        )
+        ctx.eda.add_net_flag(
+            ctx.handle,
+            flag_type=classify_net_flag(gnd) or "Ground",
+            net=gnd,
+            x=cin_bot.x,
+            y=gnd_flag_y,
+            rotation=0,
+            page_name=zone.page_name,
+        )
+        ctx.record_geometry(
+            block.block_id,
+            (cin_bot.x - 20.0, gnd_flag_y - 20.0, cin_bot.x + 20.0, gnd_flag_y + 20.0),
+        )
+        ctx.graph.register_component(rec_cin)
+        ctx.graph.expect_pin(
+            designator=des,
+            pin_number=direct_left_vin.pin_number,
+            pin_name=direct_left_vin.pin_name,
+            expected_net=vin_rail,
+            block_id=block.block_id,
+        )
+        ctx.graph.expect_pin(
+            designator=c_in_des,
+            pin_number=cin_top.pin_number,
+            pin_name=cin_top.pin_name,
+            expected_net=vin_rail,
+            block_id=block.block_id,
+        )
+        ctx.graph.expect_pin(
+            designator=c_in_des,
+            pin_number=cin_bot.pin_number,
+            pin_name=cin_bot.pin_name,
+            expected_net=gnd,
+            block_id=block.block_id,
+        )
+        ctx.graph.mark_direct_wire(des, direct_left_vin.pin_number)
+        ctx.graph.mark_direct_wire(c_in_des, cin_top.pin_number)
+    else:
+        place_and_wire_vertical_cap(
+            ctx.eda, ctx.handle, device=c_in_dev, designator=ctx.des_alloc.claim(prefix="C"),
+            x=c_in_x, y=cy, rail_net=vin_rail, ground_net=gnd, graph=ctx.graph,
+            role="ldo_input_cap", block_id=block.block_id, page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
+        )
+
     bbox = pins_bounding_box(pins)
-    ox1 = snap_grid(max(bbox[2] + 70.0, x0 + 280.0), MAJOR_GRID)
+    ox1 = snap_grid(
+        max(bbox[2] + max(70.0, env.right_reach + 30.0), rec.x + 110.0),
+        MAJOR_GRID,
+    )
+    place_and_wire_cap_bank(
+        ctx.eda,
+        ctx.handle,
+        devices=[c_out_bulk, c_out_hf],
+        designators=[ctx.des_alloc.claim(prefix="C"), ctx.des_alloc.claim(prefix="C")],
+        x=ox1,
+        y=cy,
+        rail_net=vout_rail,
+        ground_net=gnd,
+        graph=ctx.graph,
+        direct_left_pin=direct_right_vout,
+        direct_left_designator=des if direct_right_vout is not None else "",
+        roles=["ldo_output_bulk_cap", "ldo_output_hf_cap"],
+        block_id=block.block_id,
+        page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
+    )
     ox2 = snap_grid(ox1 + 70.0, MAJOR_GRID)
-    place_and_wire_vertical_cap(
-        ctx.eda, ctx.handle, device=c_out_bulk, designator=ctx.des_alloc.claim(prefix="C"),
-        x=ox1, y=cy, rail_net=vout_rail, ground_net=gnd, graph=ctx.graph,
-        role="ldo_output_bulk_cap", block_id=block.block_id, page_name=zone.page_name,
-    )
-    place_and_wire_vertical_cap(
-        ctx.eda, ctx.handle, device=c_out_hf, designator=ctx.des_alloc.claim(prefix="C"),
-        x=ox2, y=cy, rail_net=vout_rail, ground_net=gnd, graph=ctx.graph,
-        role="ldo_output_hf_cap", block_id=block.block_id, page_name=zone.page_name,
-    )
     if block.extra_passives:
         _place_extra_passives(ctx, block.extra_passives, zone=zone, start_x=ox2 + 70.0, center_y=cy, block_id=block.block_id, page_name=zone.page_name)
 
@@ -1508,6 +1989,18 @@ def _synth_mcu_core(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloca
         block_id=block.block_id,
     )
     _finalize_block_pins(ctx, block, rec, pins, pin_to_net)
+    rec, pins = _shift_component_right_for_left_margin(
+        ctx,
+        device=dev,
+        designator=des,
+        rec=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        x0=x0,
+        page_name=zone.page_name,
+        role="mcu_core",
+        category="ic",
+    )
     route_ic_pins_zero_crossing(
         ctx.eda,
         ctx.handle,
@@ -1516,6 +2009,7 @@ def _synth_mcu_core(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloca
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     bbox = pins_bounding_box(pins)
@@ -1541,6 +2035,7 @@ def _synth_mcu_core(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloca
             graph=ctx.graph,
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
 
     # Boot strapping resistor (pull-down for STM32 BOOT0, pull-up for ESP32 IO0/GPIO0)
@@ -1559,23 +2054,29 @@ def _synth_mcu_core(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloca
             role="mcu_boot_strap",
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
 
-    # MCU VDD decoupling bank (10uF + 100nF)
-    col2_x = snap_grid(col1_x + 70.0, MAJOR_GRID)
-    place_and_wire_vertical_cap(
-        ctx.eda, ctx.handle, device=c10u_dev, designator=ctx.des_alloc.claim(prefix="C"),
-        x=col2_x, y=snap_grid(y0 + 230.0, MAJOR_GRID), rail_net=vdd_rail, ground_net=gnd,
-        graph=ctx.graph, role="mcu_bulk_cap", block_id=block.block_id, page_name=zone.page_name,
-    )
-    place_and_wire_vertical_cap(
-        ctx.eda, ctx.handle, device=c100n_dev, designator=ctx.des_alloc.claim(prefix="C"),
-        x=col2_x, y=snap_grid(y0 + 90.0, MAJOR_GRID), rail_net=vdd_rail, ground_net=gnd,
-        graph=ctx.graph, role="mcu_hf_cap", block_id=block.block_id, page_name=zone.page_name,
+    # MCU VDD decoupling bank (10uF + 100nF) shares a single 3V3 top bus.
+    col2_x = snap_grid(col1_x + 50.0, MAJOR_GRID)
+    place_and_wire_cap_bank(
+        ctx.eda,
+        ctx.handle,
+        devices=[c10u_dev, c100n_dev],
+        designators=[ctx.des_alloc.claim(prefix="C"), ctx.des_alloc.claim(prefix="C")],
+        x=col2_x,
+        y=snap_grid(y0 + 230.0, MAJOR_GRID),
+        rail_net=vdd_rail,
+        ground_net=gnd,
+        graph=ctx.graph,
+        roles=["mcu_bulk_cap", "mcu_hf_cap"],
+        block_id=block.block_id,
+        page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     if block.extra_passives:
-        _place_extra_passives(ctx, block.extra_passives, zone=zone, start_x=col2_x + 70.0, center_y=cy, block_id=block.block_id, page_name=zone.page_name)
+        _place_extra_passives(ctx, block.extra_passives, zone=zone, start_x=snap_grid(col2_x + 110.0, MAJOR_GRID), center_y=cy, block_id=block.block_id, page_name=zone.page_name)
 
     _draw_zone_frame(ctx, zone, block.display_title, block_id=block.block_id, subtitle=block.display_subtitle)
     return zone
@@ -1584,7 +2085,9 @@ def _synth_mcu_core(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloca
 def _synth_usb_uart_bridge(ctx: SynthesisContext, block: FunctionalBlockSpec) -> AllocatedZone:
     zone = _allocate_block_zone(ctx, block)
     x0, y0, x1, y1 = zone.rect
-    cy = snap_grid((y0 + y1) / 2.0, MAJOR_GRID)
+    # Keep the IC in the upper band so the crystal sandwich below (crystal at y0+160,
+    # load caps at y0+60 and their downward GND flags) stays inside the zone frame.
+    cy = snap_grid(y0 + 270.0, MAJOR_GRID)
     gnd = ctx.spec.ground_net
     vdd_rail = str(block.params.get("vdd_rail") or "3V3")
     vdd_v = ctx.rail_voltage(vdd_rail, 3.3)
@@ -1601,7 +2104,7 @@ def _synth_usb_uart_bridge(ctx: SynthesisContext, block: FunctionalBlockSpec) ->
         ctx.handle,
         device=dev,
         designator=des,
-        x=x0 + 180.0,
+        x=x0 + 320.0,
         y=cy,
         page_name=zone.page_name,
         role="usb_uart_bridge",
@@ -1686,31 +2189,43 @@ def _synth_usb_uart_bridge(ctx: SynthesisContext, block: FunctionalBlockSpec) ->
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     bbox = pins_bounding_box(pins)
-    cap_x = snap_grid(max(bbox[2] + 130.0, x0 + 360.0), MAJOR_GRID)
+    cap_x = snap_grid(max(bbox[2] + 150.0, x0 + 380.0), MAJOR_GRID)
     c100n = ctx.resolver.resolve_capacitor(100e-9, rail_voltage_v=vdd_v, preferred_lcsc="C14663")
     place_and_wire_vertical_cap(
         ctx.eda, ctx.handle, device=c100n, designator=ctx.des_alloc.claim(prefix="C"),
         x=cap_x, y=cy, rail_net=vdd_rail, ground_net=gnd, graph=ctx.graph,
         role="bridge_decoupling_cap", block_id=block.block_id, page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     shelf_x = cap_x
+    # Non-power auxiliary bridge caps (V3/R232) use long left-side NetLabel stubs; put them on
+    # a second row below the decoupling cap so each stub stays clear of neighboring caps/flags.
+    aux_y = snap_grid(cy - 110.0, MAJOR_GRID)
+    aux_slot = 0
     if v3_pin is not None and vdd_v >= 4.5:
-        shelf_x = snap_grid(shelf_x + 70.0, MAJOR_GRID)
+        aux_x = snap_grid(cap_x + aux_slot * 140.0, MAJOR_GRID)
+        aux_slot += 1
+        shelf_x = aux_x
         place_and_wire_vertical_cap(
             ctx.eda, ctx.handle, device=c100n, designator=ctx.des_alloc.claim(prefix="C"),
-            x=shelf_x, y=cy, rail_net=v3_net, ground_net=gnd, graph=ctx.graph,
+            x=aux_x, y=aux_y, rail_net=v3_net, ground_net=gnd, graph=ctx.graph,
             role="bridge_v3_cap", block_id=block.block_id, page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
     if r232_pin is not None:
-        shelf_x = snap_grid(shelf_x + 70.0, MAJOR_GRID)
+        aux_x = snap_grid(cap_x + aux_slot * 140.0, MAJOR_GRID)
+        aux_slot += 1
+        shelf_x = aux_x
         place_and_wire_vertical_cap(
             ctx.eda, ctx.handle, device=c100n, designator=ctx.des_alloc.claim(prefix="C"),
-            x=shelf_x, y=cy, rail_net=r232_net, ground_net=gnd, graph=ctx.graph,
+            x=aux_x, y=aux_y, rail_net=r232_net, ground_net=gnd, graph=ctx.graph,
             role="bridge_r232_cap", block_id=block.block_id, page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
 
     if has_crystal_pins:
@@ -1726,8 +2241,8 @@ def _synth_usb_uart_bridge(ctx: SynthesisContext, block: FunctionalBlockSpec) ->
             ctx.handle,
             crystal_device=crystal_dev,
             crystal_designator=ctx.des_alloc.claim(prefix="Y"),
-            x=snap_grid(x0 + 140.0, MAJOR_GRID),
-            y=snap_grid(y0 + 130.0, MAJOR_GRID),
+            x=snap_grid(x0 + 150.0, MAJOR_GRID),
+            y=snap_grid(y0 + 160.0, MAJOR_GRID),
             net_a=xi_net,
             net_b=xo_net,
             ground_net=gnd,
@@ -1737,6 +2252,7 @@ def _synth_usb_uart_bridge(ctx: SynthesisContext, block: FunctionalBlockSpec) ->
             load_cap_designator_b=ctx.des_alloc.claim(prefix="C"),
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
 
     if block.extra_passives:
@@ -1803,6 +2319,7 @@ def _synth_i2c_peripheral(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     bbox = pins_bounding_box(pins)
@@ -1812,6 +2329,7 @@ def _synth_i2c_peripheral(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
         ctx.eda, ctx.handle, device=c100n, designator=ctx.des_alloc.claim(prefix="C"),
         x=next_x, y=cy, rail_net=vdd_rail, ground_net=gnd, graph=ctx.graph,
         role="i2c_decoupling_cap", block_id=block.block_id, page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     next_x += 90.0
 
@@ -1836,6 +2354,7 @@ def _synth_i2c_peripheral(ctx: SynthesisContext, block: FunctionalBlockSpec) -> 
                 role="i2c_pullup",
                 block_id=block.block_id,
                 page_name=zone.page_name,
+                geometry_sink=_geo(ctx, block.block_id),
             )
             next_x += max(90.0, signal_stub_length(sig_net) + 30.0)
 
@@ -1931,6 +2450,7 @@ def _synth_generic_ic_module(ctx: SynthesisContext, block: FunctionalBlockSpec) 
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     bbox = pins_bounding_box(pins)
@@ -1941,6 +2461,7 @@ def _synth_generic_ic_module(ctx: SynthesisContext, block: FunctionalBlockSpec) 
             ctx.eda, ctx.handle, device=c100n, designator=ctx.des_alloc.claim(prefix="C"),
             x=next_x, y=cy, rail_net=vdd_rail, ground_net=gnd, graph=ctx.graph,
             role="ic_decoupling_cap", block_id=block.block_id, page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
         next_x += 70.0
 
@@ -1964,7 +2485,7 @@ def _synth_header_io(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloc
         device=dev,
         designator=des,
         x=x0 + 130.0,
-        y=cy,
+        y=snap_grid(cy - 20.0, MAJOR_GRID),
         page_name=zone.page_name,
         role="header_io",
         block_id=block.block_id,
@@ -1991,6 +2512,18 @@ def _synth_header_io(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloc
                 pin_to_net[p.pin_number] = sig_s
     _apply_explicit_bindings(pins, block.pin_bindings, pin_to_net)
     _finalize_block_pins(ctx, block, rec, pins, pin_to_net)
+    rec, pins = _shift_component_right_for_left_margin(
+        ctx,
+        device=dev,
+        designator=des,
+        rec=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        x0=x0,
+        page_name=zone.page_name,
+        role="header_io",
+        category="connector",
+    )
 
     route_ic_pins_zero_crossing(
         ctx.eda,
@@ -2000,6 +2533,7 @@ def _synth_header_io(ctx: SynthesisContext, block: FunctionalBlockSpec) -> Alloc
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     _draw_zone_frame(ctx, zone, block.display_title, block_id=block.block_id, subtitle=block.display_subtitle)
     return zone
@@ -2075,6 +2609,7 @@ def _synth_liion_charger(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     bbox = pins_bounding_box(pins)
@@ -2094,6 +2629,7 @@ def _synth_liion_charger(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         role="charger_prog_resistor",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     c_in = ctx.resolver.resolve_capacitor(10e-6, rail_voltage_v=vin_v, preferred_lcsc="C19702")
     c_bat = ctx.resolver.resolve_capacitor(10e-6, rail_voltage_v=4.2, preferred_lcsc="C19702")
@@ -2110,6 +2646,7 @@ def _synth_liion_charger(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         role="charger_vin_cap",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     place_and_wire_vertical_cap(
         ctx.eda,
@@ -2124,6 +2661,7 @@ def _synth_liion_charger(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         role="charger_bat_cap",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     if block.extra_passives:
         _place_extra_passives(ctx, block.extra_passives, zone=zone, start_x=base_x + 210.0, center_y=cy, block_id=block.block_id, page_name=zone.page_name)
@@ -2188,6 +2726,7 @@ def _synth_mosfet_driver(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         pin_to_net=pin_to_net,
         graph=ctx.graph,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
 
     bbox = pins_bounding_box(pins)
@@ -2209,6 +2748,7 @@ def _synth_mosfet_driver(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         category="resistor",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     r_pd = ctx.resolver.resolve_resistor(pulldown_ohms, footprint="0603")
     place_and_wire_vertical_resistor(
@@ -2224,6 +2764,7 @@ def _synth_mosfet_driver(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
         role="mosfet_gate_pulldown",
         block_id=block.block_id,
         page_name=zone.page_name,
+        geometry_sink=_geo(ctx, block.block_id),
     )
     if add_flyback:
         if not load_rail:
@@ -2244,6 +2785,7 @@ def _synth_mosfet_driver(ctx: SynthesisContext, block: FunctionalBlockSpec) -> A
             graph=ctx.graph,
             block_id=block.block_id,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
     if block.extra_passives:
         _place_extra_passives(ctx, block.extra_passives, zone=zone, start_x=base_x + 340.0, center_y=cy, block_id=block.block_id, page_name=zone.page_name)
@@ -2301,6 +2843,7 @@ def _synth_button_bank(ctx: SynthesisContext, block: FunctionalBlockSpec) -> All
             page_name=zone.page_name,
             debounce_cap_device=debounce_dev,
             debounce_cap_designator=ctx.des_alloc.claim(prefix="C") if add_debounce else "",
+            geometry_sink=_geo(ctx, block.block_id),
         )
         if r_pu is not None:
             place_and_wire_vertical_resistor(
@@ -2316,6 +2859,7 @@ def _synth_button_bank(ctx: SynthesisContext, block: FunctionalBlockSpec) -> All
                 role="button_pullup",
                 block_id=block.block_id,
                 page_name=zone.page_name,
+                geometry_sink=_geo(ctx, block.block_id),
             )
     if block.extra_passives:
         _place_extra_passives(
@@ -2452,6 +2996,7 @@ def _synth_custom_subcircuit(ctx: SynthesisContext, block: FunctionalBlockSpec) 
             pin_to_net=pin_to_net,
             graph=ctx.graph,
             page_name=zone.page_name,
+            geometry_sink=_geo(ctx, block.block_id),
         )
         for p in pins:
             if p.pin_number not in pin_to_net:

@@ -32,9 +32,9 @@ SHEET_SPECS: dict[str, dict[str, Any]] = {
     "A3": {
         "template_title": "Drawing-Symbol_A3",
         "size": "A3",
-        "width": 1665.0,
-        "height": 1180.0,
-        "bounds": (45.0, 40.0, 1620.0, 1140.0),
+        "width": 1655.0,
+        "height": 1170.0,
+        "bounds": (45.0, 40.0, 1610.0, 1130.0),
     },
 }
 
@@ -381,12 +381,6 @@ def seed_sheet_pages(
     if want not in SHEET_SPECS:
         raise EdaCliError(
             f"不支持的图纸尺寸 {sheet_size!r}（仅支持 {sorted(SHEET_SPECS)}）。",
-            code="SYNTH_PAGE_SIZE_MISMATCH",
-        )
-    if want == "A3":
-        raise EdaCliError(
-            "当前模板包仅提供 A4 图页模板，A3 图纸缺少可用模板（Drawing-Symbol_A3），"
-            "已按防静默降级策略拒绝合成。请改用 A4 或补充 A3 模板后再试。",
             code="SYNTH_PAGE_SIZE_MISMATCH",
         )
     requested = [n.strip() for n in page_names if n and n.strip()]

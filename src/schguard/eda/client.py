@@ -1449,6 +1449,7 @@ return { sysLibUuid, out };
                         "compact": bool(entry.get("compact", False)),
                         "fallbackX": entry.get("fallbackX"),
                         "fallbackY": entry.get("fallbackY"),
+                        "forcePosition": bool(entry.get("forcePosition", False)),
                     }
                 )
             if not items:
@@ -1568,7 +1569,14 @@ for (const pg of pages) {
     const oldX = attrCoord(target, 'getState_X', 'x');
     const oldY = attrCoord(target, 'getState_Y', 'y');
     const props = { value: displayText, valueVisible: true };
-    if (!(wasVisible && oldX !== null && oldY !== null)) {
+    if (
+      item.forcePosition &&
+      typeof item.fallbackX === 'number' &&
+      typeof item.fallbackY === 'number'
+    ) {
+      props.x = item.fallbackX;
+      props.y = item.fallbackY;
+    } else if (!(wasVisible && oldX !== null && oldY !== null)) {
       let px = null;
       let py = null;
       if (item.compact && desAttr) {

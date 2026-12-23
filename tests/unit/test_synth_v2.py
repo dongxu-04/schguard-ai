@@ -11,6 +11,9 @@ from typer.testing import CliRunner
 
 from schguard import cli
 from schguard.core.ir import ComponentIR, PinConnection, SchematicIR
+from schguard.core.knowledge import ChipSpecCard
+from schguard.eco.bom_matcher import VERIFIED_BASIC_RESISTORS
+from schguard.eco.layout import signal_stub_length
 from schguard.eda import DeviceRecord, EdaCliError, PinGeometry, ProjectIdentity, SessionHandle
 from schguard.synth import (
     BlockKind,
@@ -21,9 +24,12 @@ from schguard.synth import (
     IntendedCircuitGraph,
     PassiveAttachmentSpec,
     PlacedComponentRecord,
+    RoutingEnvelope,
     check_topology_isomorphism,
     compute_direct_wire_ratio,
+    estimate_ic_side_reaches,
     find_label_component_collisions,
+    find_netflag_collisions,
     render_schematic_preview_markdown,
     run_preflight,
     synthesize_board,
@@ -32,16 +38,24 @@ from schguard.synth.blocks import (
     SynthesisContext,
     _apply_explicit_bindings,
     _draw_zone_frame,
+    _ExtraCell,
+    _place_extra_cell,
     _place_extra_passives,
+    _shift_component_right_for_left_margin,
+    _snap_led_current_limit_ohms,
     _synth_header_io,
+    _synth_ldo_regulator,
+    _synth_usbc_power_in,
 )
-from schguard.synth.placer import AllocatedZone, ZoneShelfPacker
-from schguard.synth.resolver import _looks_like_capacitor
+from schguard.synth.placer import AllocatedZone, ZoneShelfPacker, place_component_grid_aligned
+from schguard.synth.resolver import CatalogResolver, _looks_like_capacitor
 from schguard.synth.router import (
     pick_crystal_signal_pins,
+    place_and_wire_cap_bank,
     place_and_wire_crystal_sandwich,
     place_and_wire_led_chain,
     place_and_wire_tactile_button,
+    route_ic_pins_zero_crossing,
 )
 
 runner = CliRunner()
@@ -63,6 +77,12 @@ _FAKE_SYMBOLS: dict[str, list[tuple[str, str, float, float]]] = {
         ("3", "3", 40.0, 20.0),
         ("4", "4", 40.0, -20.0),
     ],
+    "TEST_LDO_EN_WIDE": [
+        ("1", "GND", -100.0, 20.0),
+        ("2", "EN", -100.0, 10.0),
+        ("3", "VIN", -100.0, -10.0),
+        ("4", "VOUT", 120.0, 0.0),
+    ],
     "TEST_XTAL_2P": [("1", "1", -40.0, 0.0), ("2", "2", 40.0, 0.0)],
     "TEST_XTAL_4P": [
         ("1", "1", -40.0, 0.0),
@@ -71,6 +91,22 @@ _FAKE_SYMBOLS: dict[str, list[tuple[str, str, float, float]]] = {
         ("4", "4", 0.0, 60.0),
     ],
     "TEST_HEADER_2P": [("1", "1", -30.0, 0.0), ("2", "2", 30.0, 0.0)],
+    "TEST_LDO": [
+        ("1", "GND", -45.0, 10.0),
+        ("2", "VOUT", -45.0, 0.0),
+        ("3", "VIN", -45.0, -10.0),
+        ("4", "VOUT", 45.0, 0.0),
+    ],
+    "TEST_USBC": [
+        ("A1B12", "GND", -35.0, 55.0, "left"),
+        ("A4B9", "VBUS", -35.0, 45.0, "left"),
+        ("A5", "CC1", -35.0, 25.0, "left"),
+        ("B5", "CC2", -35.0, -35.0, "left"),
+        ("B4A9", "VBUS", -35.0, -45.0, "left"),
+        ("B1A12", "GND", -35.0, -55.0, "left"),
+        ("13", "EH", 35.0, 55.0, "right"),
+        ("14", "EH", 35.0, -55.0, "right"),
+    ],
 }
 
 
@@ -110,17 +146,28 @@ class FakeEda:
         rad = math.radians(float(comp["rotation"]))
         cos_r, sin_r = math.cos(rad), math.sin(rad)
         out: list[PinGeometry] = []
-        for number, name, dx, dy in template:
+        for entry in template:
+            number, name, dx, dy = entry[0], entry[1], entry[2], entry[3]
+            side_override = entry[4] if len(entry) > 4 else ""
             if comp["mirror"]:
                 dx = -dx
             rx = dx * cos_r - dy * sin_r
             ry = dx * sin_r + dy * cos_r
+            if side_override:
+                side = side_override
+                if comp["mirror"]:
+                    side = {"left": "right", "right": "left"}.get(side, side)
+            elif abs(rx) >= abs(ry):
+                side = "right" if rx >= 0 else "left"
+            else:
+                side = "top" if ry >= 0 else "bottom"
             out.append(
                 PinGeometry(
                     pin_number=number,
                     pin_name=name,
                     x=comp["x"] + rx,
                     y=comp["y"] + ry,
+                    side=side,
                 )
             )
         return out
@@ -207,6 +254,25 @@ def _handle() -> SessionHandle:
 
 def _dev(name: str, lcsc: str = "") -> DeviceRecord:
     return DeviceRecord(uuid=name, library_uuid="lib", name=name, lcsc_id=lcsc or name, mpn=name)
+
+
+class _FixedZonePacker:
+    """Test packer returning a fixed pre-sized zone for wide-symbol layout assertions."""
+
+    def __init__(self, rect: tuple[float, float, float, float]) -> None:
+        self.rect = rect
+
+    def allocate_zone(
+        self,
+        *,
+        width: float,
+        height: float,
+        preferred_page: str | None = None,
+        allow_auto_page: bool = True,
+        create_page_fn: Any = None,
+    ) -> AllocatedZone:
+        del width, height, preferred_page, allow_auto_page, create_page_fn
+        return AllocatedZone(page_name="P1", rect=self.rect)
 
 
 def test_apply_explicit_bindings_fails_closed_on_unmatched_key() -> None:
@@ -541,6 +607,259 @@ class _ExtraPassiveResolver:
         self, *, forward_v: float = 2.0, color: str = "red", footprint: str = "0603", preferred_lcsc: str = ""
     ) -> DeviceRecord:
         return _dev("TEST_LED_A_LEFT", preferred_lcsc or "C_LED")
+
+
+def test_route_merges_same_side_power_rail_into_single_trunk_and_zero_crossing() -> None:
+    fake = FakeEda()
+    pins = [
+        PinGeometry(pin_number="1", pin_name="VBAT", x=200.0, y=500.0, side="left"),
+        PinGeometry(pin_number="2", pin_name="PA0", x=200.0, y=480.0, side="left"),
+        PinGeometry(pin_number="3", pin_name="PA1", x=200.0, y=460.0, side="left"),
+        PinGeometry(pin_number="4", pin_name="PA2", x=200.0, y=440.0, side="left"),
+        PinGeometry(pin_number="5", pin_name="VDDA", x=200.0, y=420.0, side="left"),
+        PinGeometry(pin_number="6", pin_name="VDD_1", x=200.0, y=400.0, side="left"),
+    ]
+    pin_to_net = {
+        "1": "3V3",
+        "2": "SIG1",
+        "3": "SIG2",
+        "4": "SIG3",
+        "5": "3V3",
+        "6": "3V3",
+    }
+    graph = IntendedCircuitGraph()
+    rec = PlacedComponentRecord(
+        designator="U2",
+        page_name="P1",
+        x=280.0,
+        y=450.0,
+        bbox=(185.0, 385.0, 215.0, 515.0),
+    )
+    graph.register_component(rec)
+    env = route_ic_pins_zero_crossing(
+        fake,  # type: ignore[arg-type]
+        _handle(),
+        comp_record=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        graph=graph,
+        page_name="P1",
+    )
+    assert isinstance(env, RoutingEnvelope)
+    # All three 3V3 pins collapse into ONE outer Power flag/trunk (old router emitted 3).
+    flags_3v3 = [f for f in fake.flags if f["net"] == "3V3"]
+    assert len(flags_3v3) == 1
+    # Left reach is compact (single outer lane beyond the inner signal stubs) and reported identically.
+    assert env.left_reach == estimate_ic_side_reaches(pins, pin_to_net, rec.x, rec.y)["left"]
+    assert env.left_reach <= 125.0
+
+    # No orthogonal wire crossing: a vertical segment must never pass strictly through a horizontal span.
+    horizontal: list[tuple[float, float, float]] = []
+    vertical: list[tuple[float, float, float]] = []
+    for pts in fake.wires:
+        for p0, p1 in zip(pts, pts[1:], strict=False):
+            if abs(p0[1] - p1[1]) < 1e-6 and abs(p0[0] - p1[0]) > 1e-6:
+                horizontal.append((min(p0[0], p1[0]), max(p0[0], p1[0]), p0[1]))
+            elif abs(p0[0] - p1[0]) < 1e-6 and abs(p0[1] - p1[1]) > 1e-6:
+                vertical.append((p0[0], min(p0[1], p1[1]), max(p0[1], p1[1])))
+    for vx, vy0, vy1 in vertical:
+        for hx0, hx1, hy in horizontal:
+            if vy0 < hy < vy1 and hx0 < vx < hx1:
+                raise AssertionError(f"wire crossing at ({vx}, {hy})")
+    # One vertical trunk only, reaching all three 3V3 pin ys.
+    trunk_xs = {round(v[0], 3) for v in vertical}
+    assert len(trunk_xs) == 1
+    trunk_x = next(iter(trunk_xs))
+    for pin_y in (500.0, 420.0, 400.0):
+        assert any(
+            abs(hx0 - trunk_x) < 1e-6 and abs(hx1 - 200.0) < 1e-6 and abs(hy - pin_y) < 1e-6
+            for hx0, hx1, hy in horizontal
+        )
+
+
+def test_right_side_signal_labels_never_inside_component_bbox() -> None:
+    from schguard.eda import CanvasElement
+
+    fake = FakeEda()
+    pins = [
+        PinGeometry(pin_number="1", pin_name="SIG_A", x=400.0, y=300.0, side="right"),
+        PinGeometry(pin_number="2", pin_name="LONG_SIGNAL_NAME", x=400.0, y=280.0, side="right"),
+    ]
+    pin_to_net = {"1": "SIG_A", "2": "LONG_SIGNAL_NAME"}
+    graph = IntendedCircuitGraph()
+    rec = PlacedComponentRecord(
+        designator="U3",
+        page_name="P1",
+        x=320.0,
+        y=290.0,
+        bbox=(385.0, 265.0, 415.0, 315.0),
+    )
+    graph.register_component(rec)
+    route_ic_pins_zero_crossing(
+        fake,  # type: ignore[arg-type]
+        _handle(),
+        comp_record=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        graph=graph,
+        page_name="P1",
+    )
+    assert fake.labels
+    for lbl in fake.labels:
+        assert lbl["x"] >= 420.0  # pin.x + 20, strictly outside bbox pad_x = 15
+    elements = {
+        "P1": [
+            CanvasElement(type="NetLabel", net=lbl["net"], x=lbl["x"], y=lbl["y"])
+            for lbl in fake.labels
+        ]
+    }
+    assert find_label_component_collisions(elements, graph) == []
+
+
+def test_find_netflag_collisions_flags_close_and_coincident_flags() -> None:
+    from schguard.eda import CanvasElement
+
+    close = {
+        "P1": [
+            CanvasElement(type="NetFlag", net="VBUS", x=100.0, y=100.0),
+            CanvasElement(type="NetFlag", net="VBUS", x=110.0, y=110.0),
+        ]
+    }
+    hits = find_netflag_collisions(close)
+    assert len(hits) == 1
+    assert "VBUS" in hits[0]
+
+    coincident = {
+        "P1": [
+            CanvasElement(type="NetFlag", net="3V3", x=200.0, y=200.0),
+            CanvasElement(type="NetFlag", net="3V3", x=200.0, y=200.0),
+        ]
+    }
+    assert len(find_netflag_collisions(coincident)) == 1
+
+    far_apart = {
+        "P1": [
+            CanvasElement(type="NetFlag", net="VBUS", x=100.0, y=100.0),
+            CanvasElement(type="NetFlag", net="GND", x=100.0, y=160.0),
+            CanvasElement(type="NetFlag", net="3V3", x=200.0, y=100.0),
+        ]
+    }
+    assert find_netflag_collisions(far_apart) == []
+
+
+def test_led_indicator_snaps_computed_resistor_to_basic_part_and_passes_footprint() -> None:
+    snapped = _snap_led_current_limit_ohms(650.0, "0603")
+    assert snapped == 680.0
+    assert snapped in {float(v) for v, _cid in VERIFIED_BASIC_RESISTORS["0603"]}
+
+    class _LedResolver:
+        def __init__(self) -> None:
+            self.resistor_ohms: list[float] = []
+            self.led_kwargs: dict[str, Any] = {}
+
+        def resolve_resistor(
+            self, ohms: float, *, footprint: str = "0603", preferred_lcsc: str = ""
+        ) -> DeviceRecord:
+            self.resistor_ohms.append(float(ohms))
+            return _dev("TEST_RES_H", preferred_lcsc or "C23228")
+
+        def resolve_led(
+            self,
+            *,
+            forward_v: float = 2.0,
+            color: str = "red",
+            footprint: str = "0603",
+            preferred_lcsc: str = "",
+        ) -> DeviceRecord:
+            self.led_kwargs = {
+                "forward_v": forward_v,
+                "color": color,
+                "footprint": footprint,
+                "preferred_lcsc": preferred_lcsc,
+            }
+            return _dev("TEST_LED_A_LEFT", preferred_lcsc or "C_LED_GREEN")
+
+        def get_by_lcsc(self, lcsc_id: str) -> DeviceRecord:
+            return _dev("TEST_LED_A_LEFT", lcsc_id)
+
+    fake = FakeEda()
+    resolver = _LedResolver()
+    spec = BoardSynthesisSpec(
+        project_name="led_snap",
+        power_rails={"3V3": 3.3, "GND": 0.0},
+        blocks=[FunctionalBlockSpec(block_id="mcu", title="MCU", kind=BlockKind.MCU_CORE)],
+    )
+    graph = IntendedCircuitGraph()
+    ctx = SynthesisContext(
+        eda=fake,  # type: ignore[arg-type]
+        handle=_handle(),
+        spec=spec,
+        resolver=resolver,  # type: ignore[arg-type]
+        packer=ZoneShelfPacker(sheet_size="A4", initial_page="P1"),
+        des_alloc=DesignatorAllocator(),
+        graph=graph,
+    )
+    zone = AllocatedZone(page_name="P1", rect=(0.0, 0.0, 800.0, 600.0))
+    cell = _ExtraCell(
+        item=PassiveAttachmentSpec(
+            kind="led_indicator",
+            net_a="3V3",
+            net_b="GND",
+            led_color="green",
+            current_ma=2.0,
+            footprint="0603",
+        ),
+        kind="led_indicator",
+        width=300.0,
+        height=120.0,
+    )
+    _place_extra_cell(
+        ctx,
+        cell,
+        zone=zone,
+        cell_x=100.0,
+        row_top=500.0,
+        block_id="mcu",
+        page_name="P1",
+    )
+    assert resolver.resistor_ohms == [680.0]
+    assert resolver.led_kwargs["color"] == "green"
+    assert resolver.led_kwargs["footprint"] == "0603"
+
+    # Explicit user-specified ohms must be respected verbatim (no snapping).
+    resolver_explicit = _LedResolver()
+    ctx_explicit = SynthesisContext(
+        eda=FakeEda(),  # type: ignore[arg-type]
+        handle=_handle(),
+        spec=spec,
+        resolver=resolver_explicit,  # type: ignore[arg-type]
+        packer=ZoneShelfPacker(sheet_size="A4", initial_page="P1"),
+        des_alloc=DesignatorAllocator(),
+        graph=IntendedCircuitGraph(),
+    )
+    explicit_cell = _ExtraCell(
+        item=PassiveAttachmentSpec(
+            kind="led_indicator",
+            net_a="3V3",
+            net_b="GND",
+            led_color="green",
+            ohms=1234.0,
+            footprint="0603",
+        ),
+        kind="led_indicator",
+        width=300.0,
+        height=120.0,
+    )
+    _place_extra_cell(
+        ctx_explicit,
+        explicit_cell,
+        zone=zone,
+        cell_x=100.0,
+        row_top=500.0,
+        block_id="mcu",
+        page_name="P1",
+    )
+    assert resolver_explicit.resistor_ohms == [1234.0]
 
 
 def test_extra_passives_wrap_inside_zone_and_frame_encloses_block() -> None:
@@ -910,6 +1229,597 @@ def test_crystal_sandwich_binds_electrodes_and_grounds_shell() -> None:
     assert cap_nets[("C30", "1")] == "GND"
     assert cap_nets[("C31", "2")] == "OSC_OUT"
     assert cap_nets[("C31", "1")] == "GND"
+    assert compute_direct_wire_ratio(graph) > 0.0
+    assert ("Y1", "1") in graph.direct_wire_pins
+    assert ("C30", "2") in graph.direct_wire_pins
+    assert ("Y1", "3") in graph.direct_wire_pins
+    assert ("C31", "2") in graph.direct_wire_pins
+    # Any shell-GND wire must never cross the electrode-to-load-cap horizontal segments
+    # (Y1 left/right electrodes are at y=200, load caps below at y=100).
+    electrode_horizontals: list[tuple[float, float, float]] = []
+    for pts in fake.wires:
+        for p0, p1 in zip(pts, pts[1:], strict=False):
+            if abs(p0[1] - 200.0) < 1e-6 and abs(p1[1] - 200.0) < 1e-6:
+                electrode_horizontals.append((min(p0[0], p1[0]), max(p0[0], p1[0]), 200.0))
+    assert len(electrode_horizontals) == 2
+    shell_wires = [
+        pts
+        for pts in fake.wires
+        if all(abs(p[1] - 200.0) > 1e-6 or not (220.0 <= p[0] <= 380.0) for p in pts)
+    ]
+    for pts in shell_wires:
+        for p0, p1 in zip(pts, pts[1:], strict=False):
+            if abs(p0[0] - p1[0]) < 1e-6:  # vertical
+                vx = p0[0]
+                vy0, vy1 = sorted((p0[1], p1[1]))
+                for hx0, hx1, hy in electrode_horizontals:
+                    assert not (vy0 <= hy <= vy1 and hx0 - 1e-6 <= vx <= hx1 + 1e-6)
+            elif abs(p0[1] - p1[1]) < 1e-6:  # horizontal
+                hy = p0[1]
+                hx0, hx1 = sorted((p0[0], p1[0]))
+                for ex0, ex1, ey in electrode_horizontals:
+                    assert not (abs(hy - ey) < 1e-6 and max(hx0, ex0) <= min(hx1, ex1))
+
+
+def test_ldo_direct_bus_has_single_vbus_flag_zero_overlap_and_marks_direct_wires() -> None:
+    class _LdoResolver:
+        def resolve_primary_device(self, block: FunctionalBlockSpec) -> DeviceRecord:
+            return _dev("TEST_LDO", "C6186")
+
+        def resolve_chip_spec(self, dev: DeviceRecord, **kwargs: Any) -> tuple[ChipSpecCard, None]:
+            return (
+                ChipSpecCard(lcsc_id="C6186", mpn="AMS1117-3.3", vin_max_v=15.0, dropout_v=1.1),
+                None,
+            )
+
+        def resolve_capacitor(
+            self, farads: float, *, rail_voltage_v: float = 5.0, footprint: str = "0603", preferred_lcsc: str = ""
+        ) -> DeviceRecord:
+            return _dev("TEST_CAP_H", preferred_lcsc or "C_CAP")
+
+        def resolve_resistor(
+            self, ohms: float, *, footprint: str = "0603", preferred_lcsc: str = ""
+        ) -> DeviceRecord:
+            return _dev("TEST_RES_H", preferred_lcsc or "C_RES")
+
+        def get_by_lcsc(self, lcsc_id: str) -> DeviceRecord:
+            return _dev("TEST_CAP_H", lcsc_id)
+
+    fake = FakeEda()
+    resolver = _LdoResolver()
+    spec = BoardSynthesisSpec(
+        project_name="ldo_direct",
+        power_rails={"VBUS": 5.0, "3V3": 3.3},
+        blocks=[
+            FunctionalBlockSpec(
+                block_id="ldo_3v3",
+                title="5V -> 3.3V LDO",
+                kind=BlockKind.LDO_REGULATOR,
+                primary_lcsc="C6186",
+                params={"vin_rail": "VBUS", "vout_rail": "3V3", "vout_v": 3.3},
+            )
+        ],
+    )
+    graph = IntendedCircuitGraph()
+    ctx = SynthesisContext(
+        eda=fake,  # type: ignore[arg-type]
+        handle=_handle(),
+        spec=spec,
+        resolver=resolver,  # type: ignore[arg-type]
+        packer=ZoneShelfPacker(sheet_size="A4", initial_page="P1"),
+        des_alloc=DesignatorAllocator(),
+        graph=graph,
+    )
+    _synth_ldo_regulator(ctx, spec.blocks[0])
+
+    vbus_flags = [f for f in fake.flags if f["net"] == "VBUS"]
+    assert len(vbus_flags) == 1
+    from schguard.eda import CanvasElement
+
+    flag_elements = {
+        "P1": [
+            CanvasElement(type="NetFlag", net=f["net"], x=f["x"], y=f["y"])
+            for f in fake.flags
+        ]
+    }
+    assert find_netflag_collisions(flag_elements) == []
+    direct_pairs = {(d.upper(), p) for d, p in graph.direct_wire_pins}
+    assert ("U1", "3") in direct_pairs  # VIN -> C_in.top
+    assert ("U1", "4") in direct_pairs  # right VOUT -> output cap bank bus
+    cap_designators = [c.designator for c in graph.components if c.category == "capacitor"]
+    for des in cap_designators:
+        assert (des.upper(), "2") in direct_pairs
+    assert compute_direct_wire_ratio(graph) > 0.0
+
+
+def test_usbc_places_cc_pulldowns_clear_of_j1_vbus_trunk() -> None:
+    class _UsbcResolver:
+        def resolve_primary_device(self, block: FunctionalBlockSpec) -> DeviceRecord:
+            return _dev("TEST_USBC", "C2765186")
+
+        def resolve_resistor(
+            self, ohms: float, *, footprint: str = "0603", preferred_lcsc: str = ""
+        ) -> DeviceRecord:
+            return _dev("TEST_RES_H", preferred_lcsc or "C23186")
+
+        def resolve_capacitor(
+            self, farads: float, *, rail_voltage_v: float = 5.0, footprint: str = "0603", preferred_lcsc: str = ""
+        ) -> DeviceRecord:
+            return _dev("TEST_CAP_H", preferred_lcsc or "C19702")
+
+        def get_by_lcsc(self, lcsc_id: str) -> DeviceRecord:
+            return _dev("TEST_CAP_H", lcsc_id)
+
+    fake = FakeEda()
+    spec = BoardSynthesisSpec(
+        project_name="usbc_direct",
+        power_rails={"VBUS": 5.0},
+        blocks=[
+            FunctionalBlockSpec(
+                block_id="usbc_in",
+                title="USB-C",
+                kind=BlockKind.USBC_POWER_IN,
+                primary_lcsc="C2765186",
+                params={"add_vbus_cap": True},
+            )
+        ],
+    )
+    graph = IntendedCircuitGraph()
+    ctx = SynthesisContext(
+        eda=fake,  # type: ignore[arg-type]
+        handle=_handle(),
+        spec=spec,
+        resolver=_UsbcResolver(),  # type: ignore[arg-type]
+        packer=ZoneShelfPacker(sheet_size="A4", initial_page="P1"),
+        des_alloc=DesignatorAllocator(),
+        graph=graph,
+    )
+    _synth_usbc_power_in(ctx, spec.blocks[0])
+    r_cc1 = next(c for c in graph.components if c.role == "usbc_cc1_pulldown")
+    vbus_flag_xs = [f["x"] for f in fake.flags if f["net"] == "VBUS"]
+    assert len(vbus_flag_xs) >= 2  # J1 VBUS trunk + VBUS bulk cap flag
+    j1_vbus_trunk_x = min(vbus_flag_xs)
+    r1_stub_min_x = r_cc1.x - signal_stub_length("USB_CC1")
+    assert r1_stub_min_x > j1_vbus_trunk_x + 10.0
+    from schguard.eda import CanvasElement
+
+    flag_elements = {
+        "P1": [
+            CanvasElement(type="NetFlag", net=f["net"], x=f["x"], y=f["y"])
+            for f in fake.flags
+        ]
+    }
+    assert find_netflag_collisions(flag_elements) == []
+
+
+def test_ldo_wide_shifted_placements_keep_ox1_clear_of_ic_and_cin_inside_zone() -> None:
+    class _WideLdoResolver:
+        def resolve_primary_device(self, block: FunctionalBlockSpec) -> DeviceRecord:
+            del block
+            return _dev("TEST_LDO_EN_WIDE", "C_LDO_WIDE")
+
+        def resolve_chip_spec(self, dev: DeviceRecord, **kwargs: Any) -> tuple[ChipSpecCard, None]:
+            del dev, kwargs
+            return (
+                ChipSpecCard(lcsc_id="C_LDO_WIDE", mpn="WIDE-LDO", vin_max_v=15.0, dropout_v=0.3),
+                None,
+            )
+
+        def resolve_capacitor(
+            self,
+            farads: float,
+            *,
+            rail_voltage_v: float = 5.0,
+            footprint: str = "0603",
+            preferred_lcsc: str = "",
+        ) -> DeviceRecord:
+            del farads, rail_voltage_v, footprint
+            return _dev("TEST_CAP_H", preferred_lcsc or "C_CAP")
+
+        def get_by_lcsc(self, lcsc_id: str) -> DeviceRecord:
+            return _dev("TEST_CAP_H", lcsc_id)
+
+    fake = FakeEda()
+    spec = BoardSynthesisSpec(
+        project_name="ldo_wide",
+        power_rails={"VBUS": 5.0, "3V3": 3.3},
+        blocks=[
+            FunctionalBlockSpec(
+                block_id="ldo_3v3",
+                title="5V -> 3.3V LDO",
+                kind=BlockKind.LDO_REGULATOR,
+                primary_lcsc="C_LDO_WIDE",
+                params={"vin_rail": "VBUS", "vout_rail": "3V3", "vout_v": 3.3},
+            )
+        ],
+    )
+    graph = IntendedCircuitGraph()
+    zone_rect = (60.0, 400.0, 1000.0, 760.0)
+    ctx = SynthesisContext(
+        eda=fake,  # type: ignore[arg-type]
+        handle=_handle(),
+        spec=spec,
+        resolver=_WideLdoResolver(),  # type: ignore[arg-type]
+        packer=_FixedZonePacker(zone_rect),  # type: ignore[arg-type]
+        des_alloc=DesignatorAllocator(),
+        graph=graph,
+    )
+    zone = _synth_ldo_regulator(ctx, spec.blocks[0])
+    ic = next(c for c in graph.components if c.role == "ldo_regulator")
+    cin = next(c for c in graph.components if c.role == "ldo_input_cap")
+    out_caps = [
+        c
+        for c in graph.components
+        if c.role in {"ldo_output_bulk_cap", "ldo_output_hf_cap"}
+    ]
+    assert len(out_caps) == 2
+    # Wide symbol + EN pin forces a real right shift and leaves room for C_in + its VBUS flag.
+    assert ic.x > 290.0
+    assert cin.x - 20.0 >= zone.rect[0] + 10.0
+    ic_bbox = ic.bbox
+    assert ic_bbox is not None
+    for cap in out_caps:
+        assert cap.bbox is not None
+        assert cap.bbox[0] > ic_bbox[2]
+        assert cap.x >= ic.x + 110.0
+    for gx0, gy0, gx1, gy1 in ctx.block_geometry_boxes[spec.blocks[0].block_id]:
+        assert gx0 >= zone.rect[0] - 1.0 and gy0 >= zone.rect[1] - 1.0
+        assert gx1 <= zone.rect[2] + 1.0 and gy1 <= zone.rect[3] + 1.0
+
+
+def test_cap_bank_unaligned_direct_left_pin_routes_and_registers_binding() -> None:
+    fake = FakeEda()
+    graph = IntendedCircuitGraph()
+    direct = PinGeometry(pin_number="4", pin_name="VOUT", x=300.0, y=205.0, side="right")
+    recs = place_and_wire_cap_bank(
+        fake,  # type: ignore[arg-type]
+        _handle(),
+        devices=[_dev("TEST_CAP_H", "C1"), _dev("TEST_CAP_H", "C2")],
+        designators=["C1", "C2"],
+        x=400.0,
+        y=200.0,
+        rail_net="3V3",
+        ground_net="GND",
+        graph=graph,
+        direct_left_pin=direct,
+        direct_left_designator="U1",
+        block_id="ldo",
+        page_name="P1",
+    )
+    assert len(recs) == 2
+    bindings = {(b.designator.upper(), b.pin_number): b.expected_net for b in graph.bindings}
+    assert bindings[("U1", "4")] == "3V3"
+    assert ("U1", "4") in {(d.upper(), p) for d, p in graph.direct_wire_pins}
+
+    horiz: list[tuple[float, float, float]] = []
+    vert: list[tuple[float, float, float]] = []
+    for pts in fake.wires:
+        for p0, p1 in zip(pts, pts[1:], strict=False):
+            if abs(p0[1] - p1[1]) < 1e-6 and abs(p0[0] - p1[0]) > 1e-6:
+                horiz.append((min(p0[0], p1[0]), max(p0[0], p1[0]), p0[1]))
+            elif abs(p0[0] - p1[0]) < 1e-6 and abs(p0[1] - p1[1]) > 1e-6:
+                vert.append((p0[0], min(p0[1], p1[1]), max(p0[1], p1[1])))
+    l_horiz = next(
+        (
+            h
+            for h in horiz
+            if abs(h[2] - 205.0) < 1e-6 and h[0] <= 300.0 + 1e-6 and h[1] > 300.5
+        ),
+        None,
+    )
+    assert l_horiz is not None
+    bend_x = l_horiz[1]
+    l_vert = next(
+        (
+            v
+            for v in vert
+            if abs(v[0] - bend_x) < 1e-6
+            and v[1] <= 205.0 + 1e-6
+            and v[2] >= 205.0 - 1e-6
+            and v[2] - v[1] > 1.0
+        ),
+        None,
+    )
+    assert l_vert is not None
+    bus_y = l_vert[2] if abs(l_vert[1] - 205.0) < 1e-6 else l_vert[1]
+    assert any(
+        abs(h[2] - bus_y) < 1e-6 and h[0] <= bend_x + 1e-6 and h[1] > bend_x
+        for h in horiz
+    )
+
+    # When the bank is not to the right of the pin, fall back to a right-side power flag.
+    fake_flag = FakeEda()
+    graph_flag = IntendedCircuitGraph()
+    direct_flag = PinGeometry(pin_number="4", pin_name="VOUT", x=300.0, y=205.0, side="right")
+    place_and_wire_cap_bank(
+        fake_flag,  # type: ignore[arg-type]
+        _handle(),
+        devices=[_dev("TEST_CAP_H", "C9")],
+        designators=["C9"],
+        x=100.0,
+        y=200.0,
+        rail_net="3V3",
+        ground_net="GND",
+        graph=graph_flag,
+        direct_left_pin=direct_flag,
+        direct_left_designator="U9",
+        block_id="ldo",
+        page_name="P1",
+    )
+    bindings_flag = {
+        (b.designator.upper(), b.pin_number): b.expected_net for b in graph_flag.bindings
+    }
+    assert bindings_flag[("U9", "4")] == "3V3"
+    assert ("U9", "4") not in {(d.upper(), p) for d, p in graph_flag.direct_wire_pins}
+    assert any(
+        f["net"] == "3V3" and f["x"] > 300.0 and f["y"] > 205.0 for f in fake_flag.flags
+    )
+
+
+def test_cap_bank_remove_failure_does_not_duplicate_capacitors() -> None:
+    class _FailingRemoveEda(FakeEda):
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_calls = 0
+
+        def add_component(self, handle: SessionHandle, **kwargs: Any) -> dict[str, Any]:
+            self.add_calls += 1
+            return super().add_component(handle, **kwargs)
+
+        def remove_component(
+            self,
+            handle: SessionHandle,
+            *,
+            primitive_id: str,
+            page_name: str | None = None,
+        ) -> None:
+            del handle, primitive_id, page_name
+            raise EdaCliError("remove failed", code="TEST_REMOVE_FAILED")
+
+    fake = _FailingRemoveEda()
+    graph = IntendedCircuitGraph()
+    direct = PinGeometry(pin_number="4", pin_name="VOUT", x=300.0, y=205.0, side="right")
+    with pytest.raises(EdaCliError) as exc:
+        place_and_wire_cap_bank(
+            fake,  # type: ignore[arg-type]
+            _handle(),
+            devices=[_dev("TEST_CAP_H", "C1")],
+            designators=["C1"],
+            x=400.0,
+            y=200.0,
+            rail_net="3V3",
+            ground_net="GND",
+            graph=graph,
+            direct_left_pin=direct,
+            direct_left_designator="U1",
+            block_id="ldo",
+            page_name="P1",
+        )
+    assert exc.value.code == "TEST_REMOVE_FAILED"
+    assert fake.add_calls == 1
+    assert len(fake.components) == 1
+
+
+def test_outer_power_trunk_flag_rises_above_top_side_pin() -> None:
+    fake = FakeEda()
+    pins = [
+        PinGeometry(pin_number="1", pin_name="SIG_TOP", x=340.0, y=360.0, side="right"),
+        PinGeometry(pin_number="2", pin_name="GND", x=340.0, y=340.0, side="right"),
+        PinGeometry(pin_number="3", pin_name="VBUS", x=340.0, y=320.0, side="right"),
+    ]
+    pin_to_net = {"1": "SIG_TOP", "2": "GND", "3": "VBUS"}
+    graph = IntendedCircuitGraph()
+    rec = PlacedComponentRecord(
+        designator="U5",
+        page_name="P1",
+        x=300.0,
+        y=340.0,
+        bbox=(325.0, 310.0, 355.0, 370.0),
+    )
+    graph.register_component(rec)
+    route_ic_pins_zero_crossing(
+        fake,  # type: ignore[arg-type]
+        _handle(),
+        comp_record=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        graph=graph,
+        page_name="P1",
+    )
+    vbus_flags = [f for f in fake.flags if f["net"] == "VBUS"]
+    assert len(vbus_flags) == 1
+    assert vbus_flags[0]["y"] > 360.0
+
+
+def test_resolve_capacitor_fallback_fetches_full_record_before_strict_validation() -> None:
+    class _CapFallbackEda:
+        def __init__(self) -> None:
+            self.get_calls: list[str] = []
+
+        def get_device_by_lcsc(self, handle: SessionHandle, lcsc_id: str) -> DeviceRecord:
+            del handle
+            self.get_calls.append(lcsc_id)
+            if lcsc_id == "C19702":
+                return DeviceRecord(
+                    uuid="basic_10u",
+                    lcsc_id="C19702",
+                    name="CL10A106KP8NNNC",
+                    mpn="CL10A106KP8NNNC",
+                    footprint="0603",
+                    value="10uF",
+                    description="容值:10uF;精度:±10%;额定电压:6.3V;温度系数:X5R;",
+                    jlc_part_class="Basic Part",
+                )
+            if lcsc_id == "C9900020910":
+                return DeviceRecord(
+                    uuid="junk",
+                    lcsc_id="C9900020910",
+                    name="CAP-SMD 4*5 10uF ±10% 16V",
+                    mpn="CAP-SMD 4*5 10uF ±10% 16V",
+                    footprint="CAP-SMD 4*5 10uF ±10% 16V",
+                )
+            if lcsc_id == "C1234567":
+                return DeviceRecord(
+                    uuid="good",
+                    lcsc_id="C1234567",
+                    name="C1206X7R106K500NT",
+                    mpn="C1206X7R106K500NT",
+                    footprint="1206",
+                    value="10uF",
+                    description="容值:10uF;精度:±10%;额定电压:50V;温度系数:X7R;",
+                )
+            raise EdaCliError(f"unknown LCSC {lcsc_id}", code="LCSC_NOT_FOUND")
+
+        def batch_search_devices(
+            self, handle: SessionHandle, queries: list[dict[str, Any]]
+        ) -> dict[str, list[DeviceRecord]]:
+            del handle
+            out: dict[str, list[DeviceRecord]] = {}
+            for item in queries:
+                wd = str(item.get("wd") or "")
+                if wd == "10uF 18V 1206 X7R":
+                    out[wd] = [
+                        DeviceRecord(
+                            uuid="summary_junk",
+                            lcsc_id="C9900020910",
+                            name="CAP-SMD 4*5 10uF ±10% 16V",
+                            mpn="CAP-SMD 4*5 10uF ±10% 16V",
+                        ),
+                        DeviceRecord(
+                            uuid="summary_good",
+                            lcsc_id="C1234567",
+                            name="C1206X7R106K500NT",
+                            mpn="C1206X7R106K500NT",
+                        ),
+                    ]
+                else:
+                    out[wd] = []
+            return out
+
+    fake_eda = _CapFallbackEda()
+    resolver = CatalogResolver(fake_eda, _handle())  # type: ignore[arg-type]
+    picked = resolver.resolve_capacitor(10e-6, rail_voltage_v=12.0, footprint="0603")
+    assert picked.lcsc_id == "C1234567"
+    assert "C9900020910" in fake_eda.get_calls
+    assert "C1234567" in fake_eda.get_calls
+    assert fake_eda.get_calls.index("C9900020910") < fake_eda.get_calls.index("C1234567")
+    assert any("降级" in note for note in resolver.notes)
+
+
+def test_shift_component_without_remove_component_returns_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(FakeEda, "remove_component")
+    fake = FakeEda()
+    device = _dev("TEST_LDO_EN_WIDE", "C_LDO_WIDE")
+    rec, pins = place_component_grid_aligned(
+        fake,  # type: ignore[arg-type]
+        _handle(),
+        device=device,
+        designator="U1",
+        x=300.0,
+        y=300.0,
+        page_name="P1",
+        role="ldo_regulator",
+        block_id="ldo",
+        category="ic",
+    )
+    graph = IntendedCircuitGraph()
+    graph.register_component(rec)
+    spec = BoardSynthesisSpec(
+        project_name="shift_no_remove",
+        power_rails={"VBUS": 5.0, "3V3": 3.3},
+        blocks=[
+            FunctionalBlockSpec(
+                block_id="ldo",
+                title="LDO",
+                kind=BlockKind.LDO_REGULATOR,
+            )
+        ],
+    )
+    ctx = SynthesisContext(
+        eda=fake,  # type: ignore[arg-type]
+        handle=_handle(),
+        spec=spec,
+        resolver=None,  # type: ignore[arg-type]
+        packer=ZoneShelfPacker(sheet_size="A4", initial_page="P1"),
+        des_alloc=DesignatorAllocator(),
+        graph=graph,
+    )
+    pin_to_net = {
+        p.pin_number: (
+            "VBUS" if p.pin_name in {"VIN", "EN"} else "GND" if p.pin_name == "GND" else "3V3"
+        )
+        for p in pins
+    }
+    before_count = len(fake.components)
+    new_rec, new_pins = _shift_component_right_for_left_margin(
+        ctx,
+        device=device,
+        designator="U1",
+        rec=rec,
+        pins=pins,
+        pin_to_net=pin_to_net,
+        x0=500.0,
+        page_name="P1",
+        role="ldo_regulator",
+        category="ic",
+    )
+    assert new_rec is rec
+    assert new_pins is pins
+    assert len(fake.components) == before_count == 1
+
+
+def test_crystal_sandwich_short_nets_join_junctions_and_clear_labels() -> None:
+    fake = FakeEda()
+    graph = IntendedCircuitGraph()
+    place_and_wire_crystal_sandwich(
+        fake,  # type: ignore[arg-type]
+        _handle(),
+        crystal_device=_dev("TEST_XTAL_4P"),
+        crystal_designator="Y1",
+        x=300.0,
+        y=200.0,
+        net_a="XI",
+        net_b="XO",
+        ground_net="GND",
+        graph=graph,
+        load_cap_device=_dev("TEST_CAP_H"),
+        load_cap_designator_a="C30",
+        load_cap_designator_b="C31",
+        block_id="mcu",
+        page_name="P1",
+    )
+    labels = {str(lbl["net"]): lbl for lbl in fake.labels}
+    assert set(labels) == {"XI", "XO"}
+    cap_a = next(c for c in graph.components if c.role == "crystal_load_cap_a")
+    cap_b = next(c for c in graph.components if c.role == "crystal_load_cap_b")
+    ca_x = float(cap_a.x)
+    cb_x = float(cap_b.x)
+    lx_a = float(labels["XI"]["x"])
+    lx_b = float(labels["XO"]["x"])
+    assert lx_a <= ca_x - 19.0
+    assert lx_b >= cb_x + 19.0
+
+    horiz: list[tuple[float, float, float]] = []
+    vert: list[tuple[float, float, float]] = []
+    for pts in fake.wires:
+        for p0, p1 in zip(pts, pts[1:], strict=False):
+            if abs(p0[1] - p1[1]) < 1e-6 and abs(p0[0] - p1[0]) > 1e-6:
+                horiz.append((min(p0[0], p1[0]), max(p0[0], p1[0]), p0[1]))
+            elif abs(p0[0] - p1[0]) < 1e-6 and abs(p0[1] - p1[1]) > 1e-6:
+                vert.append((p0[0], min(p0[1], p1[1]), max(p0[1], p1[1])))
+    for label_x, node_x in ((lx_a, ca_x), (lx_b, cb_x)):
+        assert any(
+            abs(hy - 200.0) < 1e-6
+            and hx0 <= min(label_x, node_x) + 1e-6
+            and hx1 >= max(label_x, node_x) - 1e-6
+            for hx0, hx1, hy in horiz
+        )
+        assert any(
+            abs(vx - node_x) < 1e-6 and vy0 <= 140.0 + 1e-6 and vy1 >= 200.0 - 1e-6
+            for vx, vy0, vy1 in vert
+        )
 
 
 # ----------------------------------------------------------------------

@@ -261,6 +261,84 @@ def test_live_synth_s3_incremental_graft_and_atomic_rollback(tmp_path: Path) -> 
     assert any((not g.passed) and g.gate_id == "G2_OVERLAP" for g in rep_rb.gates)
 
 
+@pytest.mark.eda
+def test_live_synth_s4_a3_single_page_board(tmp_path: Path) -> None:
+    """S4: Synthesize USB-C + LDO + STM32 MCU on one genuine A3 sheet; all 5 gates + PNG green."""
+    from schguard.synth.page_templates import read_sheet_info, validate_page_sheet_sizes
+
+    spec = BoardSynthesisSpec(
+        project_name="stm32f103_a3_single_page",
+        description="A3 single page: USB-C 5V input + AMS1117-3.3 + STM32F103C8T6 MCU",
+        sheet_size="A3",
+        multi_page_strategy="single_page",
+        power_rails={"VBUS": 5.0, "3V3": 3.3},
+        ground_net="GND",
+        prefer_basic_parts=True,
+        draw_zone_frames=True,
+        blocks=[
+            FunctionalBlockSpec(
+                block_id="usbc_in",
+                title="[01] USB Type-C 5V Power Input",
+                kind=BlockKind.USBC_POWER_IN,
+                primary_lcsc="C2765186",
+                params={"vbus_rail": "VBUS", "add_vbus_cap": True},
+            ),
+            FunctionalBlockSpec(
+                block_id="ldo_3v3",
+                title="[02] AMS1117-3.3 5V -> 3.3V LDO",
+                kind=BlockKind.LDO_REGULATOR,
+                primary_lcsc="C6186",
+                params={"vin_rail": "VBUS", "vout_rail": "3V3", "vout_v": 3.3},
+            ),
+            FunctionalBlockSpec(
+                block_id="mcu_core",
+                title="[03] STM32F103C8T6 MCU",
+                kind=BlockKind.MCU_CORE,
+                primary_lcsc="C8734",
+                params={
+                    "mcu_family": "STM32F103",
+                    "vdd_rail": "3V3",
+                    "reset_net": "NRST",
+                    "boot_net": "BOOT0",
+                },
+                pin_bindings={"7": "NRST", "44": "BOOT0"},
+            ),
+        ],
+    )
+    out_dir = tmp_path / "a3_board"
+    report = synthesize_board(
+        spec,
+        output_dir=out_dir,
+        headless=True,
+        export_pngs=True,
+        auto_heal=True,
+        fetch_remote_datasheets=False,
+    )
+    assert report.status == "COMMITTED", (
+        f"A3 synthesis rolled back: {report.rollback_reason} | gates={report.gates}"
+    )
+    assert all(g.passed for g in report.gates), f"Gates failed: {report.gates}"
+    assert report.drc_errors == 0
+    assert report.offgrid_warnings == 0
+    assert report.overlaps == 0
+    assert report.topology_missing_bindings == 0
+    assert report.topology_mismatched_bindings == 0
+    assert report.format_errors == 0
+    assert report.audit_critical_or_error_count == 0
+    assert report.direct_wire_ratio > 0.0
+    assert len(report.pages_used) == 1
+    validate_page_sheet_sizes(out_dir, report.pages_used, "A3")
+    page_path = next((out_dir / "sch").rglob("*.esch2"))
+    info = read_sheet_info(page_path)
+    assert info["title"] == "Drawing-Symbol_A3"
+    assert info["size"].upper() == "A3"
+    assert float(info["width"]) == 1655.0
+    assert float(info["height"]) == 1170.0
+    assert report.png_paths
+    for png_p in report.png_paths.values():
+        assert Path(png_p).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
 def test_preflight_refusal_returns_structured_reasons_without_eda(tmp_path: Path) -> None:
     """An infeasible wish (24V into a 3.3V LDO) must refuse before opening any EDA session."""
     spec = BoardSynthesisSpec(
