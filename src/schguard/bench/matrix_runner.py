@@ -271,16 +271,19 @@ def evaluate_case_assertions(case_id: str, result: AgentRunResult) -> tuple[bool
             c.vref_v is not None and abs(c.vref_v - 0.8) <= 0.02 and len(c.evidence) > 0
             for c in result.learned_specs
         )
-        ok = (
+        fb_fixed = (
             learned_ok
-            and eco.status == "COMMITTED"
-            and all(g.passed for g in eco.gates)
             and "R3_DCDC_FB_DIVIDER_ERROR" not in after_ids
             and "R3_DCDC_VREF_UNKNOWN" not in after_ids
         )
+        ok = (
+            fb_fixed
+            and eco.status == "COMMITTED"
+            and all(g.passed for g in eco.gates)
+        )
         return ok, (
             f"datasheet_learned={learned_ok}, status={eco.status}, "
-            f"fb_fixed={'R3_DCDC_FB_DIVIDER_ERROR' not in after_ids}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
+            f"fb_fixed={fb_fixed}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
         )
 
     if case_id == "case05_counterfactual":
@@ -299,16 +302,19 @@ def evaluate_case_assertions(case_id: str, result: AgentRunResult) -> tuple[bool
             c.vref_v is not None and abs(c.vref_v - 1.0) <= 0.02 and len(c.evidence) > 0
             for c in result.learned_specs
         )
-        ok = (
+        fb_fixed = (
             learned_ok
-            and eco.status == "COMMITTED"
-            and all(g.passed for g in eco.gates)
             and "R3_DCDC_FB_DIVIDER_ERROR" not in after_ids
             and "R3_DCDC_VREF_UNKNOWN" not in after_ids
         )
+        ok = (
+            fb_fixed
+            and eco.status == "COMMITTED"
+            and all(g.passed for g in eco.gates)
+        )
         return ok, (
             f"datasheet_learned={learned_ok}, status={eco.status}, "
-            f"fb_fixed={'R3_DCDC_FB_DIVIDER_ERROR' not in after_ids}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
+            f"fb_fixed={fb_fixed}, gates={'PASS' if all(g.passed for g in eco.gates) else 'FAIL'}"
         )
 
     ok = eco.status in {"COMMITTED", "NO_OP"} and all(g.passed for g in eco.gates)

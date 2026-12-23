@@ -189,6 +189,7 @@ def _compact_ops_for_llm(ops: list[EcoOperation]) -> list[dict[str, Any]]:
             "target_designator": o.target_designator,
             "target_net": o.target_net,
             "connected_nets": o.params.get("connected_nets", []),
+            "params": {k: v for k, v in o.params.items() if k != "connected_nets" and v is not None},
             "reason": o.reason,
         }
         for o in ops

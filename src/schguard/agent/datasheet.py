@@ -611,6 +611,18 @@ def bind_values_to_quotes(out: DatasheetLearnOutput, evidence: Sequence[SpecEvid
     return notes
 
 
+def _has_any_extracted_spec(out: DatasheetLearnOutput) -> bool:
+    return (
+        any(getattr(out, name) is not None for name in _NUMERIC_SPEC_FIELDS)
+        or out.io_5v_tolerant is not None
+        or out.reset_needs_external_pullup is not None
+        or bool((out.reset_pin or "").strip())
+        or bool((out.vref_formula or "").strip())
+        or bool(out.boot_pins)
+        or bool(out.special_pin_notes)
+    )
+
+
 def _check_learned_output(
     out: DatasheetLearnOutput,
     excerpts: list[tuple[int, str]],
@@ -625,6 +637,12 @@ def _check_learned_output(
     if claimed and not any(getattr(out, name) is not None for name in _NUMERIC_SPEC_FIELDS):
         rejections.append(
             f"抽取出的数值（{', '.join(claimed)}）没有一个能在已验证的引文中找到相同数值，没有可采信的参数。"
+        )
+    if not rejections and not _has_any_extracted_spec(out):
+        notes.append(
+            "首轮未从数据手册切片中提取到任何电气规格参数（全部字段为空）。"
+            "请再次核对切片文本与电气参数表中的 VREF/VFB、VIN、VDO、输出电压等字段，并附上逐字原文引证；"
+            "若切片中确实无相关依据，再保持 null。"
         )
     return rejections, notes
 

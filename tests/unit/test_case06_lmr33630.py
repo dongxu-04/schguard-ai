@@ -123,3 +123,46 @@ def test_case06_authentic_ti_pdf_learns_vref_1v_and_solves_5v_divider() -> None:
     assert fb_findings[0].auto_fixable is True
     assert fb_findings[0].suggested_actions[0].target_designator == "R1"
     assert fb_findings[0].suggested_actions[0].params["target_ohms"] == pytest.approx(47_000.0)
+
+
+def test_case06_assertion_reports_fb_fixed_false_when_vref_not_learned() -> None:
+    from schguard.agent.loop import AgentEcoDecision, AgentIntent, AgentRunResult
+    from schguard.bench import evaluate_case_assertions
+    from schguard.core import AuditReport, ChipSpecCard, Finding, Severity
+    from schguard.eco import EcoExecutionReport
+
+    finding = Finding(
+        rule_id="R3_DCDC_VREF_UNKNOWN",
+        rule_group="R3_POWER",
+        severity=Severity.INFO,
+        title="unknown vref",
+        description="",
+        auto_fixable=False,
+    )
+    audit = AuditReport(project_name="case06_lmr33630_datasheet", findings=[finding])
+    eco = EcoExecutionReport(
+        project_name="case06_lmr33630_datasheet",
+        project_dir=".",
+        status="NO_OP",
+        baseline_digest="abc",
+        final_digest="abc",
+        audit_before=audit,
+        audit_after=audit,
+    )
+    result = AgentRunResult(
+        vendor="openai",
+        vendor_label="OpenAI",
+        model_requested="gpt-5.6-sol",
+        model_reported="gpt-5.6-sol",
+        project_name="case06_lmr33630_datasheet",
+        user_prompt="",
+        intent=AgentIntent(),
+        decision=AgentEcoDecision(),
+        audit_before=audit,
+        learned_specs=[ChipSpecCard(mpn="LMR33630ADDA", lcsc_id="C2866787")],
+        eco_report=eco,
+    )
+    ok, detail = evaluate_case_assertions("case06_lmr33630_datasheet", result)
+    assert ok is False
+    assert "datasheet_learned=False" in detail
+    assert "fb_fixed=False" in detail

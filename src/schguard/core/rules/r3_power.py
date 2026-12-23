@@ -526,7 +526,7 @@ def _check_fb_divider_and_decoupling(
                                     "rail": vout_net_name,
                                     "ground_net": gnd_net,
                                 },
-                                reason=f"在 {vout_net_name} 与 {gnd_net} 间补充基础库滤波电容。",
+                                reason=f"在 {vout_net_name} 与 {gnd_net} 间补充 10uF 0603 基础库滤波电容（C19702）。",
                             )
                         ],
                     )
@@ -715,7 +715,7 @@ def _check_ldo_dropout_and_decoupling(
                                 "rail": out_net.name,
                                 "ground_net": gnd_net,
                             },
-                            reason=f"为 {out_net.name} 补充 100nF 基础库去耦电容至 {gnd_net}。",
+                            reason=f"为 {out_net.name} 补充 100nF 0603 基础库去耦电容（C14663）至 {gnd_net}。",
                         )
                     ],
                 )

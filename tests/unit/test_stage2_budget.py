@@ -9,8 +9,10 @@ from schguard.agent.loop import (
     MAX_EVIDENCE_CHARS_FOR_LLM,
     MAX_FINDINGS_FOR_LLM,
     _compact_audit_for_llm,
+    _compact_ops_for_llm,
 )
 from schguard.core import AuditReport, Finding, Severity
+from schguard.eco import EcoOperation
 
 
 def _finding(
@@ -131,3 +133,44 @@ def test_locked_items_are_always_sent_and_an_audit_with_no_room_reports_that() -
 
     assert result["findings"] == []
     assert result["findings_omitted"] == 1
+
+
+def test_compact_ops_preserves_part_params_without_duplicating_connected_nets() -> None:
+    op = EcoOperation(
+        op_id="ECO-02",
+        rule_id="R3_POWER_MISSING_DECOUPLING",
+        action_type="add_decoupling_cap",
+        target_designator="U1",
+        target_net="3V3",
+        params={
+            "capacitance": "10uF",
+            "footprint": "0603",
+            "preferred_lcsc": "C19702",
+            "rail": "3V3",
+            "ground_net": "GND",
+            "connected_nets": ["3V3", "GND"],
+            "optional_none": None,
+        },
+        reason="在 3V3 与 GND 间补充 10uF 0603 基础库滤波电容（C19702）。",
+    )
+
+    compacted = _compact_ops_for_llm([op])
+
+    assert compacted == [
+        {
+            "op_id": "ECO-02",
+            "rule_id": "R3_POWER_MISSING_DECOUPLING",
+            "action_type": "add_decoupling_cap",
+            "target_designator": "U1",
+            "target_net": "3V3",
+            "connected_nets": ["3V3", "GND"],
+            "params": {
+                "capacitance": "10uF",
+                "footprint": "0603",
+                "preferred_lcsc": "C19702",
+                "rail": "3V3",
+                "ground_net": "GND",
+            },
+            "reason": "在 3V3 与 GND 间补充 10uF 0603 基础库滤波电容（C19702）。",
+        }
+    ]

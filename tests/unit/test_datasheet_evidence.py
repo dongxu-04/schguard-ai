@@ -330,6 +330,28 @@ def test_a_worse_second_answer_falls_back_to_the_acceptable_first_one(tmp_path: 
     assert any("已采用首轮结果" in note for note in card.verification_notes)
 
 
+def test_empty_first_answer_triggers_recheck_and_accepts_grounded_retry(tmp_path: Path) -> None:
+    llm = _ScriptedLlm(
+        _reply(evidence=[]),
+        _reply(vref_v=0.8, evidence=[_quote(VREF_LINE, page=2)]),
+    )
+    card, usage = learn_chip_spec_card(_COMP, _datasheet(tmp_path, PAGE_ONE + "\n" + PAGE_TWO), llm)
+    assert len(llm.conversations) == 2
+    assert "[STAGE_DATASHEET_LEARN_RECHECK]" in llm.conversations[1][3]["content"]
+    assert card.vref_v == pytest.approx(0.8)
+    assert card.verification_notes == []
+    assert (usage.prompt_tokens, usage.completion_tokens) == (200, 100)
+
+
+def test_persistently_empty_answer_returns_empty_card_with_note(tmp_path: Path) -> None:
+    llm = _ScriptedLlm(_reply(evidence=[]), _reply(evidence=[]))
+    card, _ = learn_chip_spec_card(_COMP, _datasheet(tmp_path, PAGE_ONE + "\n" + PAGE_TWO), llm)
+    assert len(llm.conversations) == 2
+    assert card.vref_v is None
+    assert card.evidence == []
+    assert any("全部字段为空" in note for note in card.verification_notes)
+
+
 def test_mock_provider_answer_passes_verification_on_the_real_case05_datasheet() -> None:
     case05 = Path(__file__).resolve().parents[2] / "examples" / "case05_unknown_ic_datasheet"
     comp = ComponentIR(unique_id="u1", designator="U1", name="TPS54332DDAR", mpn="TPS54332DDAR", lcsc_id="C41312")
