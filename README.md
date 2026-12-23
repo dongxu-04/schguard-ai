@@ -130,8 +130,7 @@ schguard synth --attach --new-page "3.3V电源模块" --spec power.json --json
   杜绝「静默丢弃绑定 -> 假绿」。
 - **可读预览**：网表预览写入
   `<输出目录同级>/.schguard_synth_previews_<工程名>/schematic_preview.md`，不改变工程摘要。
-- **图页/图框闭环**：从零合成的每个图页都离线克隆 A4 模板并严格校验为 `spec.sheet_size`
-  （当前模板包仅提供 A4；A3 缺模板会以 `SYNTH_PAGE_SIZE_MISMATCH` 拒绝，绝不静默用默认 A2）；
+- **图页/图框闭环**：从零合成的每个图页都离线克隆与 `spec.sheet_size` 匹配的模板（支持 **A4** 与 **A3**，`minimal_board` / `minimal_board_a3`；不支持或尺寸不符的图页会以 `SYNTH_PAGE_SIZE_MISMATCH` 拒绝，绝不静默用默认 A2）；
   模块图框默认显示中文主标题（可按 `BlockKind` 自动生成，或用 `FunctionalBlockSpec.title_zh`
   覆盖，`title` 作为可选副标题），并完全包住该模块所有器件。`extra_passives` 会在分区块内
   自动换行排布，放不下时以 `SYNTH_BLOCK_ZONE_OVERFLOW` fail-closed，绝不静默截断或越界。
@@ -142,7 +141,7 @@ schguard synth --attach --new-page "3.3V电源模块" --spec power.json --json
 
 ### 示例：STM32F103C8T6 最小系统板（`examples/case07_stm32f103_minsys_synth`）
 
-该案例由 6 个无坐标功能块 `BoardSynthesisSpec` 从零生成 3 页 A4 原理图（25 颗真实立创器件、82 条预期连接 / 118 个物理引脚），覆盖 USB Type-C 5V 输入、AMS1117-3.3 LDO、STM32F103C8T6 + 8MHz HSE 最小系统、复位按键、SWD/UART 排针，并自动显示全部器件具体值（如 `C5=100nF`、`C8/C9=22pF`、`U1=AMS1117-3.3`），5 重质量闸门全部 `PASS`（其中 G5 直接复用 R1–R6 体检闭环）：
+该案例由 6 个无坐标功能块 `BoardSynthesisSpec` 从零生成 2 页 A4 原理图（25 颗真实立创器件、82 条预期连接 / 118 个物理引脚），覆盖 USB Type-C 5V 输入、AMS1117-3.3 LDO、STM32F103C8T6 + 8MHz HSE 最小系统、复位按键、SWD/UART 排针，并自动显示全部器件具体值（如 `C5=100nF`、`C8/C9=22pF`、`U1=AMS1117-3.3`、`Y1=8MHz`），5 重质量闸门全部 `PASS`（其中 G5 直接复用 R1–R6 体检闭环）：
 
 ```bash
 # 1. 坏需求离线拒答演示（24V 直进 AMS1117 -> 超压 + 5.17W 过热拒答 + 3 条替代方案，零 EDA / 零网络）
@@ -160,7 +159,7 @@ schguard synth \
   --spec examples/case07_stm32f103_minsys_synth/board_spec.json \
   --output-dir .tmp_case07_stm32_min_sys --json
 
-# 4. 增量补页示例规格离线预检（附着打开的 A4 工程可追加一页 3.3V 电源模块，已有 3 页 0 字节改动）
+# 4. 增量补页示例规格离线预检（附着打开的 A4 工程可追加一页 3.3V 电源模块，已有图页 0 字节改动）
 schguard synth \
   --spec examples/case07_stm32f103_minsys_synth/specs/power_module_3v3.json \
   --preflight-only
@@ -168,16 +167,15 @@ schguard synth \
 
 | 图页（自动中文总结页名） | 主要内容 |
 | :--- | :--- |
-| `USB-C供电、3.3V稳压` | USB Type-C 5V 输入、AMS1117-3.3 LDO、复位按键、SWD 调试排针 |
+| `电源稳压、复位与接口` | USB Type-C 5V 输入、AMS1117-3.3 LDO、复位按键、SWD 调试排针与 UART 串口排针 |
 | `STM32F103主控最小系统` | STM32F103C8T6 MCU、8MHz HSE 晶振 + 2×22pF 负载电容、NRST RC、BOOT0/BOOT1 下拉、3.3V 去耦、电源 LED |
-| `UART串口接口` | UART 串口排针（3V3 / TX / RX / GND） |
 
-| 第 1 页 · USB-C 供电与 3.3V 稳压 | 第 2 页 · STM32F103 主控最小系统 |
+| 第 1 页 · 电源稳压、复位与接口 | 第 2 页 · STM32F103 主控最小系统 |
 | :---: | :---: |
-| ![USB-C供电、3.3V稳压](examples/case07_stm32f103_minsys_synth/previews/schematic_USB-C供电、3.3V稳压.png) | ![STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) |
+| ![电源稳压、复位与接口](examples/case07_stm32f103_minsys_synth/previews/schematic_电源稳压、复位与接口.png) | ![STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) |
 
 - 案例说明：[examples/case07_stm32f103_minsys_synth/README.md](examples/case07_stm32f103_minsys_synth/README.md)
-- 全部预览图：[USB-C供电、3.3V稳压](examples/case07_stm32f103_minsys_synth/previews/schematic_USB-C供电、3.3V稳压.png) · [STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png) · [UART串口接口](examples/case07_stm32f103_minsys_synth/previews/schematic_UART串口接口.png)
+- 全部预览图：[电源稳压、复位与接口](examples/case07_stm32f103_minsys_synth/previews/schematic_电源稳压、复位与接口.png) · [STM32F103主控最小系统](examples/case07_stm32f103_minsys_synth/previews/schematic_STM32F103主控最小系统.png)
 - 选型/网表预览：[schematic_preview.md](examples/case07_stm32f103_minsys_synth/previews/schematic_preview.md)
 
 ## 项目架构
@@ -206,11 +204,11 @@ schguard-ai/
 | EDA 深度接入与双屏障闭环 | 支持 `.eprj3` 多页无头打开、实时窗口 `--attach`、Source API 读写、双等待屏障与 `format validate` 校验 | 已验证（`v4.1.126`–`4.1.128` 实机闭环通过） |
 | 6 大电路/BOM 规则 + 手册知识卡 | 覆盖 R1–R6、L1 立创电气属性与 L3 按需读手册 PDF 抽取带引证 `ChipSpecCard` | 已验证（离线全覆盖 + 真实工程全检出） |
 | 事务级可回滚 ECO 闭环 | 增量 DRC=0、多页重叠=0、锁定网表穿透 0 变更、异常/故障必回滚 SHA-256 100% 一致 | 已验证（`case01`–`case05` 实机全绿，含悬空脚拉线与故障原子回滚） |
-| 许愿式原理图合成与增量改版（Synth v2） | 坏需求离线拒答、无坐标多页合成、中文内容页名、5 重闸门（G5 直接复用 R1–R6 体检）及精准增量补页 | 已验证（`case07` 3 页 25 器件全绿 + 增量补页原 3 页 0 字节改动） |
+| 许愿式原理图合成与增量改版（Synth v2） | 坏需求离线拒答、无坐标多页合成、中文内容页名、5 重闸门（G5 直接复用 R1–R6 体检）及精准增量补页 | 已验证（`case07` 2 页 25 器件全绿 + 增量补页原图页 0 字节改动） |
 | ≥ 3 个可复现测试工程 | 提供标准 `.eprj3` 测试工程与无损复现命令 | 已交付（`examples/case01`–`case06` 为审查/ECO/手册学习，`case07` 含从零合成、24V 拒答与增量补页规格；均通过格式校验） |
-| 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | **证据对应 `cfb3132`，当前 HEAD 待复测**：同版本 `cfb3132` × 5 组 `.eprj3` 工程实测通过 **7 家独立真实厂商（35/35 全绿，含 `case05` 现场读 PDF）**，详见 [多模型兼容性实测报告](docs/model-compatibility-report.md)；`cfb3132` 之后的提交尚未重新运行该基准 |
+| 多模型厂商兼容实测 | 同版本同样例跑通 ≥ 6 家主流厂商（目标 8–12 家） | **已达标（6 家 7/7 全绿，47/49 通过）**：`6d00e60` 核心代码（`agent`/`core`/`eco`/`eda`/`synth`/`bench` 与 HEAD 一致）× 7 组样例（新增反事实手册 `0.765V` 与 `LMR33630` `1.0V` 校验）实测通过 **6 家独立真实厂商**（DeepSeek、xAI、Anthropic、Google、智谱 AI、月之暗面 `kimi-k3.1-pro`）；OpenAI（`gpt-5.6-sol`）5/7（`case02` 因候选电容规格描述不足保守拒批，`case06` 抽取返回空 `vref_v` 后 fail-closed 为安全 `NO_OP`），均经中转 `openai_compat` 协议实测。详见 [多模型兼容性实测报告](docs/model-compatibility-report.md)（历史参考：`cfb3132` × 5 组样例曾通过 7 家 35/35） |
 
-> **现有限制**：图页模板包目前仅提供 **A4**（A3 缺模板会以 `SYNTH_PAGE_SIZE_MISMATCH` 拒绝，绝不静默降级为默认 A2）；当前聚焦**原理图层**，PCB 自动布线暂未实现。
+> **现有限制**：图页模板包支持 **A4 与 A3**（其余或尺寸不符的图页会以 `SYNTH_PAGE_SIZE_MISMATCH` 拒绝，绝不静默降级为默认 A2）；当前聚焦**原理图层**，PCB 自动设计已终止、不再纳入本项目。
 
 ## 开源协议
 
